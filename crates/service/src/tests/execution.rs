@@ -8,6 +8,37 @@ use policy::DEFAULT_MAX_TRACKED_RUNS;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Clears any leftover store and returns a fresh run root for `name`.
+fn fresh_root(name: &str) -> Utf8PathBuf {
+    let root = temp_run_dir(name);
+    let _ = std::fs::remove_dir_all(&root);
+    root
+}
+
+/// Writes `manifest` as the generator package at `generator`, creating the
+/// package and prompt directories.
+fn write_generator(generator: &camino::Utf8Path, manifest: &str) {
+    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs should be created");
+    std::fs::write(generator.join(contract::MANIFEST_FILE), manifest)
+        .expect("generator manifest should be written");
+}
+
+/// Root of the checked-in generator fixtures.
+fn fixture_generators() -> Utf8PathBuf {
+    Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")
+}
+
+/// Starts the fixture ask-user run, answers it, and returns the terminal
+/// snapshot with the store and service.
+async fn answered_fixture_run(name: &str) -> (Utf8PathBuf, LocalService, String, api::RunSnapshot) {
+    let runs = fresh_root(name);
+    let service = test_service(vec![fixture_generators()], runs.clone());
+    let id = start_ask_user_and_answer(&service, "brief").await;
+    let snapshot = wait_for_terminal_snapshot(&service, &id).await;
+    assert_eq!(snapshot.state, RunStatus::Succeeded);
+    (runs, service, id, snapshot)
+}
+
 #[tokio::test]
 async fn start_run_rejects_preprovisioned_mcp_url_consent() {
     let service = test_service(vec![], temp_run_dir("mcp-url-consent"));
@@ -28,10 +59,7 @@ async fn start_run_rejects_preprovisioned_mcp_url_consent() {
 
 async fn confirming_run(name: &str) -> (TempGuard, LocalService, String, api::ConfirmSpec) {
     let runs = TempGuard(temp_run_dir(name));
-    let service = test_service(
-        vec![Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")],
-        runs.0.clone(),
-    );
+    let service = test_service(vec![fixture_generators()], runs.0.clone());
     let id = service
         .start_run(StartRun {
             generator_id: "side-effect-confirm".into(),
@@ -60,6 +88,32 @@ fn park_package(
         std::fs::rename(&fault_package, &fault_parked).unwrap();
     });
     (package, parked, hook)
+}
+
+/// Accepts a denial while the pinned package is hidden, then restores it.
+/// Returns the settlement result.
+#[cfg(unix)]
+async fn deny_with_parked_package(
+    service: &LocalService,
+    id: &str,
+    confirm_id: &str,
+) -> Result<(), api::ApiError> {
+    let run_dir = service.run_dir_for(id).await.expect("run directory");
+    let (package, parked, hook) = park_package(&run_dir);
+    let result = crate::denial_settlement_test_hooks::BEFORE_SETTLE
+        .scope(
+            Some(hook),
+            service.confirm(
+                id.to_string(),
+                confirm_id.to_string(),
+                ConfirmDecision {
+                    decision: ConfirmationDecision::Deny,
+                },
+            ),
+        )
+        .await;
+    std::fs::rename(&parked, &package).expect("package should restore");
+    result
 }
 
 /// Waits until `predicate` matches a journaled event.
@@ -179,13 +233,10 @@ async fn resume_after_confirmation_replays_prior_steps_and_runs_side_effect_once
 
 #[tokio::test]
 async fn foreach_items_accepts_expressions() {
-    let root = temp_run_dir("foreach-expression");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
+    let root = fresh_root("foreach-expression");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator dir should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_generator(
+        &root.join("generator"),
         r#"
 [generator]
 id = "generator"
@@ -229,8 +280,7 @@ fs_write = ["workspace"]
 
 [permissions.containers]
 enabled = false"#,
-    )
-    .expect("generator manifest should be written");
+    );
     let service = test_service(vec![root.clone()], runs.clone());
     let id = service
         .start_run(StartRun {
@@ -272,92 +322,30 @@ enabled = false"#,
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Starts the fake-LLM agent generator shared by the question-identity
-/// tests: one `ask_user` tool, no side effects, and `tool_sequence`
-/// driving the fake model.
-async fn start_ask_agent(
-    root: &camino::Utf8Path,
-    iterations: u32,
-    tool_sequence: &str,
-) -> (LocalService, String) {
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        format!(
-            r#"
-[generator]
-id = "generator"
-name = "Generator"
-version = "0.1.0"
-
-[[flow]]
-id = "agent"
-output = "agent_result"
-type = "llm.agent"
-
-[flow.params]
-max_iterations = {iterations}
-max_tokens_total = 4096
-prompt = "prompts/agent.j2"
-
+const ASK_MODE_TOOL: &str = r#"
 [[flow.params.tools]]
 kind = "ask_user"
 name = "ask_mode"
+"#;
+const WRITE_NOTE_TOOL: &str = r#"
+[[flow.params.tools]]
+kind = "fs.write"
+name = "write_note"
+path_prefix = "out/"
+"#;
 
-[llm]
-max_tokens = 256
-temperature = 0.0
-
-[llm.model]
-model = "fake"
-provider = "fake"
-
-[permissions]
-fs_read = []
-fs_write = ["workspace"]
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-
-[permissions.containers]
-enabled = false"#
-        ),
-    )
-    .expect("generator manifest");
-    std::fs::write(
-        generator.join("prompts/agent.j2"),
-        format!(
-            "Follow the sequence, then finish.\n\nFAKE_TOOL_SEQUENCE: {tool_sequence}\nFAKE_AGENT_FINAL:\ndone\n"
-        ),
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.to_owned()], runs);
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
-    (service, id)
-}
-
-async fn start_note_agent(
+/// Starts a fake-LLM agent generator under `root` with `tools` and
+/// `permissions` as manifest fragments and `calls` driving the fake model.
+async fn start_agent(
     root: &camino::Utf8Path,
     iterations: u32,
     tools: &str,
     permissions: &str,
     calls: &str,
 ) -> (LocalService, String) {
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        format!(
+    write_generator(
+        &root.join("generator"),
+        &format!(
             r#"
 [generator]
 id = "generator"
@@ -373,12 +361,6 @@ type = "llm.agent"
 max_iterations = {iterations}
 max_tokens_total = 4096
 prompt = "prompts/agent.j2"
-
-[[flow.params.tools]]
-kind = "fs.write"
-name = "write_note"
-path_prefix = "out/"
-
 {tools}
 [llm]
 max_tokens = 256
@@ -390,22 +372,18 @@ provider = "fake"
 
 [permissions]
 {permissions}
-network = []
-side_effects = "allowed"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
 [permissions.containers]
 enabled = false"#
         ),
-    )
-    .expect("generator manifest");
+    );
     std::fs::write(
-        generator.join("prompts/agent.j2"),
-        format!("Follow the sequence, then finish.\n\nFAKE_TOOL_SEQUENCE: {calls}\nFAKE_AGENT_FINAL:\ndone\n"),
+        root.join("generator/prompts/agent.j2"),
+        format!(
+            "Follow the sequence, then finish.\n\nFAKE_TOOL_SEQUENCE: {calls}\nFAKE_AGENT_FINAL:\ndone\n"
+        ),
     )
     .expect("prompt");
-    let service = test_service(vec![root.to_owned()], runs);
+    let service = test_service(vec![root.to_owned()], root.join("runs"));
     let id = service
         .start_run(StartRun {
             generator_id: "generator".into(),
@@ -414,6 +392,37 @@ enabled = false"#
         .await
         .expect("agent run should start");
     (service, id)
+}
+
+/// Starts the fake-LLM agent shared by the question-identity tests: one
+/// `ask_user` tool, no side effects, and `calls` driving the fake model.
+async fn start_ask_agent(
+    root: &camino::Utf8Path,
+    iterations: u32,
+    calls: &str,
+) -> (LocalService, String) {
+    start_agent(
+        root,
+        iterations,
+        ASK_MODE_TOOL,
+        "fs_read = []\nfs_write = [\"workspace\"]\nnetwork = []\ncommands = []\nside_effects = \"none\"\nside_effects_scope = \"invocation\"",
+        calls,
+    )
+    .await
+}
+
+async fn start_note_agent(
+    root: &camino::Utf8Path,
+    iterations: u32,
+    tools: &str,
+    permissions: &str,
+    calls: &str,
+) -> (LocalService, String) {
+    let permissions = format!(
+        "{permissions}\nnetwork = []\nside_effects = \"allowed\"\nside_effects_scope = \"invocation\"\nfs_write = [\"workspace\"]"
+    );
+    let tools = format!("{WRITE_NOTE_TOOL}{tools}");
+    start_agent(root, iterations, &tools, &permissions, calls).await
 }
 
 fn agent_outputs(events: &[Value]) -> &[Value] {
@@ -643,13 +652,10 @@ name = "ask_ok"
 #[tokio::test]
 async fn an_agent_command_removes_an_earlier_steps_pin_and_resumes_after_an_answer() {
     // This file was already pinned by another node, not written by this agent.
-    let root = temp_run_dir("earlier-step-removed-file-resume");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
+    let root = fresh_root("earlier-step-removed-file-resume");
     let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_generator(
+        &root.join("generator"),
         r#"
 [generator]
 id = "generator"
@@ -704,10 +710,9 @@ fs_write = ["workspace"]
 
 [permissions.containers]
 enabled = false"#,
-    )
-    .expect("generator manifest");
+    );
     std::fs::write(
-        generator.join("prompts/agent.j2"),
+        root.join("generator/prompts/agent.j2"),
         r#"Remove the earlier output, then ask me before finishing.
 
 FAKE_TOOL_SEQUENCE: [{"name":"remove_note","args":{},"id":"call-1"},{"name":"ask_ok","args":{"question":"Continue?","options":["yes"]},"id":"call-2"}]
@@ -788,13 +793,10 @@ done
 
 #[tokio::test]
 async fn removal_fact_survives_tool_output_guardrail_failure_before_checkpoint() {
-    let root = temp_run_dir("agent-removal-before-checkpoint");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
+    let root = fresh_root("agent-removal-before-checkpoint");
     let runs = root.join("runs");
-    std::fs::create_dir_all(generator.join("prompts")).expect("generator dirs");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_generator(
+        &root.join("generator"),
         r#"
 [generator]
 id = "generator"
@@ -840,10 +842,9 @@ fs_write = ["workspace"]
 
 [permissions.containers]
 enabled = false"#,
-    )
-    .expect("generator manifest");
+    );
     std::fs::write(
-        generator.join("prompts/agent.j2"),
+        root.join("generator/prompts/agent.j2"),
         r#"Write the note and remove it.
 
 FAKE_TOOL_SEQUENCE: [{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}},{"name":"remove_note","args":{}}]
@@ -925,14 +926,11 @@ done
 async fn resume_does_not_restore_updated_file_inputs() {
     // E06: a completed step may legitimately update a file input; the
     // resume must not overwrite it with the original upload bytes.
-    let root = temp_run_dir("resume-file-input");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
+    let root = fresh_root("resume-file-input");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator dir");
-    std::fs::write(
-            generator.join(contract::MANIFEST_FILE),
-            r#"
+    write_generator(
+        &root.join("generator"),
+        r#"
 [generator]
 id = "generator"
 name = "Generator"
@@ -973,8 +971,7 @@ id = "basic"
 id = "note"
 required = true
 type = "file""#,
-        )
-        .expect("generator manifest");
+    );
     let service = test_service(vec![root.clone()], runs.clone());
     let id = service
         .start_run(StartRun {
@@ -1061,13 +1058,10 @@ async fn agent_unanswered_question_id_survives_restart() {
 #[cfg(unix)]
 #[tokio::test]
 async fn priority_preempts_in_order_and_refuses_indeterminate_command_replay() {
-    let root = temp_run_dir("priority-preemption");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
+    let root = fresh_root("priority-preemption");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator dir should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_generator(
+        &root.join("generator"),
         r#"
 [generator]
 id = "generator"
@@ -1099,8 +1093,7 @@ isolation = "trusted_host"
 enabled = false
 [runtime]
 command_timeout_seconds = 300"#,
-    )
-    .expect("generator manifest should be written");
+    );
     let service = LocalService::with_generator_roots_policy_and_store_mode(
         vec![root.clone()],
         runs.clone(),
@@ -1274,8 +1267,7 @@ command_timeout_seconds = 300"#,
 async fn await_node_joins_sibling_runs() {
     let root = temp_run_dir("await-join");
     let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let generators = fixture_generators();
     let runs = root.join("runs");
     let service = LocalService::with_generator_roots_policy_and_store_mode(
         vec![root.clone(), generators],
@@ -1432,16 +1424,7 @@ async fn run_bundle_archive(
 
 #[tokio::test]
 async fn run_bundle_contains_snapshot_journal_and_artifacts() {
-    let runs = temp_run_dir("run-bundle");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], runs.clone());
-    let id = start_ask_user_and_answer(&service, "brief").await;
-    assert_eq!(
-        wait_for_terminal_snapshot(&service, &id).await.state,
-        RunStatus::Succeeded
-    );
+    let (runs, service, id, _) = answered_fixture_run("run-bundle").await;
     let mut archive = run_bundle_archive(&service, &id).await;
     let mut names = archive
         .file_names()
@@ -1486,14 +1469,7 @@ async fn api_answers_complete_run_without_interaction() {
     // (question ids bind the full resolved content, E08f), so this
     // covers the interactive path: the run waits, the returned prompt
     // id is answered, and the run completes with the answered artifact.
-    let runs = temp_run_dir("preprovisioned-answers");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], runs.clone());
-    let id = start_ask_user_and_answer(&service, "brief").await;
-    let snapshot = wait_for_terminal_snapshot(&service, &id).await;
-    assert_eq!(snapshot.state, RunStatus::Succeeded);
+    let (runs, _service, id, snapshot) = answered_fixture_run("preprovisioned-answers").await;
     assert!(snapshot.question.is_none());
     let workspace = run_workspace_dir(&runs.join(&id));
     assert!(
@@ -1541,13 +1517,10 @@ async fn digest_bound_confirmation_authorizes_the_exact_operation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn foreach_questions_and_confirmations_are_scoped_per_iteration() {
-    let root = temp_run_dir("foreach-interactions");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
+    let root = fresh_root("foreach-interactions");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_generator(
+        &root.join("generator"),
         r#"
 [generator]
 id = "foreach-interactions"
@@ -1613,8 +1586,7 @@ isolation = "trusted_host"
 
 [permissions.containers]
 enabled = false"#,
-    )
-    .expect("generator manifest should be written");
+    );
     let service = test_service(vec![root.clone()], runs);
     let id = service
         .start_run(StartRun {
@@ -1710,13 +1682,10 @@ enabled = false"#,
 
 #[tokio::test]
 async fn nested_foreach_restores_parent_item_and_addresses_every_iteration() {
-    let root = temp_run_dir("nested-foreach");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
+    let root = fresh_root("nested-foreach");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_generator(
+        &root.join("generator"),
         r#"
 [generator]
 id = "nested-foreach"
@@ -1786,8 +1755,7 @@ type = "write"
 [blocks.inner_body.params]
 output_file = "inner-{{ item }}.txt"
 content = "{{ item }}""#,
-    )
-    .expect("generator manifest should be written");
+    );
     let service = test_service(vec![root], runs.clone());
     let id = service
         .start_run(StartRun {
@@ -1960,22 +1928,29 @@ async fn assert_bundle_excludes_private(
     }
 }
 
-#[tokio::test]
-async fn mcp_url_bundle_excludes_live_private_question_and_state() {
-    let root = temp_run_dir("mcp-url-bundle");
+/// Runs one private MCP interaction through its public lifecycle: the
+/// snapshot exposes the question, the public files and bundle exclude
+/// `private`, and cancellation clears the private sidecar.
+async fn mcp_private_interaction(
+    name: &str,
+    request: &Value,
+    binding: &str,
+    pending_key: &str,
+    request_state: &str,
+    private: &[&str],
+) -> api::FormSpec {
+    let root = temp_run_dir(name);
     let id = uuid::Uuid::now_v7().to_string();
-    let request = json!({"method":"elicitation/create","params":{
-        "mode":"url", "message":"synthetic-bundle-message",
-        "url":"https://example.test/?token=synthetic-bundle-url",
-    }});
-    let (record, private, elicitation) = synthetic_mcp_interaction(
-        &root,
-        &id,
-        "synthetic-bundle-binding",
-        "test-pending",
-        &request,
-        "synthetic-bundle-state",
-    );
+    let (record, private_path, elicitation) =
+        synthetic_mcp_interaction(&root, &id, binding, pending_key, request, request_state);
+    let meta = run_meta_dir(&record.run_dir);
+    for public in ["journal.jsonl", "state.json"] {
+        let bytes = std::fs::read_to_string(meta.join(public)).unwrap();
+        for secret in private {
+            assert!(!bytes.contains(secret), "{secret} must stay private");
+        }
+    }
+    assert!(private_path.exists());
     let service = test_service(vec![], root.join("runs"));
     let question = service
         .snapshot(id.clone())
@@ -1983,24 +1958,7 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
         .unwrap()
         .question
         .unwrap();
-    assert!(
-        question.mcp_urls.unwrap()[0]
-            .url
-            .contains("synthetic-bundle-url")
-    );
-    assert!(private.exists());
-    assert_bundle_excludes_private(
-        &service,
-        &id,
-        &[
-            "synthetic-bundle-message",
-            "synthetic-bundle-url",
-            "synthetic-bundle-state",
-            "synthetic-bundle-binding",
-        ],
-        &elicitation.question.id,
-    )
-    .await;
+    assert_bundle_excludes_private(&service, &id, private, &elicitation.question.id).await;
     // Cancellation must clear an unanswered private interaction too.
     write_run_event(
         &record,
@@ -2009,48 +1967,56 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
             model::FailureCode::Canceled, "test canceled") }),
     )
     .unwrap();
-    assert!(!private.exists());
+    assert!(!private_path.exists());
     drop(service);
     std::fs::remove_dir_all(root).unwrap();
+    question
+}
+
+#[tokio::test]
+async fn mcp_url_bundle_excludes_live_private_question_and_state() {
+    let question = mcp_private_interaction(
+        "mcp-url-bundle",
+        &json!({"method":"elicitation/create","params":{
+            "mode":"url", "message":"synthetic-bundle-message",
+            "url":"https://example.test/?token=synthetic-bundle-url",
+        }}),
+        "synthetic-bundle-binding",
+        "test-pending",
+        "synthetic-bundle-state",
+        &[
+            "synthetic-bundle-message",
+            "synthetic-bundle-url",
+            "synthetic-bundle-state",
+            "synthetic-bundle-binding",
+        ],
+    )
+    .await;
+    assert!(
+        question.mcp_urls.unwrap()[0]
+            .url
+            .contains("synthetic-bundle-url")
+    );
 }
 
 #[tokio::test]
 async fn mcp_form_bundle_excludes_private_prompt_and_schema() {
-    let root = temp_run_dir("mcp-form-private-bundle");
-    let id = uuid::Uuid::now_v7().to_string();
-    let request = json!({"method":"elicitation/create","params":{
-        "message":"synthetic-private-form-prompt",
-        "requestedSchema":{"type":"object","description":"synthetic-private-form-schema"},
-    }});
-    let (record, private, elicitation) = synthetic_mcp_interaction(
-        &root,
-        &id,
+    let question = mcp_private_interaction(
+        "mcp-form-private-bundle",
+        &json!({"method":"elicitation/create","params":{
+            "message":"synthetic-private-form-prompt",
+            "requestedSchema":{"type":"object","description":"synthetic-private-form-schema"},
+        }}),
         "private-form-binding",
         "private-form-pending",
-        &request,
         "synthetic-private-form-state",
-    );
-    let meta = run_meta_dir(&record.run_dir);
-    let journal_bytes = std::fs::read_to_string(meta.join("journal.jsonl")).unwrap();
-    let state_bytes = std::fs::read_to_string(meta.join("state.json")).unwrap();
-    let private_strings = [
-        "synthetic-private-form-prompt",
-        "synthetic-private-form-schema",
-        "synthetic-private-form-state",
-    ];
-    for public in [&journal_bytes, &state_bytes] {
-        for private in private_strings {
-            assert!(!public.contains(private), "{private} must stay private");
-        }
-    }
-    assert!(private.exists());
-    let service = test_service(vec![], root.join("runs"));
-    let question = service
-        .snapshot(id.clone())
-        .await
-        .unwrap()
-        .question
-        .unwrap();
+        &[
+            "synthetic-private-form-prompt",
+            "synthetic-private-form-schema",
+            "synthetic-private-form-state",
+        ],
+    )
+    .await;
     assert_eq!(
         question.fields[0].label.as_deref(),
         Some("synthetic-private-form-prompt")
@@ -2059,17 +2025,6 @@ async fn mcp_form_bundle_excludes_private_prompt_and_schema() {
         question.fields[0].schema.as_ref().unwrap()["description"],
         "synthetic-private-form-schema"
     );
-    assert_bundle_excludes_private(&service, &id, &private_strings, &elicitation.question.id).await;
-    write_run_event(
-        &record,
-        "run_canceled",
-        json!({"reason":model::FailureDetail::new(
-            model::FailureCode::Canceled, "test canceled") }),
-    )
-    .unwrap();
-    assert!(!private.exists());
-    drop(service);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -2417,78 +2372,44 @@ async fn e09_7_header_content_type_stdin_matrix_and_cross_confirmation() {
     // decisions).
     use std::collections::BTreeMap as Map;
     let salt = engine::operation_id_for("run-e097", "node-e097", "call-same");
-    let base_headers: Map<String, String> =
-        Map::from([("X-Tenant".to_string(), "alpha".to_string())]);
-    let base_body: Option<&[u8]> = Some(b"hello" as &[u8]);
-    let base_sensitive: Map<String, String> = Map::new();
-    let base =
-        engine::http_operation_details("POST", &base_headers, base_body, &base_sensitive, &salt)
-            .expect("base http details");
-    let mut changed_header = base_headers.clone();
-    changed_header.insert("X-Tenant".to_string(), "beta".to_string());
-    let header_changed =
-        engine::http_operation_details("POST", &changed_header, base_body, &base_sensitive, &salt)
-            .expect("header-changed details");
+    let headers = |pairs: &[(&str, &str)]| -> Map<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    };
+    let http = |headers: &Map<String, String>, body: &[u8]| {
+        engine::http_operation_details("POST", headers, Some(body), &Map::new(), &salt)
+            .expect("http details")
+    };
+    let base = http(&headers(&[("X-Tenant", "alpha")]), b"hello");
+    let changed_header = http(&headers(&[("X-Tenant", "beta")]), b"hello");
     assert_ne!(
-        base["headers_sha256"], header_changed["headers_sha256"],
+        base["headers_sha256"], changed_header["headers_sha256"],
         "a changed header must change the approval binding in the same invocation"
     );
-    let mut content_type_headers: Map<String, String> = Map::new();
-    content_type_headers.insert("content-type".to_string(), "application/json".to_string());
-    let content_type_base = engine::http_operation_details(
-        "POST",
-        &content_type_headers,
-        Some(b"{}" as &[u8]),
-        &base_sensitive,
-        &salt,
-    )
-    .expect("content-type base details");
-    let mut content_type_changed = Map::new();
-    content_type_changed.insert("content-type".to_string(), "text/plain".to_string());
-    let content_type_other = engine::http_operation_details(
-        "POST",
-        &content_type_changed,
-        Some(b"{}" as &[u8]),
-        &base_sensitive,
-        &salt,
-    )
-    .expect("content-type changed details");
+    let content_type = |value: &str| http(&headers(&[("content-type", value)]), b"{}");
     assert_ne!(
-        content_type_base["headers_sha256"], content_type_other["headers_sha256"],
+        content_type("application/json")["headers_sha256"],
+        content_type("text/plain")["headers_sha256"],
         "a changed Content-Type must change the binding in the same invocation"
     );
-    let body_other = engine::http_operation_details(
-        "POST",
-        &base_headers,
-        Some(b"other" as &[u8]),
-        &base_sensitive,
-        &salt,
-    )
-    .expect("body-changed details");
     assert_ne!(
-        base["body_sha256"], body_other["body_sha256"],
+        base["body_sha256"],
+        http(&headers(&[("X-Tenant", "alpha")]), b"other")["body_sha256"],
         "a changed body must change the binding in the same invocation"
     );
     assert!(
-        !base.to_string().contains("alpha") && !header_changed.to_string().contains("beta"),
+        !base.to_string().contains("alpha") && !changed_header.to_string().contains("beta"),
         "header values must stay out of journaled details"
     );
-    let stdin_base = engine::bind_command_stdin(
-        "node-e097",
-        json!({"argv": ["cat"]}),
-        Some(b"one" as &[u8]),
-        &salt,
-    )
-    .expect("base stdin details");
-    let stdin_other = engine::bind_command_stdin(
-        "node-e097",
-        json!({"argv": ["cat"]}),
-        Some(b"two" as &[u8]),
-        &salt,
-    )
-    .expect("changed stdin details");
+    let stdin = |stdin: &[u8]| {
+        engine::bind_command_stdin("node-e097", json!({"argv": ["cat"]}), Some(stdin), &salt)
+            .expect("stdin details")
+    };
     assert_ne!(
-        stdin_base["stdin_sha256"], stdin_other["stdin_sha256"],
+        stdin(b"one")["stdin_sha256"],
+        stdin(b"two")["stdin_sha256"],
         "changed stdin must change the command binding in the same invocation"
     );
     // Cross-confirmation through real steps: an http approval must not
@@ -2730,13 +2651,10 @@ async fn accepted_approval_is_cancelable_before_side_effect_execution() {
 
 #[tokio::test]
 async fn accepted_answer_is_cancelable_before_following_step_runs() {
-    let root = temp_run_dir("accepted-answer-cancel");
-    let _ = std::fs::remove_dir_all(&root);
-    let generator = root.join("generator");
+    let root = fresh_root("accepted-answer-cancel");
     let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
+    write_generator(
+        &root.join("generator"),
         r#"
 [generator]
 id = "answer-cancel-order"
@@ -2767,8 +2685,7 @@ fs_write = ["workspace"]
 
 [permissions.containers]
 enabled = false"#,
-    )
-    .expect("generator manifest should be written");
+    );
     let service = test_service(vec![root.clone()], runs);
     let id = service
         .start_run(StartRun {
@@ -2840,21 +2757,10 @@ enabled = false"#,
 async fn accepted_denial_cannot_be_overtaken_by_cancel() {
     let (_runs, service, id, confirm) = confirming_run("denial-cancel-order").await;
     let run_dir = service.run_dir_for(&id).await.unwrap();
-    let (package, parked, hook) = park_package(&run_dir);
-    let denial = crate::denial_settlement_test_hooks::BEFORE_SETTLE
-        .scope(
-            Some(hook),
-            service.confirm(
-                id.clone(),
-                confirm.id.clone(),
-                ConfirmDecision {
-                    decision: ConfirmationDecision::Deny,
-                },
-            ),
-        )
-        .await;
     assert!(
-        denial.is_err(),
+        deny_with_parked_package(&service, &id, &confirm.id)
+            .await
+            .is_err(),
         "package fault interrupts settlement after acceptance"
     );
     let events = engine::read_journal_values(
@@ -2871,7 +2777,6 @@ async fn accepted_denial_cannot_be_overtaken_by_cancel() {
             .iter()
             .any(|event| event["t"] == "user_cancel_requested" || event["t"] == "run_canceled")
     );
-    std::fs::rename(&parked, &package).unwrap();
     assert_eq!(
         service.snapshot(id.clone()).await.unwrap().state,
         RunStatus::Queued
@@ -3030,23 +2935,11 @@ async fn shutdown_preserves_denial_order_and_ambiguous_legacy_evidence() {
     for legacy_conflict in [false, true] {
         let (_runs, service, id, prompt) = confirming_run("shutdown-denial-order").await;
         let run_dir = service.run_dir_for(&id).await.unwrap();
-        let (package, parked, hook) = park_package(&run_dir);
         assert!(
-            crate::denial_settlement_test_hooks::BEFORE_SETTLE
-                .scope(
-                    Some(hook),
-                    service.confirm(
-                        id.clone(),
-                        prompt.id,
-                        ConfirmDecision {
-                            decision: ConfirmationDecision::Deny,
-                        },
-                    ),
-                )
+            deny_with_parked_package(&service, &id, &prompt.id)
                 .await
                 .is_err()
         );
-        std::fs::rename(&parked, &package).unwrap();
         if legacy_conflict {
             let operation = uuid::Uuid::now_v7().to_string();
             let controls = crate::run_dirs::control_dir(&run_dir);
@@ -3095,20 +2988,14 @@ async fn denied_confirmation_settles_failed_without_executing_side_effect() {
     // reconciliation must verify the pinned package before writing settlement.
     let (_runs, service, id, confirm) = confirming_run("denied-confirmation").await;
     let run_dir = service.run_dir_for(&id).await.unwrap();
-    let (package, parked, hook) = park_package(&run_dir);
     let deny = || ConfirmDecision {
         decision: ConfirmationDecision::Deny,
     };
     assert!(
-        crate::denial_settlement_test_hooks::BEFORE_SETTLE
-            .scope(
-                Some(hook),
-                service.confirm(id.clone(), confirm.id.clone(), deny()),
-            )
+        deny_with_parked_package(&service, &id, &confirm.id)
             .await
             .is_err()
     );
-    std::fs::rename(&parked, &package).unwrap();
     let accepted = crate::summaries::fold_run_state(&run_dir).unwrap();
     assert_eq!(accepted.confirmations.get(&confirm.id), Some(&false));
     assert!(
@@ -3395,8 +3282,7 @@ async fn suspension_publication_cannot_overwrite_an_accepted_answer() {
     for peer_answer in [false, true] {
         let root = temp_run_dir("suspension-answer-commit");
         let runs = root.join("runs");
-        let generators =
-            Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+        let generators = fixture_generators();
         let service = test_service(vec![generators], runs.clone());
         let (reached, release) = gate_suspension_commit(runs.clone());
         let id = service
