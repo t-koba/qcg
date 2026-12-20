@@ -117,16 +117,14 @@ impl StepExecutor for Probe {
         }
     }
 }
-fn metered_registry() -> StepRegistry {
+fn registry_with(probe: Probe) -> StepRegistry {
     let mut registry = StepRegistry::new();
-    registry.register(Probe::metered(Some("1")));
+    registry.register(probe);
     registry
 }
 
 fn registry() -> StepRegistry {
-    let mut registry = StepRegistry::new();
-    registry.register(Probe::read_only(Some("1")));
-    registry
+    registry_with(Probe::read_only(Some("1")))
 }
 
 /// The public entry plans from the service-owned run layout, never from
@@ -179,32 +177,20 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
-        Self::with_version(Some("1")).await
-    }
-    async fn with_version(version: Option<&'static str>) -> Self {
-        Self::with_package(version, false).await
+        Self::with_package(Some("1"), false).await
     }
     async fn with_package(version: Option<&'static str>, package: bool) -> Self {
-        Self::with_options(version, package, false, false).await
+        Self::with_options_and_safety(version, package, false, false, false).await
     }
     async fn with_output_dependency() -> Self {
-        Self::with_options(Some("1"), false, true, true).await
+        Self::with_options_and_safety(Some("1"), false, true, true, false).await
     }
     /// Same output read as `with_output_dependency`, but without `parallel`, so
     /// the contract gives `b` an implicit `needs = ["a"]`. Together with `a`'s
     /// reset gate on `b` that is a genuine cross-graph scheduling cycle.
     async fn with_cyclic_output_dependency() -> Self {
-        Self::with_options(Some("1"), false, true, false).await
+        Self::with_options_and_safety(Some("1"), false, true, false, false).await
     }
-    async fn with_options(
-        version: Option<&'static str>,
-        package: bool,
-        output_dependency: bool,
-        parallel: bool,
-    ) -> Self {
-        Self::with_options_and_safety(version, package, output_dependency, parallel, false).await
-    }
-
     async fn with_metered_executor() -> Self {
         Self::with_options_and_safety(Some("1"), false, false, false, true).await
     }
@@ -301,9 +287,7 @@ type = "test.probe"
         );
         let path = metadata.join("journal.jsonl");
         let state = RunState::fold_journal(&path).unwrap();
-        let events = read_journal_values(&path, JournalLimits::default())
-            .unwrap()
-            .events;
+        let events = journal_events(&path);
         Self {
             _dir: dir,
             path,
@@ -348,23 +332,16 @@ type = "test.probe"
         )
     }
     fn registry(&self) -> StepRegistry {
-        if self.metered {
-            metered_registry()
+        registry_with(if self.metered {
+            Probe::metered(Some("1"))
         } else {
-            registry()
-        }
+            Probe::read_only(Some("1"))
+        })
     }
     /// Bind a deliberately changed synthetic source journal, preserving the
     /// original read evidence to test currentness against its folded values.
     fn rewrite_source(&mut self) {
-        std::fs::write(
-            &self.path,
-            self.events
-                .iter()
-                .map(|event| format!("{event}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
+        write_events(&self.path, &self.events);
         crate::journal::writer::write_clean_shutdown_marker(&self.path).unwrap();
         let traces = self.state.dependency_traces.clone();
         self.state = RunState::fold_values(&self.events).unwrap();
@@ -410,6 +387,25 @@ fn plan_candidate(f: &Fixture, contract: &Contract) -> ResetPlanCandidate {
         reset_nodes: BTreeMap::new(),
         expected_executor_attestations: BTreeMap::new(),
     }
+}
+
+/// Fold `path` as a complete sealed journal and return its events.
+fn journal_events(path: &Utf8Path) -> Vec<Value> {
+    read_journal_values(path, JournalLimits::default())
+        .unwrap()
+        .events
+}
+
+/// Write `events` as a complete journal, one event per line.
+fn write_events(path: &Utf8Path, events: &[Value]) {
+    std::fs::write(
+        path,
+        events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
 }
 
 #[tokio::test]
@@ -643,30 +639,33 @@ fn any_succeeded_schedule(
 }
 
 #[tokio::test]
-async fn multi_need_any_succeeded_all_alternatives_gated_refuses() {
-    // b (retry root) has AnySucceeded needs=[a, c]. Both a and c read b's
-    // output, so each is gated on b by its captured-read reset gate. No
-    // alternative can reach a terminal state before b, so the child would
-    // stall with no runnable node; analysis must refuse instead of admitting it.
+async fn multi_need_any_succeeded_refuses_gates_no_alternative_can_open() {
     let f = Fixture::new().await;
-    assert_eq!(
-        any_succeeded_schedule(&f.contract, &["c"], &[], &["a", "c"]),
-        Err(Refusal::ResetDependency),
-    );
-}
-
-#[tokio::test]
-async fn multi_need_any_succeeded_free_reset_alternative_refuses() {
-    // b also needs y, a free reset node with no captured reads gating it on b.
-    // y becomes terminal first only by re-executing, and can end Failed/Skipped;
-    // the child opens an AnySucceeded gate only on an actual Success, so y is
-    // not a reliable opener. With a and c still gated on b, the child would
-    // stall. Analysis must refuse instead of admitting this plan.
-    let f = Fixture::new().await;
-    assert_eq!(
-        any_succeeded_schedule(&f.contract, &["c", "y"], &[], &["a", "c", "y"]),
-        Err(Refusal::ResetDependency),
-    );
+    // b (retry root) declares AnySucceeded. `a` and `c` read b's output, so each
+    // is gated on b by its captured-read reset gate and no alternative can
+    // reach a terminal state before b: the child would stall.
+    //
+    // `y` is a free reset node with no captured read gating it on b, but it
+    // reaches a terminal state only by re-executing and can end Failed/Skipped;
+    // the child opens the gate only on an actual Success, so y is not reliable.
+    for (extra, needs, reason) in [
+        (
+            &["c"][..],
+            &["a", "c"][..],
+            "all alternatives are gated on the retry root",
+        ),
+        (
+            &["c", "y"][..],
+            &["a", "c", "y"][..],
+            "a free reset alternative can fail or skip",
+        ),
+    ] {
+        assert_eq!(
+            any_succeeded_schedule(&f.contract, extra, &[], needs),
+            Err(Refusal::ResetDependency),
+            "{reason}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -822,22 +821,41 @@ async fn any_succeeded_gate_invalidation_reaches_gates_and_captured_readers() {
     );
 }
 
-#[tokio::test]
-async fn steps_ancestor_presence_does_not_invalidate_an_unrelated_precise_read() {
-    let f = Fixture::new().await;
-    let mut contract = f.contract.clone();
-    add_node(&mut contract, "b", "c");
+/// Render `template` for node `a` with one known step status and index the
+/// reads it records.
+fn render_step_reads(
+    template: &str,
+) -> (
+    BTreeSet<ReadDependency>,
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeSet<String>,
+) {
     let mut bag = ValueBag::default();
     bag.set_step_status("c", "success");
     TemplateService
         .render_bag_scoped(
             ReadOwner::Node("a".into()),
-            "{{ steps.c.status }}",
+            template,
             &bag,
             &RuntimeLimits::default(),
         )
         .unwrap();
     let reads = bag.read_trace().reads;
+    let mut readers_by_step = BTreeMap::new();
+    let mut aggregate_readers = BTreeSet::new();
+    index_step_readers("a", &reads, &mut readers_by_step, &mut aggregate_readers);
+    (reads, readers_by_step, aggregate_readers)
+}
+
+#[tokio::test]
+async fn precise_step_reads_ignore_ancestors_while_collection_reads_invalidate_on_any_retry() {
+    let f = Fixture::new().await;
+    let mut contract = f.contract.clone();
+    add_node(&mut contract, "b", "c");
+
+    // A precise field read records its ancestor as Present, but that is not a
+    // consumed collection: only a retry of the exact step invalidates `a`.
+    let (reads, readers_by_step, aggregate_readers) = render_step_reads("{{ steps.c.status }}");
     assert!(reads.iter().any(|read| {
         read.path == ["steps"]
             && read.kind == ReadKind::Lookup
@@ -848,54 +866,27 @@ async fn steps_ancestor_presence_does_not_invalidate_an_unrelated_precise_read()
             .iter()
             .any(|read| { read.path == ["steps", "c", "status"] && read.kind == ReadKind::Lookup })
     );
-    let mut readers_by_step = BTreeMap::new();
-    let mut aggregate_readers = BTreeSet::new();
-    index_step_readers("a", &reads, &mut readers_by_step, &mut aggregate_readers);
     assert!(aggregate_readers.is_empty());
     assert_eq!(readers_by_step["c"], BTreeSet::from(["a".into()]));
+    for (retry, stale, preserved) in [("b", vec![], vec!["a"]), ("c", vec!["a"], vec![])] {
+        let mut result = plan_candidate(&f, &contract);
+        result.retry_roots = vec![retry.into()];
+        result.preserved_outcomes = vec!["a".into()];
+        propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers)
+            .unwrap();
+        assert_eq!(result.stale_outcomes, stale);
+        assert_eq!(result.preserved_outcomes, preserved);
+    }
 
-    let mut result = plan_candidate(&f, &contract);
-    result.retry_roots = vec!["b".into()];
-    result.preserved_outcomes = vec!["a".into()];
-    propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers)
-        .unwrap();
-    assert!(result.stale_outcomes.is_empty());
-    assert_eq!(result.preserved_outcomes, ["a"]);
-
-    let mut result = plan_candidate(&f, &contract);
-    result.retry_roots = vec!["c".into()];
-    result.preserved_outcomes = vec!["a".into()];
-    propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers)
-        .unwrap();
-    assert_eq!(result.stale_outcomes, ["a"]);
-    assert!(result.preserved_outcomes.is_empty());
-}
-
-#[tokio::test]
-async fn actual_steps_collection_read_is_invalidated_by_any_retry() {
-    let f = Fixture::new().await;
-    let contract = f.contract.clone();
-    let mut bag = ValueBag::default();
-    bag.set_step_status("c", "success");
-    TemplateService
-        .render_bag_scoped(
-            ReadOwner::Node("a".into()),
-            "{{ steps }}",
-            &bag,
-            &RuntimeLimits::default(),
-        )
-        .unwrap();
-    let reads = bag.read_trace().reads;
+    // A whole-collection read has no per-entry provenance: any retry, or even
+    // an uncertain root lookup, invalidates it.
+    let (reads, readers_by_step, aggregate_readers) = render_step_reads("{{ steps }}");
     assert!(
         reads
             .iter()
             .any(|read| { read.path == ["steps"] && read.kind == ReadKind::Collection })
     );
-    let mut readers_by_step = BTreeMap::new();
-    let mut aggregate_readers = BTreeSet::new();
-    index_step_readers("a", &reads, &mut readers_by_step, &mut aggregate_readers);
     assert_eq!(aggregate_readers, BTreeSet::from(["a".into()]));
-
     let uncertain_root = read_dependency("a", &["steps"], ReadKind::Lookup, ReadIdentity::Missing);
     let mut uncertain_aggregate = BTreeSet::new();
     index_step_readers(
@@ -905,7 +896,6 @@ async fn actual_steps_collection_read_is_invalidated_by_any_retry() {
         &mut uncertain_aggregate,
     );
     assert_eq!(uncertain_aggregate, BTreeSet::from(["a".into()]));
-
     let mut result = plan_candidate(&f, &contract);
     result.retry_roots = vec!["b".into()];
     result.preserved_outcomes = vec!["a".into()];
@@ -916,16 +906,28 @@ async fn actual_steps_collection_read_is_invalidated_by_any_retry() {
 }
 
 #[tokio::test]
-async fn read_only_and_unknown_executors_do_not_attest_complete_reads() {
+async fn executor_proofs_require_complete_coverage_and_the_executed_semantics_version() {
     let f = Fixture::new().await;
-    for read_only in [false, true] {
+    assert!(f.analyze().is_ok());
+    // An unknown executor or one without complete-read coverage attests
+    // nothing; the same type id with any other semantics version is a changed
+    // declaration, not an equivalent one.
+    use ContinuationReadCoverage::{Complete, Unsupported};
+    for (probe, coverage) in [
+        (None, Unsupported),
+        (Some(Probe::without_coverage()), Unsupported),
+        (Some(Probe::read_only(Some("2"))), Complete),
+        (Some(Probe::read_only(Some("unknown"))), Complete),
+        (Some(Probe::read_only(Some(""))), Complete),
+        (Some(Probe::read_only(None)), Complete),
+    ] {
         let mut registry = StepRegistry::new();
-        if read_only {
-            registry.register(Probe::without_coverage());
+        if let Some(probe) = probe {
+            registry.register(probe);
         }
         assert_eq!(
             registry.continuation_read_coverage(&f.contract.graph.nodes["a"]),
-            ContinuationReadCoverage::Unsupported
+            coverage
         );
         assert_eq!(
             f.analyze_with(&registry, &f.fs(), JournalLimits::default())
@@ -933,30 +935,22 @@ async fn read_only_and_unknown_executors_do_not_attest_complete_reads() {
             Refusal::Executor
         );
     }
-}
 
-#[tokio::test]
-async fn same_type_id_requires_the_executed_semantics_version() {
-    let f = Fixture::new().await;
-    assert!(f.analyze().is_ok());
-    for version in [Some("2"), Some("unknown"), Some(""), None] {
-        let mut changed = StepRegistry::new();
-        changed.register(Probe::read_only(version));
-        assert_eq!(
-            f.analyze_with(&changed, &f.fs(), JournalLimits::default())
-                .unwrap_err(),
-            Refusal::Executor,
-        );
-    }
-}
+    // A settled-metered source still requires a settled-metered attestation:
+    // a read-only declaration for the same type/semantics is a changed one.
+    let metered = Fixture::with_metered_executor().await;
+    assert_eq!(
+        metered
+            .analyze_with(&registry(), &metered.fs(), JournalLimits::default())
+            .unwrap_err(),
+        Refusal::Executor
+    );
 
-#[tokio::test]
-async fn complete_coverage_without_a_captured_version_cannot_gain_proof() {
-    // A real ordinary run still succeeds/fails exactly as before. Reopening it
-    // under a now-attesting executor cannot retroactively grant proof.
-    let f = Fixture::with_version(None).await;
-    assert_eq!(f.analyze().unwrap_err(), Refusal::Executor);
-    for trace in f.state.dependency_traces.owners.values() {
+    // A source journal that captured no semantics version cannot gain proof
+    // from a now-attesting executor.
+    let uncaptured = Fixture::with_package(None, false).await;
+    assert_eq!(uncaptured.analyze().unwrap_err(), Refusal::Executor);
+    for trace in uncaptured.state.dependency_traces.owners.values() {
         assert!(
             trace
                 .trace
@@ -1013,9 +1007,7 @@ async fn identity_event_seq_contract_owner_and_type_mismatches_refuse() {
     f.contract.sha256 = state.contract_sha256.clone().unwrap();
     f.events[0]["inputs"] = json!({"private":"changed without resealing"});
     assert_eq!(f.analyze().unwrap_err(), Refusal::SourceBinding);
-    f.events = read_journal_values(&f.path, JournalLimits::default())
-        .unwrap()
-        .events;
+    f.events = journal_events(&f.path);
     f.contract.graph.nodes.get_mut("a").unwrap().kind =
         serde_json::from_value(json!("other")).unwrap();
     assert_eq!(f.analyze().unwrap_err(), Refusal::Executor);
@@ -1238,6 +1230,11 @@ async fn workspace_file_binding_refuses_missing_invalid_ambiguous_or_over_limit_
         workspace_observation(&f.fs(), &read, &f.contract, &inputs),
         Err(Refusal::Limit)
     );
+    // Without a configured bound even a missing file cannot be classified.
+    f.contract.manifest.runtime.file_input_limit_bytes = None;
+    assert_eq!(f.analyze().unwrap_err(), Refusal::Limit);
+    std::fs::remove_file(f.workspace.join("files/upload/private.json")).unwrap();
+    assert_eq!(f.analyze().unwrap_err(), Refusal::Limit);
 }
 
 #[cfg(unix)]
@@ -1253,17 +1250,6 @@ async fn source_diagnostic_refuses_workspace_digest_not_bound_to_original_fileva
         .unwrap()["inputs"]["upload"]["text"] = json!("different admitted bytes");
     f.rewrite_source();
     assert_eq!(f.analyze().unwrap_err(), Refusal::InputIdentity);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn workspace_file_requires_explicit_byte_limit() {
-    let mut f = Fixture::new().await;
-    f.contract.manifest.runtime.file_input_limit_bytes = None;
-    assert_eq!(f.analyze().unwrap_err(), Refusal::Limit);
-    // Even a missing file cannot be classified without a configured bound.
-    std::fs::remove_file(f.workspace.join("files/upload/private.json")).unwrap();
-    assert_eq!(f.analyze().unwrap_err(), Refusal::Limit);
 }
 
 #[tokio::test]
@@ -1786,17 +1772,6 @@ fn append_child_queue(f: &Fixture, events: &mut Vec<Value>) {
 }
 
 #[tokio::test]
-async fn child_reset_overlay_refuses_inherited_budget_mismatch() {
-    let f = Fixture::new().await;
-    let candidate = f.analyze().unwrap();
-    let events = reset_child_events(&f, &candidate);
-    let mut state = RunState::fold_values(&events[..events.len() - 2]).unwrap();
-    state.budget.cost_microusd = state.budget.cost_microusd.saturating_add(1);
-    state.apply(&events[events.len() - 2]).unwrap();
-    assert!(state.apply(events.last().unwrap()).is_err());
-}
-
-#[tokio::test]
 async fn child_reset_overlay_clears_only_exact_projection_and_suppresses_replay() {
     for stale in [false, true] {
         let f = if stale {
@@ -1882,7 +1857,7 @@ async fn child_reset_overlay_clears_only_exact_projection_and_suppresses_replay(
 }
 
 #[tokio::test]
-async fn child_reset_overlay_preserves_nonzero_billing_and_elapsed_liabilities() {
+async fn child_reset_overlay_preserves_exact_budget_and_refuses_mismatch() {
     // Keep the source-bound integration above authoritative for eligibility and
     // binding. This synthetic state only exercises the overlay's narrow
     // projection against meaningful accounting values, including liabilities
@@ -1932,6 +1907,12 @@ async fn child_reset_overlay_preserves_nonzero_billing_and_elapsed_liabilities()
         state.budget.elapsed.as_ref().unwrap().active_nanoseconds,
         987_654_321
     );
+
+    // A child budget that disagrees with the candidate is refused at adoption.
+    let mut mismatched = RunState::fold_values(&events[..events.len() - 2]).unwrap();
+    mismatched.budget.cost_microusd = mismatched.budget.cost_microusd.saturating_add(1);
+    mismatched.apply(&events[events.len() - 2]).unwrap();
+    assert!(mismatched.apply(events.last().unwrap()).is_err());
 }
 
 #[tokio::test]
@@ -2135,30 +2116,8 @@ async fn child_reset_overlay_refuses_state_patches_without_changing_ordinary_for
 }
 
 #[tokio::test]
-async fn child_reset_overlay_captured_gate_requires_all_settled_targets() {
+async fn child_reset_overlay_gate_settles_and_scheduler_runs_captured_predecessor_first() {
     use contract::NodeState;
-    let f = Fixture::with_output_dependency().await;
-    let events = reset_child_events(&f, &f.analyze().unwrap());
-    let mut state = RunState::fold_admission_values(&events).unwrap();
-    assert_eq!(state.reset_gates["a"], BTreeSet::from(["b".into()]));
-    let mut states = BTreeMap::from([("a".into(), NodeState::Pending)]);
-    assert!(!overlay::settled(&state.reset_gates, "a", &states));
-    states.insert("b".into(), NodeState::Pending);
-    assert!(!overlay::settled(&state.reset_gates, "a", &states));
-    states.insert("b".into(), NodeState::Running);
-    assert!(!overlay::settled(&state.reset_gates, "a", &states));
-    states.insert("b".into(), NodeState::Success);
-    assert!(overlay::settled(&state.reset_gates, "a", &states));
-    state
-        .reset_gates
-        .get_mut("a")
-        .unwrap()
-        .insert("missing".into());
-    assert!(!overlay::settled(&state.reset_gates, "a", &states));
-}
-
-#[tokio::test]
-async fn child_reset_overlay_scheduler_runs_captured_predecessor_before_reader() {
     struct Retry;
     #[async_trait]
     impl StepExecutor for Retry {
@@ -2189,23 +2148,30 @@ async fn child_reset_overlay_scheduler_runs_captured_predecessor_before_reader()
     }
     let f = Fixture::with_output_dependency().await;
     let mut events = reset_child_events(&f, &f.analyze().unwrap());
+    // The captured gate opens only after every target has settled successfully.
+    let mut state = RunState::fold_admission_values(&events).unwrap();
+    assert_eq!(state.reset_gates["a"], BTreeSet::from(["b".into()]));
+    let mut states = BTreeMap::from([("a".into(), NodeState::Pending)]);
+    assert!(!overlay::settled(&state.reset_gates, "a", &states));
+    states.insert("b".into(), NodeState::Pending);
+    assert!(!overlay::settled(&state.reset_gates, "a", &states));
+    states.insert("b".into(), NodeState::Running);
+    assert!(!overlay::settled(&state.reset_gates, "a", &states));
+    states.insert("b".into(), NodeState::Success);
+    assert!(overlay::settled(&state.reset_gates, "a", &states));
+    state
+        .reset_gates
+        .get_mut("a")
+        .unwrap()
+        .insert("missing".into());
+    assert!(!overlay::settled(&state.reset_gates, "a", &states));
+
+    // The staged child must execute b before a can read its output.
     append_child_queue(&f, &mut events);
     let (meta, workspace) = stage_child(&f, &events);
-    let path = meta.join("journal.jsonl");
     let mut registry = StepRegistry::new();
     registry.register(Retry);
-    let result = Engine::new(registry)
-        .run_with_id(
-            "child".into(),
-            meta,
-            f.contract.clone(),
-            BTreeMap::new(),
-            probe_options(workspace),
-        )
-        .await;
-    let after = read_journal_values(&path, JournalLimits::default())
-        .unwrap()
-        .events;
+    let (result, after) = run_child(&f, registry, meta, workspace).await;
     assert!(result.is_ok(), "{result:?}; {:?}", &after[events.len()..]);
     assert_eq!(&after[..events.len()], &events);
     let started = after[events.len()..]
@@ -2273,15 +2239,30 @@ fn stage_child(f: &Fixture, events: &[Value]) -> (Utf8PathBuf, Utf8PathBuf) {
     let _ = std::fs::remove_dir_all(&child);
     let meta = child.join("meta");
     std::fs::create_dir_all(&meta).unwrap();
-    std::fs::write(
-        meta.join("journal.jsonl"),
-        events
-            .iter()
-            .map(|event| format!("{event}\n"))
-            .collect::<String>(),
-    )
-    .unwrap();
+    write_events(&meta.join("journal.jsonl"), events);
     (meta, child.join("workspace"))
+}
+
+/// Run a staged child journal and return its result with the journal it wrote.
+async fn run_child(
+    f: &Fixture,
+    registry: StepRegistry,
+    meta: Utf8PathBuf,
+    workspace: Utf8PathBuf,
+) -> (
+    Result<model::OutputManifest, crate::EngineError>,
+    Vec<Value>,
+) {
+    let result = Engine::new(registry)
+        .run_with_id(
+            "child".into(),
+            meta.clone(),
+            f.contract.clone(),
+            BTreeMap::new(),
+            probe_options(workspace),
+        )
+        .await;
+    (result, journal_events(&meta.join("journal.jsonl")))
 }
 
 #[tokio::test]
@@ -2342,19 +2323,7 @@ async fn reset_executor_proofs_revalidate_after_full_refold_before_execution() {
                         Some(candidate.expected_executor_attestations[other])
                     );
                 }
-                let result = Engine::new(registry)
-                    .run_with_id(
-                        "child".into(),
-                        meta.clone(),
-                        f.contract.clone(),
-                        BTreeMap::new(),
-                        probe_options(workspace),
-                    )
-                    .await;
-                let after =
-                    read_journal_values(&meta.join("journal.jsonl"), JournalLimits::default())
-                        .unwrap()
-                        .events;
+                let (result, after) = run_child(&f, registry, meta.clone(), workspace).await;
                 if matches {
                     assert!(result.is_ok(), "{result:?}");
                     assert_eq!(*executed.lock().unwrap(), ["b"]); // a remains preserved
@@ -2437,15 +2406,7 @@ async fn ordinary_fork_does_not_require_reset_executor_proofs() {
         changed_owner: "b",
         executed: executed.clone(),
     });
-    let result = Engine::new(registry)
-        .run_with_id(
-            "child".into(),
-            meta,
-            f.contract,
-            BTreeMap::new(),
-            probe_options(workspace),
-        )
-        .await;
+    let (result, _) = run_child(&f, registry, meta, workspace).await;
     // Ordinary replay retains the failed outcome too; it must not silently
     // acquire reset semantics or impose continuation declarations.
     assert!(
@@ -2474,8 +2435,15 @@ async fn public_entry_plans_only_from_the_sealed_source_run_layout() {
 }
 
 #[tokio::test]
-async fn public_entry_refuses_unsealed_and_non_failed_sources() {
+async fn public_entry_refuses_unsealed_non_failed_or_changed_executor_sources() {
     let f = Fixture::with_package(Some("1"), true).await;
+    // A changed executor declaration refuses even a sealed, failed source.
+    let mut changed = StepRegistry::new();
+    changed.register(Probe::read_only(None));
+    assert_eq!(
+        plan_public_entry(&f, &changed).unwrap_err(),
+        ContinuationRefusal::Executor
+    );
     let marker = crate::journal::writer::clean_shutdown_marker_path(&f.path);
     std::fs::remove_file(&marker).unwrap();
     assert_eq!(
@@ -2488,14 +2456,7 @@ async fn public_entry_refuses_unsealed_and_non_failed_sources() {
             event["status"] = json!("success");
         }
     }
-    std::fs::write(
-        &f.path,
-        events
-            .iter()
-            .map(|event| format!("{event}\n"))
-            .collect::<String>(),
-    )
-    .unwrap();
+    write_events(&f.path, &events);
     crate::journal::writer::write_clean_shutdown_marker(&f.path).unwrap();
     assert_eq!(
         plan_public_entry(&f, &registry()).unwrap_err(),
@@ -2504,17 +2465,6 @@ async fn public_entry_refuses_unsealed_and_non_failed_sources() {
     assert_eq!(
         ContinuationRefusal::NotFailed.reason(),
         "source run is not terminally failed"
-    );
-}
-
-#[tokio::test]
-async fn public_entry_refuses_a_changed_executor_declaration() {
-    let f = Fixture::with_package(Some("1"), true).await;
-    let mut changed = StepRegistry::new();
-    changed.register(Probe::read_only(None));
-    assert_eq!(
-        plan_public_entry(&f, &changed).unwrap_err(),
-        ContinuationRefusal::Executor
     );
 }
 
@@ -2609,9 +2559,7 @@ fn inject_settled_charge(f: &mut Fixture, node: Option<&str>, owner: &str) {
     f.events.insert(finish, settled_llm_call(node, seq));
 
     let trace_path = f.path.with_file_name(FILE_NAME);
-    let mut records: Vec<Record> = read_journal_values(&trace_path, JournalLimits::default())
-        .unwrap()
-        .events
+    let mut records: Vec<Record> = journal_events(&trace_path)
         .into_iter()
         .map(|value| serde_json::from_value(value).unwrap())
         .collect();
@@ -2698,7 +2646,6 @@ async fn settled_paid_model_work_is_preserved_and_inherited_without_a_second_cha
     append_child_queue(&f, &mut events);
     let staged_len = events.len();
     let (meta, workspace) = stage_child(&f, &events);
-    let path = meta.join("journal.jsonl");
     let executed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut registry = StepRegistry::new();
     registry.register(ResetProbe {
@@ -2708,18 +2655,7 @@ async fn settled_paid_model_work_is_preserved_and_inherited_without_a_second_cha
         changed_owner: "b",
         executed: executed.clone(),
     });
-    let result = Engine::new(registry)
-        .run_with_id(
-            "child".into(),
-            meta,
-            f.contract.clone(),
-            BTreeMap::new(),
-            probe_options(workspace),
-        )
-        .await;
-    let after = read_journal_values(&path, JournalLimits::default())
-        .unwrap()
-        .events;
+    let (result, after) = run_child(&f, registry, meta, workspace).await;
     assert!(result.is_ok(), "{result:?}; {:?}", &after[staged_len..]);
     assert_eq!(&after[..staged_len], &events);
     assert_eq!(executed.lock().unwrap().as_slice(), ["b"]);
@@ -2760,16 +2696,4 @@ async fn settled_charges_on_non_preserved_or_unattributable_nodes_refuse_with_bu
             );
         }
     }
-}
-
-#[tokio::test]
-async fn settled_metered_declaration_still_requires_a_matching_executor_proof() {
-    let f = Fixture::with_metered_executor().await;
-    // A read-only attestation for the same type/semantics is a changed
-    // declaration, not an equivalent spelling of settled metered work.
-    assert_eq!(
-        f.analyze_with(&registry(), &f.fs(), JournalLimits::default())
-            .unwrap_err(),
-        Refusal::Executor
-    );
 }
