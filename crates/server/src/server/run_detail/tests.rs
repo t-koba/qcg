@@ -230,6 +230,18 @@ async fn wait_terminal(service: &service::LocalService, run_id: &str) -> api::Ru
     .expect("run should settle")
 }
 
+/// Starts the hello-template fixture and returns its run id.
+async fn start_hello_run(service: &service::LocalService) -> String {
+    service
+        .start_run(api::StartRun {
+            generator_id: "hello-template".into(),
+            inputs: std::collections::BTreeMap::from([("name".into(), serde_json::json!("test"))]),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start")
+}
+
 // Operator diagnostics are disabled by default and bearer-guarded when
 // configured: without an API token the route answers 404 (indistinguishable
 // from an unknown path), and with a token the existing API_TOKEN middleware
@@ -250,14 +262,7 @@ async fn run_diagnostics_route_is_disabled_without_token_and_guarded_with_one() 
     let runs = temp_runs("run-diagnostics-auth");
     let _temp_guard = TempGuard(runs.clone());
     let service = detail_service(&runs);
-    let run_id = service
-        .start_run(api::StartRun {
-            generator_id: "hello-template".into(),
-            inputs: [("name".into(), serde_json::json!("diagnostics"))].into(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
+    let run_id = start_hello_run(&service).await;
     wait_terminal(&service, &run_id).await;
 
     let app = |digest: Option<[u8; 32]>| {
@@ -585,10 +590,17 @@ fn snapshot_for_etag(queue_position: Option<usize>, seq: u64) -> api::RunSnapsho
 }
 
 #[test]
-fn body_etag_is_the_exact_body_digest() {
-    // E16: any byte change, including live-only metric movement with
-    // an unchanged seq, must change the validator. Goes through
-    // `RunSnapshot` so queue-revision movement moves the validator.
+fn snapshot_validator_is_exact_and_conditional_requests_follow_rfc7232() {
+    // E16: the validator is the exact body digest: any byte change,
+    // including live-only metric movement with an unchanged seq, moves it.
+    // Goes through `RunSnapshot`, so queue-revision movement is observed
+    // on the real shape. RFC 7232 list handling is exercised on the
+    // run-detail path itself (not only the shared helper tests):
+    // comma-separated and repeated-field validators match when any entry
+    // matches weakly, non-matching lists fall through to 200, and
+    // malformed values fail closed with 400. The body is a real
+    // `RunSnapshot` serialization, never ad-hoc bytes.
+    use axum::http::HeaderValue;
     let first_snapshot = snapshot_for_etag(Some(2), 7);
     let first_bytes = serde_json::to_vec(&first_snapshot).expect("snapshot should serialize");
     let first = body_etag(&first_bytes);
@@ -606,16 +618,6 @@ fn body_etag_is_the_exact_body_digest() {
         "a seq move must move the validator"
     );
     assert!(first.starts_with("W/\"") && first.ends_with('"'));
-}
-
-#[test]
-fn conditional_json_handles_lists_and_weak_comparison() {
-    // E16: RFC 7232 list handling on the run-detail path itself (not
-    // only the shared helper tests): comma-separated and repeated-field
-    // validators match when any entry matches weakly, non-matching lists
-    // fall through to 200, and malformed values fail closed with 400. Body is a real
-    // `RunSnapshot` serialization, never ad-hoc bytes.
-    use axum::http::HeaderValue;
     let body =
         serde_json::to_vec(&snapshot_for_etag(Some(1), 7)).expect("snapshot should serialize");
     let etag = body_etag(&body);
@@ -797,50 +799,6 @@ fn last_sse_id(body: &str) -> Option<u64> {
         .expect("SSE ids are unsigned seqs")
 }
 
-#[tokio::test]
-async fn sse_shutdown_marker_distinguishes_shutdown_from_truncation() {
-    // E05: a shutdown close ends with an explicit `shutdown` marker so
-    // clients distinguish it from truncation (no marker) and terminal
-    // outcomes (terminal event suppresses the marker, no double
-    // termination). The marker deliberately has no SSE id: its JSON
-    // `seq` is diagnostics only, so the browser keeps the last real id.
-    // Box::pin makes the chained marker stream Unpin for
-    // `StreamExt::next` below (E05).
-    let live = tokio_util::sync::CancellationToken::new();
-    let live_last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let live_terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut stream = Box::pin(shutdown_marker_stream_dynamic(
-        live,
-        live_last,
-        live_terminal,
-    ));
-    assert!(
-        futures_util::StreamExt::next(&mut stream).await.is_none(),
-        "a live token must yield no marker (truncation has no marker)"
-    );
-    let body = shutdown_marker_body(0).await;
-    assert_idless_shutdown_frame(&body, 1);
-
-    // Terminal suppression: a stream that already delivered a terminal
-    // event never yields a shutdown marker, even when cancelled.
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    shutdown.cancel();
-    let terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
-    let mut suppressed = Box::pin(shutdown_marker_stream_dynamic(shutdown, last, terminal));
-    assert!(
-        futures_util::StreamExt::next(&mut suppressed)
-            .await
-            .is_none(),
-        "a terminal close must suppress the shutdown marker (no double termination)"
-    );
-
-    // Dynamic seq: the marker reflects live events that flowed before
-    // the drain (last 41 -> diagnostic seq 42), without an SSE id.
-    let body = shutdown_marker_body(41).await;
-    assert_idless_shutdown_frame(&body, 42);
-}
-
 async fn run_handler_sse_body(
     state: std::sync::Arc<crate::server::config::AppState>,
     run_id: &str,
@@ -873,11 +831,44 @@ async fn run_handler_sse_body(
 }
 
 #[tokio::test]
-async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
-    // E05 + E12 + F26: marker wire bytes, service replay, and the
-    // production handler's Last-Event-ID reconnect path. Durable event 42
-    // must survive shutdown after real event 41 because replay is strictly
-    // greater than the cursor.
+async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor() {
+    // E05 + E12 + F26: a shutdown close ends with an explicit id-less
+    // `shutdown` marker so clients distinguish it from truncation (no
+    // marker) and terminal outcomes (a terminal event suppresses it, with
+    // no double termination). Its JSON `seq` is diagnostics only, so the
+    // browser keeps the last real id. This also covers marker wire bytes,
+    // service replay, and the production handler's Last-Event-ID reconnect
+    // path: durable event 42 must survive shutdown after real event 41
+    // because replay is strictly greater than the cursor. Box::pin makes
+    // the chained marker stream Unpin for `StreamExt::next`.
+    let live = tokio_util::sync::CancellationToken::new();
+    let live_last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let live_terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut stream = Box::pin(shutdown_marker_stream_dynamic(
+        live,
+        live_last,
+        live_terminal,
+    ));
+    assert!(
+        futures_util::StreamExt::next(&mut stream).await.is_none(),
+        "a live token must yield no marker (truncation has no marker)"
+    );
+    let body = shutdown_marker_body(0).await;
+    assert_idless_shutdown_frame(&body, 1);
+
+    // Terminal suppression: a stream that already delivered a terminal
+    // event never yields a shutdown marker, even when cancelled.
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    shutdown.cancel();
+    let terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
+    let mut suppressed = Box::pin(shutdown_marker_stream_dynamic(shutdown, last, terminal));
+    assert!(
+        futures_util::StreamExt::next(&mut suppressed)
+            .await
+            .is_none(),
+        "a terminal close must suppress the shutdown marker (no double termination)"
+    );
     let runs = temp_runs("sse-replay-cursor");
     // Construct the service before planting the journal fixture: startup
     // validates every run it finds, and this minimal journal deliberately
@@ -1061,7 +1052,7 @@ async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
     // the same handler with the actual wire cursor: event 256 must not be
     // repeated and durable journal event 257 must be delivered.
     std::fs::remove_file(&handler_audit).expect("bad audit tail should be removed");
-    let replay_body = run_handler_sse_body(handler_state, &handler_run_id, cursor).await;
+    let replay_body = run_handler_sse_body(handler_state.clone(), &handler_run_id, cursor).await;
     assert!(
         replay_body.contains(r#""seq":257"#),
         "later event must replay: {replay_body}"
@@ -1071,16 +1062,8 @@ async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
         "event at the actual Last-Event-ID cursor must not repeat: {replay_body}"
     );
     assert_eq!(last_sse_id(&replay_body), Some(257));
-    let _ = std::fs::remove_dir_all(&runs);
-}
 
-#[tokio::test]
-async fn last_event_id_rejects_repeated_and_non_cursor_values() {
-    let runs = temp_runs("last-event-id-values");
-    let service = detail_service(&runs);
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    shutdown.cancel();
-    let state = std::sync::Arc::new(crate::test_state(service, runs.clone(), None, shutdown));
+    let state = handler_state.clone();
     let run = |headers| {
         run_events(
             axum::extract::State(state.clone()),
@@ -1298,13 +1281,12 @@ async fn run_events_lag_marker_keeps_cursor_at_last_real_event() {
 }
 
 #[tokio::test]
-async fn sse_drain_serves_history_without_spawning_a_live_tail() {
+async fn shutdown_drain_serves_history_and_ends_bundle_and_zip_streams() {
     // E05: subscribing during shutdown must not create a new shared
     // poller; the drain serves history-then-close plus the shutdown
-    // marker. Real service, real tempdir storage, no mocks.
-    use std::collections::BTreeMap;
-
-    let runs = temp_runs("sse-drain");
+    // marker, and the bundle/zip writers end instead of holding the
+    // drain open. Real service, real tempdir storage, no mocks.
+    let runs = temp_runs("shutdown-drain");
     let service = detail_service(&runs);
     let shutdown = tokio_util::sync::CancellationToken::new();
     shutdown.cancel();
@@ -1314,15 +1296,7 @@ async fn sse_drain_serves_history_without_spawning_a_live_tail() {
         Default::default(),
         shutdown.clone(),
     ));
-    let run_id = state
-        .service
-        .start_run(api::StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
+    let run_id = start_hello_run(&state.service).await;
     // Drain subscribe must succeed without spawning: history-then-close.
     // `run_events` returns a concrete `Response` (both branches unify
     // there) so the test reads the SSE body instead of relying on an
@@ -1351,6 +1325,40 @@ async fn sse_drain_serves_history_without_spawning_a_live_tail() {
         text.contains("shutdown") || text.contains("data:"),
         "drain body must carry SSE data, got: {text}"
     );
+    for (name, response) in [
+        (
+            "bundle",
+            get_bundle(&state, &run_id)
+                .await
+                .expect("bundle during drain must respond"),
+        ),
+        (
+            "zip",
+            get_zip(&state, &run_id)
+                .await
+                .expect("zip during drain must respond"),
+        ),
+    ] {
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::OK,
+            "{name} during drain must succeed"
+        );
+        assert!(
+            response.headers().get(axum::http::header::ETAG).is_none(),
+            "{name} must carry no validator; use the snapshot ETag"
+        );
+        // The body ends at shutdown instead of holding the drain open:
+        // reading it must complete promptly even though shutdown already
+        // fired before the writer started.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("{name} body must close promptly at shutdown")
+        .expect("{name} body should be readable");
+    }
     let _ = std::fs::remove_dir_all(&runs);
 }
 
@@ -1513,8 +1521,6 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     // manifest sha256, verifies size plus sha256 before delivery, serves
     // a 304 only for the verified bytes, and snapshots the body across an
     // in-place write after response creation. Real service and storage.
-    use std::collections::BTreeMap;
-
     let runs = temp_runs("artifact-etag");
     let service = detail_service(&runs);
     let mut state = Arc::new(detail_state(
@@ -1523,15 +1529,7 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
         Default::default(),
         Default::default(),
     ));
-    let run_id = state
-        .service
-        .start_run(api::StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
+    let run_id = start_hello_run(&state.service).await;
     // Wait for the terminal outcome through snapshots.
     wait_terminal(&state.service, &run_id).await;
     let (artifact, mut file) = state
@@ -1804,71 +1802,6 @@ async fn zip_response_stream_joins_writer_on_drop_completion_and_shutdown() {
         .expect("watcher must not panic");
     assert_eq!(write_result.await.unwrap(), io::ErrorKind::BrokenPipe);
     drop(body);
-}
-
-#[tokio::test]
-async fn bundle_and_zip_streams_end_at_shutdown_without_detached_writers() {
-    // E05: shutdown is requested before the writers are spawned, and the
-    // response bodies end instead of holding the drain open. Started
-    // workers rely on receiver closure, not handle abort; this test does
-    // not simulate client disconnect. Real service, real tempdir storage,
-    // no mocks. Both carry no ETag; clients use the snapshot ETag (E16).
-    use std::collections::BTreeMap;
-
-    let runs = temp_runs("stream-drain");
-    let service = detail_service(&runs);
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    shutdown.cancel();
-    let state = Arc::new(detail_state(
-        service,
-        runs.clone(),
-        Default::default(),
-        shutdown.clone(),
-    ));
-    let run_id = state
-        .service
-        .start_run(api::StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    for (name, response) in [
-        (
-            "bundle",
-            get_bundle(&state, &run_id)
-                .await
-                .expect("bundle during drain must respond"),
-        ),
-        (
-            "zip",
-            get_zip(&state, &run_id)
-                .await
-                .expect("zip during drain must respond"),
-        ),
-    ] {
-        assert_eq!(
-            response.status(),
-            axum::http::StatusCode::OK,
-            "{name} during drain must succeed"
-        );
-        assert!(
-            response.headers().get(axum::http::header::ETAG).is_none(),
-            "{name} must carry no validator; use the snapshot ETag"
-        );
-        // The body ends at shutdown instead of holding the drain open:
-        // reading it must complete promptly even though shutdown already
-        // fired before the writer started.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            axum::body::to_bytes(response.into_body(), usize::MAX),
-        )
-        .await
-        .expect("{name} body must close promptly at shutdown")
-        .expect("{name} body should be readable");
-    }
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
@@ -2336,12 +2269,6 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
     std::fs::create_dir_all(run_dir.join("meta")).unwrap();
     std::fs::create_dir_all(run_dir.join("workspace")).unwrap();
     write_started_journal(&runs, "budget-run");
-    // Current-form run, so it carries the engine writer identity sidecar.
-    std::fs::write(
-        run_dir.join("meta/journal-identity.json"),
-        serde_json::json!({"generator_path": service::DIRECT_FIXTURE.root, "contract_sha256": service::DIRECT_FIXTURE.sha256, "read_bounds": engine::RunReadBounds::from_manifest_with_operational_limits(&service::DIRECT_FIXTURE.manifest, &service::DIRECT_FIXTURE.operational_limits).unwrap()}).to_string(),
-    )
-    .unwrap();
     std::fs::write(run_dir.join("workspace/a.bin"), b"data").unwrap();
     let artifact = artifact_for(b"data");
     std::fs::write(
@@ -2854,21 +2781,12 @@ async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
 }
 
 #[tokio::test]
-async fn snapshot_get_rejects_oversize_before_conditional_304() {
-    use std::collections::BTreeMap;
-    let runs = fresh_runs("snapshot-get");
+async fn dedicated_bounds_reject_before_conditionals_on_real_run_views() {
+    let runs = fresh_runs("real-run-bounds");
     let service = detail_service(&runs);
     let make_state = |limits| limited_state(&service, &runs, limits);
     let state = make_state(service::ArtifactZipLimits::default());
-    let run_id = state
-        .service
-        .start_run(api::StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
+    let run_id = start_hello_run(&state.service).await;
     wait_terminal(&state.service, &run_id).await;
     let response = get_snapshot(&state, &run_id, HeaderMap::new())
         .await
@@ -2920,23 +2838,6 @@ async fn snapshot_get_rejects_oversize_before_conditional_304() {
         .await
         .expect_err("entry overflow must fail");
     assert_eq!(entry_err.problem.status, 422);
-    let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
-async fn bundle_http_default_reject_override_pass_cli_unbounded() {
-    use std::collections::BTreeMap;
-    let runs = fresh_runs("bundle-http");
-    let service = detail_service(&runs);
-    let run_id = service
-        .start_run(api::StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_terminal(&service, &run_id).await;
     let run_dir = service.run_dir_for(&run_id).await.expect("run dir");
     let big = vec![b'x'; 16 * 1024 * 1024 + 1];
     std::fs::write(service::run_workspace_dir(&run_dir).join("big.bin"), &big).expect("big");
@@ -2970,7 +2871,6 @@ async fn bundle_http_default_reject_override_pass_cli_unbounded() {
     )
     .expect("manifest update");
     drop(big);
-    let make_state = |limits| limited_state(&service, &runs, limits);
     let default_state = make_state(service::ArtifactZipLimits::default());
     let default_err = read_run_bundle(State(default_state), Path(run_id.clone()))
         .await
