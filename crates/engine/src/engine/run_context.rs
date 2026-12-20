@@ -4,10 +4,9 @@ pub(crate) use pending::{prune_pending_payloads, resumable_mcp_task};
 
 use crate::{JournalWriter, StepError};
 use api::ConfirmSpec;
-use contract::NodeDef;
-use contract::RetryOnIndeterminate;
-use contract::SideEffects;
+use contract::{NodeDef, RetryOnIndeterminate, SideEffects};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::types::{EngineError, RunContext};
 
@@ -124,14 +123,18 @@ fn decide_operation_guard(
         };
     }
     match record.status {
-        // Started without finish: indeterminate unless explicitly repeated.
-        crate::OperationStatus::Started => match on_indeterminate {
-            RetryOnIndeterminate::Repeat => GuardVerdict::Repeat,
-            RetryOnIndeterminate::Fail => GuardVerdict::Refuse {
-                reason: "has an indeterminate result after interruption; refusing automatic replay"
-                    .into(),
-            },
-        },
+        // Started without finish, or failed indeterminately: indeterminate
+        // unless explicitly repeated.
+        crate::OperationStatus::Started | crate::OperationStatus::FailedIndeterminate => {
+            match on_indeterminate {
+                RetryOnIndeterminate::Repeat => GuardVerdict::Repeat,
+                RetryOnIndeterminate::Fail => GuardVerdict::Refuse {
+                    reason:
+                        "has an indeterminate result after interruption; refusing automatic replay"
+                            .into(),
+                },
+            }
+        }
         crate::OperationStatus::Succeeded => match &record.result {
             Some(result) => GuardVerdict::Resend {
                 result: result.clone(),
@@ -150,13 +153,6 @@ fn decide_operation_guard(
         crate::OperationStatus::FailedClean => GuardVerdict::Start,
         crate::OperationStatus::FailedNoReplay => GuardVerdict::Refuse {
             reason: "failed and cannot be repeated under the same invocation".into(),
-        },
-        crate::OperationStatus::FailedIndeterminate => match on_indeterminate {
-            RetryOnIndeterminate::Repeat => GuardVerdict::Repeat,
-            RetryOnIndeterminate::Fail => GuardVerdict::Refuse {
-                reason: "has an indeterminate result after interruption; refusing automatic replay"
-                    .into(),
-            },
         },
     }
 }
@@ -236,7 +232,6 @@ impl OperationOutcome {
 /// the journal reader: low-entropy secrets still belong in headers sourced
 /// from declared secrets, never in query strings.
 pub fn salted_binding_digest(domain: &str, salt: &str, bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(domain.as_bytes());
     hasher.update([0]);
@@ -279,6 +274,25 @@ pub fn bind_command_stdin(
     Ok(plan)
 }
 
+/// Salted digest of HTTP header names and values, shared by the operation and
+/// safe-read bindings. Header names are case-insensitive: folding to lowercase
+/// keeps the same logical request bound to the same approval digest (E09).
+/// Values are hashed, never journaled in plaintext.
+fn http_headers_digest(headers: &std::collections::BTreeMap<String, String>, salt: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"http-headers-v1");
+    hasher.update([0]);
+    hasher.update(salt.as_bytes());
+    hasher.update([0]);
+    for (key, value) in headers {
+        hasher.update(key.to_ascii_lowercase().as_bytes());
+        hasher.update([0]);
+        hasher.update(value.as_bytes());
+        hasher.update([0]);
+    }
+    hex::encode(hasher.finalize())
+}
+
 /// Canonical content binding for an HTTP side effect: method, a digest of
 /// the sorted request headers, and the body digest. The journaled target
 /// carries redacted query values (`redact_all_query_values`), so two
@@ -304,20 +318,7 @@ pub fn http_operation_details(
     if matches!(method, "GET" | "HEAD") {
         return None;
     }
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(b"http-headers-v1");
-    hasher.update([0]);
-    hasher.update(salt.as_bytes());
-    hasher.update([0]);
-    for (key, value) in headers {
-        // HTTP header names are case-insensitive: fold to lowercase so the
-        // same logical request always binds the same approval digest (E09).
-        hasher.update(key.to_ascii_lowercase().as_bytes());
-        hasher.update([0]);
-        hasher.update(value.as_bytes());
-        hasher.update([0]);
-    }
+    let headers_sha256 = http_headers_digest(headers, salt);
     // Sensitive query values are journaled as a digest only, but they must
     // still bind the approval: a different secret value is a different
     // operation (E09).
@@ -337,7 +338,7 @@ pub fn http_operation_details(
     let body_sha256 = body.map(|body| salted_binding_digest("http-body-v1", salt, body));
     Some(json!({
         "method": method,
-        "headers_sha256": hex::encode(hasher.finalize()),
+        "headers_sha256": headers_sha256,
         "body_sha256": body_sha256,
         "sensitive_query_sha256": (!sensitive_query.is_empty())
             .then(|| hex::encode(sensitive_hasher.finalize())),
@@ -358,22 +359,11 @@ pub fn safe_http_details(
     salt: &str,
     url: &str,
 ) -> Option<Value> {
-    use sha2::{Digest, Sha256};
     let canonical = policy::credential::canonical_http_url(url);
-    let mut hasher = Sha256::new();
-    hasher.update(b"http-headers-v1");
-    hasher.update([0]);
-    hasher.update(salt.as_bytes());
-    hasher.update([0]);
-    for (key, value) in headers {
-        hasher.update(key.to_ascii_lowercase().as_bytes());
-        hasher.update([0]);
-        hasher.update(value.as_bytes());
-        hasher.update([0]);
-    }
+    let headers_sha256 = http_headers_digest(headers, salt);
     Some(json!({
         "method": method,
-        "headers_sha256": hex::encode(hasher.finalize()),
+        "headers_sha256": headers_sha256,
         "url_sha256": salted_binding_digest("http-url-v1", salt, canonical.as_bytes()),
         "safe_read": true,
     }))
@@ -523,7 +513,6 @@ impl RunContext {
     /// approvals live in the run's own journal, never in a shared scope
     /// (E09/Q1).
     pub fn operation_digest(target: &str, details: &Option<Value>) -> Result<String, StepError> {
-        use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(target.as_bytes());
         hasher.update([0]);
@@ -591,6 +580,10 @@ impl RunContext {
         // need measured justification before returning.
         let digest = Self::operation_digest(target, details)?;
         let operation_id = crate::operation_id_for(&self.run_id, &node.id, invocation_id);
+        let refuse = |reason: &str| StepError::Refused {
+            node: node.id.clone(),
+            message: format!("operation `{operation_id}` ({kind} to `{target}`) {reason}"),
+        };
         let mut record = journal
             .state()
             .operation_records
@@ -613,20 +606,10 @@ impl RunContext {
             // accepting them would alias distinct operations under one
             // approval scope (E07/Q1).
             if record.invocation.is_empty() {
-                return Err(StepError::Refused {
-                    node: node.id.clone(),
-                    message: format!(
-                        "operation `{operation_id}` ({kind} to `{target}`) has an empty invocation; refusing as corrupt"
-                    ),
-                });
+                return Err(refuse("has an empty invocation; refusing as corrupt"));
             }
             if record.invocation != invocation_id {
-                return Err(StepError::Refused {
-                    node: node.id.clone(),
-                    message: format!(
-                        "operation `{operation_id}` ({kind} to `{target}`) names a different invocation; refusing as corrupt"
-                    ),
-                });
+                return Err(refuse("names a different invocation; refusing as corrupt"));
             }
         }
         // Generation overflow fails closed: reusing a generation would let a
@@ -652,7 +635,8 @@ impl RunContext {
         // A tools/call may already have started a Tasks request even if the
         // transport returned no handle before interruption. Do not let the
         // re-entry gate regenerate a call (including a new model call ID).
-        let in_flight_policy = if kind.starts_with("mcp-task:") {
+        let mcp_task = kind.starts_with("mcp-task:");
+        let in_flight_policy = if mcp_task {
             RetryOnIndeterminate::Fail
         } else {
             policy
@@ -688,7 +672,7 @@ impl RunContext {
         };
         let retry_policy = match record.as_ref() {
             Some(record) if record.status == crate::OperationStatus::Started => {
-                if kind.starts_with("mcp-task:") {
+                if mcp_task {
                     RetryOnIndeterminate::Fail
                 } else {
                     record.on_indeterminate
@@ -718,10 +702,7 @@ impl RunContext {
                 operation_id: operation_id.clone(),
                 result,
             }),
-            GuardVerdict::Refuse { reason } => Err(StepError::Refused {
-                node: node.id.clone(),
-                message: format!("operation `{operation_id}` ({kind} to `{target}`) {reason}"),
-            }),
+            GuardVerdict::Refuse { reason } => Err(refuse(&reason)),
         }
     }
 
@@ -827,7 +808,6 @@ impl RunContext {
         // results deduplicate to one blob, and the name carries no secret
         // (it is a hash, verified on load before use). Salted names would
         // defeat dedup while adding no secrecy (E07/E09).
-        use sha2::{Digest, Sha256};
         let name = format!("{}.json", hex::encode(Sha256::digest(&bytes)));
         let dir = self.metadata.join("operation-results");
         std::fs::create_dir_all(dir.as_std_path()).map_err(|error| {
@@ -886,7 +866,6 @@ impl RunContext {
                 "operation `{operation_id}` spilled result `{name}` is unavailable: {error}; manual recovery required"
             ))
         })?;
-        use sha2::{Digest, Sha256};
         let expected = name.trim_end_matches(".json");
         if hex::encode(Sha256::digest(&bytes)) != expected {
             return Err(fail(format!(
@@ -974,7 +953,6 @@ impl RunContext {
         let id = match self.contract.manifest.permissions.side_effects_scope {
             SideEffectScope::Content => format!("{}:{kind}:{}", node.id, digest),
             SideEffectScope::Invocation => {
-                use sha2::{Digest as _, Sha256};
                 let invocation = hex::encode(Sha256::digest(invocation_id.as_bytes()));
                 format!("{}:{kind}:{}:{}", node.id, digest, invocation)
             }
