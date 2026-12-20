@@ -1,19 +1,90 @@
 use super::support::*;
 use crate::*;
 use api::{AnswerPayload, ApiError, RunStatus, StartRun};
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use engine::JournalLimits;
 use futures_util::StreamExt as _;
 use serde_json::json;
 use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 
+fn fixture_generators() -> Utf8PathBuf {
+    Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")
+}
+
+fn fresh_run_dir(name: &str) -> Utf8PathBuf {
+    let root = temp_run_dir(name);
+    let _ = std::fs::remove_dir_all(&root);
+    root
+}
+
+fn create_journal(runs: &Utf8Path, id: &str) -> engine::JournalWriter {
+    let meta = runs.join(id).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap()
+}
+
+fn write_run_started(
+    journal: &engine::JournalWriter,
+    generator: &str,
+    generator_path: &Utf8Path,
+    contract_sha256: &str,
+) {
+    journal
+        .event(
+            "run_started",
+            json!({
+                "generator": generator,
+                "generator_path": generator_path,
+                "contract_sha256": contract_sha256,
+                "inputs": {},
+                "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+            }),
+        )
+        .unwrap();
+}
+
+fn llm_contract(root: &Utf8Path, id: &str, name: &str, model_costs: &str) -> contract::Contract {
+    let contract_dir = root.join("contract");
+    std::fs::create_dir_all(&contract_dir).unwrap();
+    std::fs::write(
+        contract_dir.join(contract::MANIFEST_FILE),
+        format!(
+            r#"
+[generator]
+id = "{id}"
+name = "{name}"
+version = "0.1.0"
+
+[llm]
+max_tokens = 1024
+[llm.model]
+provider = "provider"
+model = "model"
+{model_costs}
+
+[[flow]]
+id = "emit"
+type = "write"
+params = {{ content = "x", output_file = "x.txt" }}
+"#
+        ),
+    )
+    .unwrap();
+    contract::Contract::load_with_operational_limits(
+        &contract_dir,
+        &policy::OperationalLimits::default(),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn generator_detail_exposes_bounded_package_tree_identity() {
-    let root = temp_run_dir("generator-detail-package-identity");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let root = fresh_run_dir("generator-detail-package-identity");
+    let generators = fixture_generators();
     let service = test_service(vec![generators.clone()], root.clone());
     let detail = service
         .describe("hello-template")
@@ -31,11 +102,8 @@ async fn generator_detail_exposes_bounded_package_tree_identity() {
 
 #[tokio::test]
 async fn reviewed_package_mismatch_fails_before_run_side_effects() {
-    let root = temp_run_dir("start-package-mismatch");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.clone());
+    let root = fresh_run_dir("start-package-mismatch");
+    let service = test_service(vec![fixture_generators()], root.clone());
     let detail = service.describe("hello-template").await.expect("detail");
     let wrong = if detail.package_sha256.starts_with('0') {
         format!("1{}", &detail.package_sha256[1..])
@@ -62,11 +130,8 @@ async fn reviewed_package_mismatch_fails_before_run_side_effects() {
 
 #[tokio::test]
 async fn snapshot_and_cost_endpoint_expose_terminal_metrics() {
-    let root = temp_run_dir("cost-metrics");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], root.clone());
+    let root = fresh_run_dir("cost-metrics");
+    let service = test_service(vec![fixture_generators()], root.clone());
     let id = service
         .start_run(StartRun {
             generator_id: "hello-template".into(),
@@ -93,8 +158,7 @@ async fn snapshot_and_cost_endpoint_expose_terminal_metrics() {
 
 #[tokio::test]
 async fn cost_endpoint_preserves_missing_terminal_metrics_as_unavailable() {
-    let root = temp_run_dir("missing-terminal-metrics");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("missing-terminal-metrics");
     let service = test_service(vec![], root.clone());
     for (id, kind, payload, status) in [
         (
@@ -110,21 +174,14 @@ async fn cost_endpoint_preserves_missing_terminal_metrics_as_unavailable() {
             RunStatus::Failed,
         ),
     ] {
-        let meta = root.join(id).join("meta");
-        std::fs::create_dir_all(&meta).unwrap();
-        let journal_path = meta.join("journal.jsonl");
-        let journal = engine::JournalWriter::create(&journal_path, id, false, None).unwrap();
-        journal
-            .event(
-                "run_started",
-                json!({"generator": "recovery-fixture@0.1.0",
-                    "generator_path": crate::DIRECT_FIXTURE.root,
-                    "contract_sha256": crate::DIRECT_FIXTURE.sha256, "inputs": {},
-                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                    "elapsed_budget_mode": "wall_clock"}),
-            )
-            .unwrap();
+        let journal = create_journal(&root, id);
+        let journal_path = root.join(id).join("meta").join("journal.jsonl");
+        write_run_started(
+            &journal,
+            "recovery-fixture@0.1.0",
+            &crate::DIRECT_FIXTURE.root,
+            &crate::DIRECT_FIXTURE.sha256,
+        );
         drop(journal);
         engine::JournalWriter::append_single_event(
             &journal_path,
@@ -158,12 +215,9 @@ async fn cost_endpoint_preserves_missing_terminal_metrics_as_unavailable() {
 
 #[tokio::test]
 async fn concurrent_hitl_sessions_keep_answers_and_artifacts_isolated() {
-    let root = temp_run_dir("concurrent-hitl");
-    let _ = std::fs::remove_dir_all(&root);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
+    let root = fresh_run_dir("concurrent-hitl");
     let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
+        vec![fixture_generators()],
         root.clone(),
         None,
         8,
@@ -250,8 +304,7 @@ async fn concurrent_hitl_sessions_keep_answers_and_artifacts_isolated() {
 
 #[tokio::test]
 async fn shared_journal_poll_rejects_event_body_above_limit_with_newline() {
-    let run_dir = temp_run_dir("shared-journal-event-limit");
-    let _ = std::fs::remove_dir_all(&run_dir);
+    let run_dir = fresh_run_dir("shared-journal-event-limit");
     let meta_dir = run_meta_dir(&run_dir);
     std::fs::create_dir_all(&meta_dir).expect("run metadata should be created");
     // Explicit max only: the poller enforces the given journal event bound.
@@ -307,12 +360,9 @@ async fn oversized_observation_stream_is_refused_before_delivery() {
     // stream without a bound. An audit file above the run's effective
     // limit is refused with TooLarge at open, exactly like the durable
     // stream, instead of being read whole and merged.
-    let runs = temp_run_dir("audit-stream-bound");
-    let _ = std::fs::remove_dir_all(&runs);
+    let runs = fresh_run_dir("audit-stream-bound");
     let _temp_guard = TempGuard(runs.clone());
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], runs.clone());
+    let service = test_service(vec![fixture_generators()], runs.clone());
     let id = start_ask_user_and_answer(&service, "brief").await;
     assert_eq!(
         wait_for_terminal_snapshot(&service, &id).await.state,
@@ -356,11 +406,8 @@ async fn oversized_observation_stream_is_refused_before_delivery() {
 async fn snapshot_exposes_generator_id_without_parsing_run_id() {
     // C03: snapshots carry the generator id explicitly so UUID hyphens
     // never leak into parsed ids.
-    let runs = temp_run_dir("snapshot-generator-id");
-    let _ = std::fs::remove_dir_all(&runs);
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let service = test_service(vec![generators], runs.clone());
+    let runs = fresh_run_dir("snapshot-generator-id");
+    let service = test_service(vec![fixture_generators()], runs.clone());
     let id = start_ask_user_and_answer(&service, "brief").await;
     let snapshot = wait_for_terminal_snapshot(&service, &id).await;
     assert_eq!(snapshot.generator_id.as_str(), "ask-user");
@@ -378,21 +425,14 @@ async fn snapshot_exposes_generator_id_without_parsing_run_id() {
 async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
     const MARKER: &str = "qcg has not proved that the effect stopped";
 
-    fn write_terminal_run(runs: &Utf8PathBuf, id: &str, diagnostic: bool) {
-        let meta = runs.join(id).join("meta");
-        std::fs::create_dir_all(&meta).unwrap();
-        let journal =
-            engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-        journal
-            .event(
-                "run_started",
-                json!({
-                    "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
-                    "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                    "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-                }),
-            )
-            .unwrap();
+    fn write_terminal_run(runs: &Utf8Path, id: &str, diagnostic: bool) {
+        let journal = create_journal(runs, id);
+        write_run_started(
+            &journal,
+            "demo@1.0.0",
+            &crate::DIRECT_FIXTURE.root,
+            &crate::DIRECT_FIXTURE.sha256,
+        );
         journal
             .event(
                 "effect_intent",
@@ -413,8 +453,7 @@ async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
         drop(journal);
     }
 
-    let runs = temp_run_dir("snapshot-unresolved-effect");
-    let _ = std::fs::remove_dir_all(&runs);
+    let runs = fresh_run_dir("snapshot-unresolved-effect");
     write_terminal_run(&runs, "unresolved", true);
     write_terminal_run(&runs, "clean", false);
     let service = test_service(vec![], runs.clone());
@@ -468,21 +507,13 @@ async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
     // outcome closes it.
     {
         let settled_id = "settled";
-        let meta = runs.join(settled_id).join("meta");
-        std::fs::create_dir_all(&meta).unwrap();
-        let journal =
-            engine::JournalWriter::create(&meta.join("journal.jsonl"), settled_id, false, None)
-                .unwrap();
-        journal
-            .event(
-                "run_started",
-                json!({
-                    "generator": "demo@1.0.0", "generator_path": crate::DIRECT_FIXTURE.root, "contract_sha256": crate::DIRECT_FIXTURE.sha256,
-                    "inputs": {}, "resource_hashes": [], "step_budget_baseline": api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                    "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-                }),
-            )
-            .unwrap();
+        let journal = create_journal(&runs, settled_id);
+        write_run_started(
+            &journal,
+            "demo@1.0.0",
+            &crate::DIRECT_FIXTURE.root,
+            &crate::DIRECT_FIXTURE.sha256,
+        );
         journal
             .event(
                 "effect_intent",
@@ -509,55 +540,21 @@ async fn snapshot_surfaces_unresolved_effect_diagnostic_from_journal() {
 
 #[tokio::test]
 async fn cost_metrics_treat_unmetered_search_as_unpriced() {
-    let root = temp_run_dir("search-priced");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("search-priced");
     let service = test_service(vec![], root.clone());
-    let contract_dir = root.join("contract");
-    std::fs::create_dir_all(&contract_dir).unwrap();
-    std::fs::write(
-        contract_dir.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "search-fixture"
-name = "Search Fixture"
-version = "0.1.0"
-
-[llm]
-max_tokens = 1024
-[llm.model]
-provider = "provider"
-model = "model"
-input_cost_per_million_usd = 2.0
-output_cost_per_million_usd = 10.0
-
-[[flow]]
-id = "emit"
-type = "write"
-params = { content = "x", output_file = "x.txt" }
-"#,
-    )
-    .unwrap();
-    let contract = contract::Contract::load_with_operational_limits(
-        &contract_dir,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
-    let meta = root.join("search-call").join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), "search-call", false, None)
-            .unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({"generator": "search-fixture@0.1.0",
-                "generator_path": contract.root,
-                "contract_sha256": contract.sha256, "inputs": {},
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock"}),
-        )
-        .unwrap();
+    let contract = llm_contract(
+        &root,
+        "search-fixture",
+        "Search Fixture",
+        "input_cost_per_million_usd = 2.0\noutput_cost_per_million_usd = 10.0",
+    );
+    let journal = create_journal(&root, "search-call");
+    write_run_started(
+        &journal,
+        "search-fixture@0.1.0",
+        &contract.root,
+        &contract.sha256,
+    );
     journal
         .event(
             "llm_call",
@@ -582,25 +579,13 @@ params = { content = "x", output_file = "x.txt" }
     // empty call list, so the marker in `run_cost_metrics` alone must keep the
     // run unpriced.
     let meta = root.join("search-route-failed").join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal = engine::JournalWriter::create(
-        &meta.join("journal.jsonl"),
-        "search-route-failed",
-        false,
-        None,
-    )
-    .unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({"generator": "search-fixture@0.1.0",
-                "generator_path": contract.root,
-                "contract_sha256": contract.sha256, "inputs": {},
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock"}),
-        )
-        .unwrap();
+    let journal = create_journal(&root, "search-route-failed");
+    write_run_started(
+        &journal,
+        "search-fixture@0.1.0",
+        &contract.root,
+        &contract.sha256,
+    );
     // A search liability makes the engine write this otherwise observational
     // event durably. The writer keeps that choice internal, so append the
     // durable record here; the next writer event resynchronizes from it.
@@ -653,55 +638,21 @@ async fn cost_metrics_treat_unresolved_llm_liability_as_unpriced() {
     // while the settled amount stays at the priced charge. Without the
     // folded `unresolved_llm_cost` gate the priced call alone would label
     // the subtotal fully priced.
-    let root = temp_run_dir("llm-liability-priced");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("llm-liability-priced");
     let service = test_service(vec![], root.clone());
-    let contract_dir = root.join("contract");
-    std::fs::create_dir_all(&contract_dir).unwrap();
-    std::fs::write(
-        contract_dir.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "llm-liability-fixture"
-name = "LLM Liability Fixture"
-version = "0.1.0"
-
-[llm]
-max_tokens = 1024
-[llm.model]
-provider = "provider"
-model = "model"
-input_cost_per_million_usd = 2.0
-output_cost_per_million_usd = 10.0
-
-[[flow]]
-id = "emit"
-type = "write"
-params = { content = "x", output_file = "x.txt" }
-"#,
-    )
-    .unwrap();
-    let contract = contract::Contract::load_with_operational_limits(
-        &contract_dir,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
-    let meta = root.join("llm-liability").join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), "llm-liability", false, None)
-            .unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({"generator": "llm-liability-fixture@0.1.0",
-                "generator_path": contract.root,
-                "contract_sha256": contract.sha256, "inputs": {},
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock"}),
-        )
-        .unwrap();
+    let contract = llm_contract(
+        &root,
+        "llm-liability-fixture",
+        "LLM Liability Fixture",
+        "input_cost_per_million_usd = 2.0\noutput_cost_per_million_usd = 10.0",
+    );
+    let journal = create_journal(&root, "llm-liability");
+    write_run_started(
+        &journal,
+        "llm-liability-fixture@0.1.0",
+        &contract.root,
+        &contract.sha256,
+    );
     journal
         .event(
             "llm_call",
@@ -766,57 +717,22 @@ async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
     // rate: the journaled figure is exact-or-higher, never an exact
     // metering. `run_cost_metrics.priced` reuses the not-exact signal; an
     // explicit-zero settlement with the same counters stays priced.
-    let root = temp_run_dir("cache-estimate-priced");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_run_dir("cache-estimate-priced");
     let service = test_service(vec![], root.clone());
-    let contract_dir = root.join("contract");
-    std::fs::create_dir_all(&contract_dir).unwrap();
-    std::fs::write(
-        contract_dir.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "cache-fixture"
-name = "Cache Fixture"
-version = "0.1.0"
-
-[llm]
-max_tokens = 1024
-[llm.model]
-provider = "provider"
-model = "model"
-input_cost_per_million_usd = 1.0
-output_cost_per_million_usd = 1.0
-cache_read_input_cost_per_million_usd = 1.0
-cache_creation_input_cost_per_million_usd = 2.0
-
-[[flow]]
-id = "emit"
-type = "write"
-params = { content = "x", output_file = "x.txt" }
-"#,
-    )
-    .unwrap();
-    let contract = contract::Contract::load_with_operational_limits(
-        &contract_dir,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
+    let contract = llm_contract(
+        &root,
+        "cache-fixture",
+        "Cache Fixture",
+        "input_cost_per_million_usd = 1.0\noutput_cost_per_million_usd = 1.0\ncache_read_input_cost_per_million_usd = 1.0\ncache_creation_input_cost_per_million_usd = 2.0",
+    );
     for (id, estimated) in [("cache-estimated", true), ("cache-exact", false)] {
-        let meta = root.join(id).join("meta");
-        std::fs::create_dir_all(&meta).unwrap();
-        let journal =
-            engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-        journal
-            .event(
-                "run_started",
-                json!({"generator": "cache-fixture@0.1.0",
-                    "generator_path": contract.root,
-                    "contract_sha256": contract.sha256, "inputs": {},
-                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                    "elapsed_budget_mode": "wall_clock"}),
-            )
-            .unwrap();
+        let journal = create_journal(&root, id);
+        write_run_started(
+            &journal,
+            "cache-fixture@0.1.0",
+            &contract.root,
+            &contract.sha256,
+        );
         let mut call = json!({"node": "generate", "provider": "provider", "model": "model",
             "max_tokens": 16,
             "tokens": {"input": 100, "output": 0, "cached_input": 0, "cache_creation_input": 0},
