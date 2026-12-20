@@ -62,8 +62,17 @@ fn service_with(
     mode: RunStoreMode,
     deployment: ServiceDeploymentPolicy,
 ) -> LocalService {
+    service_with_generators(runs, vec![], mode, deployment)
+}
+
+fn service_with_generators(
+    runs: &Utf8Path,
+    generators: Vec<Utf8PathBuf>,
+    mode: RunStoreMode,
+    deployment: ServiceDeploymentPolicy,
+) -> LocalService {
     LocalService::with_generator_roots_policy_and_store_mode(
-        vec![],
+        generators,
         runs.to_owned(),
         None,
         policy::DEFAULT_MAX_ACTIVE_RUNS,
@@ -86,6 +95,20 @@ fn page(limit: usize) -> RunPage {
         limit,
         ..Default::default()
     }
+}
+
+fn generator_page(generator: &str, limit: usize) -> RunPage {
+    RunPage {
+        generator_id: Some(generator.into()),
+        ..page(limit)
+    }
+}
+
+/// A temporary run root with its cleanup guard.
+fn temp_root(name: &str) -> (Utf8PathBuf, TempGuard) {
+    let root = temp_run_dir(name);
+    let guard = TempGuard(root.clone());
+    (root, guard)
 }
 
 async fn ids(service: &LocalService, page: RunPage) -> Vec<String> {
@@ -131,6 +154,25 @@ fn since_bound() -> chrono::DateTime<chrono::FixedOffset> {
     chrono::DateTime::parse_from_rfc3339("2026-01-02T12:00:00Z").unwrap()
 }
 
+type RunSpec<'a> = (&'a str, &'a str, &'a str, Option<&'a str>);
+
+/// Writes `runs` into a fresh shared root, warms the index with `warm`
+/// (expecting `warm_ids`), and returns the root with its reader.
+async fn warm_runs(
+    name: &str,
+    runs: &[RunSpec<'_>],
+    warm: RunPage,
+    warm_ids: &[&str],
+) -> (Utf8PathBuf, TempGuard, LocalService) {
+    let (root, guard) = temp_root(name);
+    for &(id, started_at, generator, status) in runs {
+        write_run(&root, id, started_at, generator, status);
+    }
+    let reader = service(&root);
+    assert_eq!(ids(&reader, warm).await.as_slice(), warm_ids);
+    (root, guard, reader)
+}
+
 /// Two `B` runs whose `old` row sorts below `since` and whose `guard` row
 /// sorts above it, warmed into the shared index.
 async fn warm_since_bucket(
@@ -139,26 +181,27 @@ async fn warm_since_bucket(
     guard_started_at: &str,
     warm: &[&str],
 ) -> (Utf8PathBuf, TempGuard, LocalService) {
-    let root = temp_run_dir(name);
-    let guard = TempGuard(root.clone());
-    write_run(
-        &root,
-        "old",
-        "2026-01-01T00:00:00Z",
-        old_generator,
-        Some("success"),
-    );
-    write_run(&root, "guard", guard_started_at, "B", Some("success"));
-    let reader = service(&root);
-    assert_eq!(ids(&reader, since_page(None)).await.as_slice(), warm);
-    (root, guard, reader)
+    warm_runs(
+        name,
+        &[
+            (
+                "old",
+                "2026-01-01T00:00:00Z",
+                old_generator,
+                Some("success"),
+            ),
+            ("guard", guard_started_at, "B", Some("success")),
+        ],
+        since_page(None),
+        warm,
+    )
+    .await
 }
 
 #[tokio::test]
 async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
     for mode in [RunStoreMode::Exclusive, RunStoreMode::SharedFilesystem] {
-        let root = temp_run_dir("run-page-incomplete-fork");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = temp_root("run-page-incomplete-fork");
         let service = service_mode(&root, mode);
         let run_dir = root.join("child");
         let meta = run_dir.join("meta");
@@ -245,8 +288,7 @@ async fn incomplete_fork_is_hidden_until_its_own_queue_is_committed() {
 #[tokio::test]
 async fn a_page_validates_the_runs_it_examines_not_unrelated_history() {
     for mode in [RunStoreMode::Exclusive, RunStoreMode::SharedFilesystem] {
-        let root = temp_run_dir("run-page-validation");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = temp_root("run-page-validation");
         for (index, id) in ["r1", "r2", "r3", "r4"].into_iter().enumerate() {
             write_run(
                 &root,
@@ -287,8 +329,7 @@ async fn a_page_validates_the_runs_it_examines_not_unrelated_history() {
 
 #[tokio::test]
 async fn warm_page_requests_do_no_journal_reads_proportional_to_history() {
-    let root = temp_run_dir("run-page-bounded");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-bounded");
     for index in 0..60 {
         write_run(
             &root,
@@ -345,8 +386,7 @@ async fn warm_page_requests_do_no_journal_reads_proportional_to_history() {
 async fn shared_generation_failures_and_interrupted_writes_force_capped_censuses() {
     use crate::run_dirs::{change_run_membership, init_membership_generation};
 
-    let root = temp_run_dir("run-page-membership-failures");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-membership-failures");
     write_run(&root, "a", "2026-01-02T00:00:00Z", "demo", Some("success"));
     let reader = service(&root);
     let store = &reader.inner.read_store;
@@ -410,8 +450,7 @@ async fn a_peer_process_exit_after_advancing_generation_invalidates_a_warm_index
         // The OS releases the lock without running the guard destructor.
         std::process::exit(74);
     }
-    let root = temp_run_dir("run-page-membership-process-exit");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-membership-process-exit");
     write_run(&root, "a", "2026-01-02T00:00:00Z", "demo", Some("success"));
     let reader = service(&root);
     let scanned = || reader.inner.read_store.enumerated.load(Ordering::Relaxed);
@@ -430,31 +469,23 @@ async fn a_peer_process_exit_after_advancing_generation_invalidates_a_warm_index
 
 #[tokio::test]
 async fn peer_service_list_observes_membership_and_state_changes() {
-    let root = temp_run_dir("run-page-shared-peers");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-shared-peers");
     let runs = root.join("runs");
     let generators = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/generators")
         .to_owned();
     let make_service = || {
-        LocalService::with_generator_roots_policy_and_store_mode(
+        service_with_generators(
+            &runs,
             vec![generators.clone()],
-            runs.clone(),
-            None,
-            policy::DEFAULT_MAX_ACTIVE_RUNS,
-            policy::DEFAULT_MAX_TRACKED_RUNS,
             RunStoreMode::SharedFilesystem,
             ServiceDeploymentPolicy::default(),
         )
-        .unwrap()
     };
     let owner = make_service();
     let peer = make_service();
     let scanned = || peer.inner.read_store.enumerated.load(Ordering::Relaxed);
-    let filtered = || RunPage {
-        generator_id: Some("ask-user".into()),
-        ..page(10)
-    };
+    let filtered = || generator_page("ask-user", 10);
     assert!(ids(&peer, filtered()).await.is_empty());
 
     let id = owner
@@ -529,8 +560,7 @@ async fn peer_service_list_observes_membership_and_state_changes() {
 #[tokio::test]
 async fn a_replaced_journal_reorders_the_page_it_is_listed_on() {
     for mode in [RunStoreMode::Exclusive, RunStoreMode::SharedFilesystem] {
-        let root = temp_run_dir("run-page-replaced");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = temp_root("run-page-replaced");
         write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
         write_run(&root, "b", "2026-01-02T00:00:00Z", "demo", Some("success"));
         let service = service_mode(&root, mode);
@@ -542,202 +572,172 @@ async fn a_replaced_journal_reorders_the_page_it_is_listed_on() {
         };
         assert_eq!(ids(&service, query).await, ["b"]);
         assert_eq!(ids(&service, page(10)).await, ["b", "a"]);
-        let other = RunPage {
-            generator_id: Some("other".into()),
-            ..page(10)
-        };
+        let other = generator_page("other", 10);
         assert_eq!(ids(&service, other).await, ["a"]);
     }
 }
 
 #[tokio::test]
-async fn shared_new_generator_first_finds_replaced_journal() {
-    let root = temp_run_dir("run-page-new-generator-first");
-    let _guard = TempGuard(root.clone());
-    write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
-    let reader = service(&root);
-    // Warm the complete shared index under the old generator: only `demo`
-    // has a secondary-order bucket afterwards.
-    let demo = || RunPage {
-        generator_id: Some("demo".into()),
-        ..page(10)
-    };
-    assert_eq!(ids(&reader, demo()).await, ["a"]);
-    // Replace the journal at the same run ID with a different generator.
-    // Membership is untouched, so the cached facts still point at `demo`.
-    replace_run(&root, "a", "2026-01-02T00:00:00Z", "other", Some("success"));
-    // The new generator has no bucket yet: querying it first must still find
-    // the replaced run via the census stamp-check fallback, not an
-    // authoritative empty page.
-    let other = || RunPage {
-        generator_id: Some("other".into()),
-        ..page(10)
-    };
-    assert_eq!(ids(&reader, other()).await, ["a"]);
-    // The old generator no longer matches, and the unfiltered page sees the
-    // replacement's fresh identity.
-    assert!(ids(&reader, demo()).await.is_empty());
-    assert_eq!(ids(&reader, page(10)).await, ["a"]);
-}
-
-#[tokio::test]
 async fn populated_bucket_replacement_found_without_state_filter() {
-    let root = temp_run_dir("run-page-populated-bucket");
-    let _guard = TempGuard(root.clone());
-    write_run(&root, "a", "2026-01-01T00:00:00Z", "old", Some("success"));
-    write_run(
-        &root,
-        "b",
-        "2026-01-02T00:00:00Z",
-        "target",
-        Some("success"),
-    );
-    let reader = service(&root);
-    let target = |limit| RunPage {
-        generator_id: Some("target".into()),
-        descending: true,
-        ..page(limit)
-    };
-    // Warm the complete shared index: both generator buckets exist.
-    assert_eq!(ids(&reader, target(10)).await, ["b"]);
-    // A warm cursor-free page stays page-proportional: no census
-    // re-enumeration on an unchanged store, including across a background
-    // rescan that finds no moved stamps.
-    {
-        let store = &reader.inner.read_store;
-        let enumerated = store.enumerated.load(Ordering::Relaxed);
-        assert_eq!(ids(&reader, target(10)).await, ["b"]);
-        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
-        reader.refresh_shared_runs().await.unwrap();
-        assert_eq!(ids(&reader, target(10)).await, ["b"]);
-        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+    struct Case<'a> {
+        name: &'a str,
+        runs: &'a [RunSpec<'a>],
+        target: &'a str,
+        warm: &'a [&'a str],
+        replaced: (&'a str, &'a str),
+        page_ids: &'a [&'a str],
     }
-    // Replace `a` in place with a newer `target` journal; membership is
-    // untouched, so the cached facts still point at `old`.
-    replace_run(
-        &root,
-        "a",
-        "2026-01-03T00:00:00Z",
-        "target",
-        Some("success"),
-    );
-    // The background shared rescan stamp-validates cached facts and
-    // invalidates the index when the replacement moved the stamp; the next
-    // filtered page then censuses and finds both runs.
-    reader.refresh_shared_runs().await.unwrap();
-    let response = reader.list_run_page(target(10)).await.unwrap();
-    assert_eq!(item_ids(&response), ["a", "b"]);
-    assert_eq!(response.next_cursor, None);
-    let first = reader.list_run_page(target(1)).await.unwrap();
-    assert_eq!(first.items[0].run_id, "a");
-    let cursor = first.next_cursor.clone().expect("lookahead sets a cursor");
-    assert_eq!(cursor, format!("{}|a", first.items[0].started_at));
-    let (at, id) = cursor.split_once('|').unwrap();
-    let second = reader
-        .list_run_page(RunPage {
-            cursor: Some((at.into(), id.into())),
-            ..target(1)
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        second
-            .items
-            .iter()
-            .map(|item| item.run_id.as_str())
-            .collect::<Vec<_>>(),
-        ["b"]
-    );
-    assert_eq!(second.next_cursor, None);
+    const OK: Option<&str> = Some("success");
+    let cases: &[Case<'_>] = &[
+        Case {
+            name: "single stale row",
+            runs: &[
+                ("a", "2026-01-01T00:00:00Z", "old", OK),
+                ("b", "2026-01-02T00:00:00Z", "target", OK),
+            ],
+            target: "target",
+            warm: &["b"],
+            replaced: ("a", "2026-01-03T00:00:00Z"),
+            page_ids: &["a", "b"],
+        },
+        Case {
+            name: "continuation past the replacement",
+            runs: &[
+                ("old", "2026-01-01T00:00:00Z", "A", OK),
+                ("b", "2026-01-02T00:00:00Z", "B", OK),
+                ("c", "2026-01-03T00:00:00Z", "B", OK),
+            ],
+            target: "B",
+            warm: &["c", "b"],
+            replaced: ("old", "2026-01-04T00:00:00Z"),
+            page_ids: &["old", "c", "b"],
+        },
+    ];
+    for case in cases {
+        let target = |limit| RunPage {
+            generator_id: Some(case.target.into()),
+            descending: true,
+            ..page(limit)
+        };
+        let (root, _guard, reader) = warm_runs(
+            &format!("run-page-populated-bucket-{}", case.name.replace(' ', "-")),
+            case.runs,
+            target(10),
+            case.warm,
+        )
+        .await;
+        // A warm cursor-free page stays page-proportional: no census
+        // re-enumeration on an unchanged store, including across a background
+        // rescan that finds no moved stamps.
+        {
+            let store = &reader.inner.read_store;
+            let enumerated = store.enumerated.load(Ordering::Relaxed);
+            assert_eq!(
+                ids(&reader, target(10)).await.as_slice(),
+                case.warm,
+                "{}",
+                case.name
+            );
+            assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+            reader.refresh_shared_runs().await.unwrap();
+            assert_eq!(
+                ids(&reader, target(10)).await.as_slice(),
+                case.warm,
+                "{}",
+                case.name
+            );
+            assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+        }
+        // Replace the old journal in place; membership is untouched, so the
+        // cached facts still name the old generator and stamp. The background
+        // rescan stamp-validates them and invalidates the index, so the next
+        // pages census and return every run exactly once in order.
+        let (id, started_at) = case.replaced;
+        replace_run(&root, id, started_at, case.target, OK);
+        reader.refresh_shared_runs().await.unwrap();
+        let mut got = Vec::new();
+        let mut cursor = None;
+        loop {
+            let response = reader
+                .list_run_page(RunPage {
+                    cursor: cursor.clone(),
+                    ..target(1)
+                })
+                .await
+                .unwrap();
+            got.extend(response.items.iter().map(|item| item.run_id.clone()));
+            match response.next_cursor {
+                Some(next) => {
+                    let last = response.items.last().unwrap();
+                    assert_eq!(
+                        next,
+                        format!("{}|{}", last.started_at, last.run_id),
+                        "{}",
+                        case.name
+                    );
+                    let (at, id) = next.split_once('|').unwrap();
+                    cursor = Some((at.into(), id.into()));
+                }
+                None => break,
+            }
+        }
+        assert_eq!(
+            got.iter().map(String::as_str).collect::<Vec<_>>(),
+            case.page_ids,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            reader.list_run_page(target(10)).await.unwrap().next_cursor,
+            None,
+            "{}",
+            case.name
+        );
+    }
 }
 
 #[tokio::test]
-async fn populated_bucket_limit_one_first_page_finds_newer_replacement() {
-    let root = temp_run_dir("run-page-populated-bucket-limit-one");
-    let _guard = TempGuard(root.clone());
-    write_run(&root, "old", "2026-01-01T00:00:00Z", "A", Some("success"));
-    write_run(&root, "b", "2026-01-02T00:00:00Z", "B", Some("success"));
-    write_run(&root, "c", "2026-01-03T00:00:00Z", "B", Some("success"));
-    let reader = service(&root);
-    let target = |limit| RunPage {
-        generator_id: Some("B".into()),
-        descending: true,
-        ..page(limit)
-    };
-    // Warm the complete shared index: the `B` bucket holds `b` and `c`
-    // while `old` still names `A`.
-    assert_eq!(ids(&reader, target(10)).await, ["c", "b"]);
-    // A warm cursor-free page stays page-proportional: no census
-    // re-enumeration on an unchanged store, including across a background
-    // rescan that finds no moved stamps.
-    {
-        let store = &reader.inner.read_store;
-        let enumerated = store.enumerated.load(Ordering::Relaxed);
-        assert_eq!(ids(&reader, target(1)).await, ["c"]);
-        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
-        reader.refresh_shared_runs().await.unwrap();
-        assert_eq!(ids(&reader, target(1)).await, ["c"]);
-        assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
-    }
-    // Replace `old` in place with the newest `B` journal; membership is
-    // untouched, so the cached facts still point at `A`.
-    std::fs::remove_dir_all(root.join("old")).unwrap();
-    write_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
-    // With limit=1 the stale `B` bucket alone would serve `c` with a
-    // continuation past the replacement; the background shared rescan
-    // stamp-validates and invalidates, so the next census finds `old` first
-    // with `b` and `c` after it.
-    reader.refresh_shared_runs().await.unwrap();
-    let first = reader.list_run_page(target(1)).await.unwrap();
-    assert_eq!(item_ids(&first), ["old"]);
-    assert!(first.next_cursor.is_some());
-}
-
-#[tokio::test]
-async fn populated_bucket_replacement_found_with_state_filter() {
+async fn populated_bucket_replacement_found_across_filters() {
     // A replacement that changes state is invisible to the stale generator
     // probe whether another run still matches it or not, and whether the
     // replacement moved buckets or stayed in its own.
-    let cases: &[(&str, &str, &str, &[&str])] = &[
-        ("moved bucket", "old", "target", &["b"]),
-        ("same bucket", "demo", "demo", &["a", "b"]),
+    let state_cases: &[(&str, &str, &str, &[&str])] = &[
+        ("moved bucket", "old", "target", &["guard"]),
+        ("same bucket", "demo", "demo", &["old", "guard"]),
     ];
-    for &(name, old_generator, target_generator, warm) in cases {
-        let root = temp_run_dir(&format!("run-page-bucket-state-{old_generator}"));
-        let _guard = TempGuard(root.clone());
-        write_run(
-            &root,
-            "a",
-            "2026-01-01T00:00:00Z",
-            old_generator,
-            Some("success"),
-        );
-        write_run(
-            &root,
-            "b",
-            "2026-01-02T00:00:00Z",
-            target_generator,
-            Some("success"),
-        );
-        let reader = service(&root);
-        let target = || RunPage {
-            generator_id: Some(target_generator.into()),
-            ..page(10)
-        };
-        // Warm the complete shared index: both generator buckets exist, and
-        // `b` still matches the stale generator+cursor probe below.
-        assert_eq!(ids(&reader, target()).await.as_slice(), warm, "{name}");
-        // Replace `a` in place with a newer failed journal; membership is
+    for &(name, old_generator, target_generator, warm) in state_cases {
+        let target = || generator_page(target_generator, 10);
+        let (root, _guard, reader) = warm_runs(
+            &format!("run-page-bucket-state-{old_generator}"),
+            &[
+                (
+                    "old",
+                    "2026-01-01T00:00:00Z",
+                    old_generator,
+                    Some("success"),
+                ),
+                (
+                    "guard",
+                    "2026-01-02T00:00:00Z",
+                    target_generator,
+                    Some("success"),
+                ),
+            ],
+            target(),
+            warm,
+        )
+        .await;
+        // Replace `old` in place with a newer failed journal; membership is
         // untouched, so the cached facts still describe the old run.
         replace_run(
             &root,
-            "a",
+            "old",
             "2026-01-03T00:00:00Z",
             target_generator,
             Some("failed"),
         );
         // Only the background rescan's stamp check finds the replaced failed
-        // run; the stale probe would conclude empty because `b` still matches.
+        // run; the stale probe would conclude empty because `guard` still matches.
         reader.refresh_shared_runs().await.unwrap();
         let failed = reader
             .list_run_page(RunPage {
@@ -746,7 +746,7 @@ async fn populated_bucket_replacement_found_with_state_filter() {
             })
             .await
             .unwrap();
-        assert_eq!(item_ids(&failed), ["a"], "{name}");
+        assert_eq!(item_ids(&failed), ["old"], "{name}");
         assert_eq!(failed.next_cursor, None, "{name}");
         let succeeded = reader
             .list_run_page(RunPage {
@@ -755,15 +755,11 @@ async fn populated_bucket_replacement_found_with_state_filter() {
             })
             .await
             .unwrap();
-        assert_eq!(item_ids(&succeeded), ["b"], "{name}");
+        assert_eq!(item_ids(&succeeded), ["guard"], "{name}");
     }
-}
-
-#[tokio::test]
-async fn populated_bucket_replacement_found_with_since_filter() {
-    // A replaced journal moves its stamp above the since bound while the
-    // cached fact still sorts it below: the rescan's stamp check must
-    // invalidate whether the run was alone in its bucket or shared it.
+    // A replaced journal moves its stamp above the since bound while the cached
+    // fact still sorts it below: the rescan's stamp check must invalidate
+    // whether the run was alone in its bucket or shared it.
     // name, old generator, guard started_at, replacement started_at, warm, expected
     type SinceCase<'a> = (
         &'a str,
@@ -773,7 +769,7 @@ async fn populated_bucket_replacement_found_with_since_filter() {
         &'a [&'a str],
         &'a [&'a str],
     );
-    let cases: &[SinceCase<'_>] = &[
+    let since_cases: &[SinceCase<'_>] = &[
         (
             "different bucket",
             "A",
@@ -791,26 +787,31 @@ async fn populated_bucket_replacement_found_with_since_filter() {
             &["old", "guard"],
         ),
     ];
-    for &(name, old_generator, guard_started_at, replacement_started_at, warm, expected) in cases {
-        let (root, _guard, reader) = warm_since_bucket(
+    for &(name, old_generator, guard_started_at, replacement_started_at, warm, expected) in
+        since_cases
+    {
+        let (root, _guard, reader) = warm_runs(
             &format!("run-page-since-{old_generator}"),
-            old_generator,
-            guard_started_at,
+            &[
+                (
+                    "old",
+                    "2026-01-01T00:00:00Z",
+                    old_generator,
+                    Some("success"),
+                ),
+                ("guard", guard_started_at, "B", Some("success")),
+            ],
+            since_page(None),
             warm,
         )
         .await;
-        // Replace `old` out of band with a newer `B` journal above the since
-        // bound; membership is untouched, so the cached fact keeps the old
-        // generator and started_at.
         replace_run(&root, "old", replacement_started_at, "B", Some("success"));
-        // The real rescan path stamp-validates cached facts and invalidates
-        // the index when the stamp moved; the next filtered page then censuses.
         reader.refresh_shared_runs().await.unwrap();
         let response = reader
             .list_run_page(since_page(Some(since_bound())))
             .await
             .unwrap();
-        assert_eq!(item_ids(&response).as_slice(), expected, "{name}");
+        assert_eq!(item_ids(&response), expected, "{name}");
         assert_eq!(response.next_cursor, None, "{name}");
     }
 }
@@ -933,17 +934,13 @@ async fn rescan_completion_fences_writer_admitted_in_stats_window() {
 
 #[tokio::test]
 async fn shared_absent_generator_returns_empty_without_journal_reads() {
-    let root = temp_run_dir("run-page-absent-generator");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-absent-generator");
     write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
     write_run(&root, "b", "2026-01-02T00:00:00Z", "demo", Some("success"));
     let reader = service(&root);
     let store = &reader.inner.read_store;
     assert_eq!(ids(&reader, page(10)).await, ["a", "b"]);
-    let missing = || RunPage {
-        generator_id: Some("nobody".into()),
-        ..page(10)
-    };
+    let missing = || generator_page("nobody", 10);
     for _ in 0..2 {
         let (reads, bytes, applied) = (
             store.list_reads.load(Ordering::Relaxed),
@@ -963,8 +960,7 @@ async fn shared_absent_generator_returns_empty_without_journal_reads() {
 
 #[tokio::test]
 async fn budget_dropped_new_generator_first_finds_replaced_journal() {
-    let root = temp_run_dir("run-page-budget-new-generator-first");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-budget-new-generator-first");
     for index in 0..6 {
         write_run(
             &root,
@@ -992,48 +988,50 @@ async fn budget_dropped_new_generator_first_finds_replaced_journal() {
         "newgen",
         Some("success"),
     );
-    let newgen = RunPage {
-        generator_id: Some("newgen".into()),
-        ..page(10)
-    };
+    let newgen = generator_page("newgen", 10);
     assert_eq!(ids(&reader, newgen).await, ["r0"]);
 }
 
 #[tokio::test]
-async fn same_length_and_mtime_replacement_found_by_new_generator_first() {
-    let root = temp_run_dir("run-page-same-stamp-replacement");
-    let _guard = TempGuard(root.clone());
-    write_run(&root, "a", "2026-01-01T00:00:00Z", "test", Some("success"));
-    let reader = service(&root);
-    let test_page = || RunPage {
-        generator_id: Some("test".into()),
-        ..page(10)
-    };
-    assert_eq!(ids(&reader, test_page()).await, ["a"]);
-    // Atomically replace the journal with same-length bytes naming another
-    // generator and the original mtime: length+mtime alone cannot tell this
-    // apart, file identity can (same construction as
-    // `replacement_with_same_length_and_mtime_refreshes_cached_list`).
-    let path = root.join("a").join("meta").join("journal.jsonl");
-    let metadata = std::fs::metadata(&path).unwrap();
-    let original = std::fs::read_to_string(&path).unwrap();
-    let replacement_bytes = original.replace("\"test@1.0.0\"", "\"demo@1.0.0\"");
-    assert_eq!(replacement_bytes.len(), original.len());
-    assert_ne!(replacement_bytes, original);
-    let replacement = path.with_extension("replacement");
-    std::fs::write(&replacement, replacement_bytes).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&replacement)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
-        .unwrap();
-    std::fs::rename(replacement, &path).unwrap();
-    let demo_page = RunPage {
-        generator_id: Some("demo".into()),
-        ..page(10)
-    };
-    assert_eq!(ids(&reader, demo_page).await, ["a"]);
+async fn replaced_journal_found_by_new_generator_first_with_changed_or_unchanged_stamp() {
+    for preserve_stamp in [false, true] {
+        let (root, _guard) = temp_root("run-page-new-generator-first");
+        write_run(&root, "a", "2026-01-01T00:00:00Z", "test", Some("success"));
+        let reader = service(&root);
+        let test_page = || generator_page("test", 10);
+        assert_eq!(ids(&reader, test_page()).await, ["a"]);
+        if preserve_stamp {
+            // Atomically replace the journal with same-length bytes naming
+            // another generator and the original mtime: length+mtime alone
+            // cannot tell this apart, file identity can.
+            let path = root.join("a").join("meta").join("journal.jsonl");
+            let metadata = std::fs::metadata(&path).unwrap();
+            let original = std::fs::read_to_string(&path).unwrap();
+            let replacement_bytes = original.replace("\"test@1.0.0\"", "\"demo@1.0.0\"");
+            assert_eq!(replacement_bytes.len(), original.len());
+            assert_ne!(replacement_bytes, original);
+            let replacement = path.with_extension("replacement");
+            std::fs::write(&replacement, replacement_bytes).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&replacement)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
+                .unwrap();
+            std::fs::rename(replacement, &path).unwrap();
+        } else {
+            replace_run(&root, "a", "2026-01-02T00:00:00Z", "demo", Some("success"));
+        }
+        assert_eq!(
+            ids(&reader, generator_page("demo", 10)).await,
+            ["a"],
+            "preserve_stamp={preserve_stamp}"
+        );
+        // The old generator no longer matches, and the unfiltered page sees
+        // the replacement's fresh identity.
+        assert!(ids(&reader, test_page()).await.is_empty());
+        assert_eq!(ids(&reader, page(10)).await, ["a"]);
+    }
 }
 
 /// The previous implementation: filter, order and cut a full census.
@@ -1068,8 +1066,7 @@ fn reference(mut items: Vec<RunListItem>, page: &RunPage) -> api::RunListRespons
 
 #[tokio::test]
 async fn shared_state_filter_observes_failure_after_running_census() {
-    let root = temp_run_dir("run-page-state-transition");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-state-transition");
     let reader = service(&root);
     let journal = write_run(&root, "live", "", "demo", None);
     let initial = reader.list_run_page(page(1)).await.unwrap();
@@ -1095,8 +1092,7 @@ async fn shared_state_filter_observes_failure_after_running_census() {
 #[tokio::test]
 async fn pages_match_the_full_census_reference_on_a_randomized_store() {
     for mode in [RunStoreMode::Exclusive, RunStoreMode::SharedFilesystem] {
-        let root = temp_run_dir("run-page-reference");
-        let _guard = TempGuard(root.clone());
+        let (root, _guard) = temp_root("run-page-reference");
         let service = service_mode(&root, mode);
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut next = |bound: u64| {
@@ -1179,8 +1175,7 @@ async fn pages_match_the_full_census_reference_on_a_randomized_store() {
 
 #[tokio::test]
 async fn exclusive_candidates_refresh_updates_deletion_and_gc() {
-    let root = temp_run_dir("page-exclusive-changes");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("page-exclusive-changes");
     let service = service_mode(&root, RunStoreMode::Exclusive);
     let active = write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", None);
     write_run(&root, "b", "2099-01-02T00:00:00Z", "demo", Some("success"));
@@ -1237,8 +1232,7 @@ async fn exclusive_candidates_refresh_updates_deletion_and_gc() {
 
 #[tokio::test]
 async fn exclusive_falls_back_for_filters_maintenance_and_untracked_writers() {
-    let root = temp_run_dir("page-fallbacks");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("page-fallbacks");
     write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
     let service = service_mode(&root, RunStoreMode::Exclusive);
     let store = &service.inner.read_store;
@@ -1248,10 +1242,7 @@ async fn exclusive_falls_back_for_filters_maintenance_and_untracked_writers() {
             state: Some(RunStatus::Succeeded),
             ..page(1)
         },
-        RunPage {
-            generator_id: Some("demo".into()),
-            ..page(1)
-        },
+        generator_page("demo", 1),
         RunPage {
             since: Some(chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap()),
             ..page(1)
@@ -1298,8 +1289,7 @@ async fn exclusive_falls_back_for_filters_maintenance_and_untracked_writers() {
 
 #[tokio::test]
 async fn membership_barriers_reject_racing_rebuilds_and_cancelled_admissions() {
-    let root = temp_run_dir("page-membership-races");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("page-membership-races");
     write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
     let service = service_mode(&root, RunStoreMode::Exclusive);
     let store = &service.inner.read_store;
@@ -1327,8 +1317,7 @@ async fn membership_barriers_reject_racing_rebuilds_and_cancelled_admissions() {
 
 #[tokio::test]
 async fn index_budget_exhaustion_uses_the_capped_census_without_losing_rows() {
-    let root = temp_run_dir("page-index-budget");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("page-index-budget");
     for index in 0..6 {
         write_run(
             &root,
@@ -1354,8 +1343,7 @@ async fn index_budget_exhaustion_uses_the_capped_census_without_losing_rows() {
 
 #[tokio::test]
 async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
-    let root = temp_run_dir("page-index-secondary-budget");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("page-index-secondary-budget");
     for index in 0..6 {
         let generator = if matches!(index, 2 | 4) {
             "demo"
@@ -1397,14 +1385,8 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
             since: Some(since),
             ..page(10)
         },
-        RunPage {
-            generator_id: Some("demo".into()),
-            ..page(10)
-        },
-        RunPage {
-            generator_id: Some("absent".into()),
-            ..page(10)
-        },
+        generator_page("demo", 10),
+        generator_page("absent", 10),
     ];
     for query in queries {
         let generator_filtered = query.generator_id.is_some();
@@ -1503,8 +1485,7 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
 
 #[tokio::test]
 async fn api_start_and_fork_insert_durable_identities_without_a_rebuild() {
-    let root = temp_run_dir("page-api-insertion");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("page-api-insertion");
     let generators =
         camino::Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let runs = root.join("runs");
@@ -1547,8 +1528,7 @@ async fn api_start_and_fork_insert_durable_identities_without_a_rebuild() {
 async fn shared_limit_one_measurement() {
     const RUNS: u64 = 10_000;
     const PAGES: usize = 21;
-    let root = temp_run_dir("run-page-measurement");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-measurement");
     for i in 0..RUNS {
         let tail = i + 1 == RUNS;
         write_run(
@@ -1586,10 +1566,7 @@ async fn shared_limit_one_measurement() {
             state: Some(RunStatus::Succeeded),
             ..page(1)
         }),
-        ("generator_id", || RunPage {
-            generator_id: Some("demo".into()),
-            ..page(1)
-        }),
+        ("generator_id", || generator_page("demo", 1)),
         ("since", || RunPage {
             since: Some(chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap()),
             ..page(1)
@@ -1621,14 +1598,7 @@ async fn shared_limit_one_measurement() {
             },
             RUNS,
         ),
-        (
-            "generator_id=rare",
-            || RunPage {
-                generator_id: Some("rare".into()),
-                ..page(1)
-            },
-            1,
-        ),
+        ("generator_id=rare", || generator_page("rare", 1), 1),
     ];
     for (name, query, keys_per_page) in sparse_queries {
         let before_scanned = store.filtered_keys_scanned.load(Ordering::Relaxed);
@@ -1659,8 +1629,7 @@ async fn shared_limit_one_measurement() {
 
 #[tokio::test]
 async fn shared_filtered_pages_reuse_generation_checked_membership() {
-    let root = temp_run_dir("run-page-shared-filtered-cache");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-shared-filtered-cache");
     for index in 0..8 {
         let generator = if index % 2 == 0 { "demo" } else { "other" };
         let status = [
@@ -1708,14 +1677,7 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
             "run-000",
             3,
         ),
-        (
-            RunPage {
-                generator_id: Some("other".into()),
-                ..page(1)
-            },
-            "run-001",
-            2,
-        ),
+        (generator_page("other", 1), "run-001", 2),
         (descending(None), "run-007", 2),
         (
             descending(Some(("2026-01-08T00:00:00Z".into(), "run-007".into()))),
@@ -1771,10 +1733,7 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
     corrupt(&root, "run-002");
     assert!(
         reader
-            .list_run_page(RunPage {
-                generator_id: Some("demo".into()),
-                ..page(1)
-            })
+            .list_run_page(generator_page("demo", 1))
             .await
             .is_err()
     );
@@ -1782,8 +1741,7 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
 
 #[tokio::test]
 async fn shared_page_waits_for_membership_writer_before_censusing() {
-    let root = temp_run_dir("run-page-reader-waits-for-writer");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-reader-waits-for-writer");
     write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
     let service = service(&root);
     assert_eq!(ids(&service, page(10)).await, ["a"]);
@@ -1827,8 +1785,7 @@ async fn shared_writer_waits_off_executor_thread() {
     // A cold 10k census can hold the shared lease for seconds. A writer that
     // waited with `File::lock()` on a Tokio worker would stall timers on a
     // current-thread runtime; the fixed paths wait on a blocking thread.
-    let root = temp_run_dir("run-page-writer-off-thread");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-writer-off-thread");
     write_run(&root, "a", "2026-01-02T00:00:00Z", "demo", Some("success"));
     let service = service(&root);
     // The shared service initializer must have created the stable lock inode.
@@ -1888,8 +1845,7 @@ async fn shared_writer_waits_off_executor_thread() {
 
 #[tokio::test]
 async fn exclusive_helpers_avoid_creating_shared_coordination() {
-    let root = temp_run_dir("run-page-exclusive-no-coordination");
-    let _guard = TempGuard(root.clone());
+    let (root, _guard) = temp_root("run-page-exclusive-no-coordination");
     let _service = service_mode(&root, RunStoreMode::Exclusive);
     // Exclusive-only roots start without the stable lock inode.
     assert!(
