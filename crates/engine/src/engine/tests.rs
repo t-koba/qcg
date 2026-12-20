@@ -3838,6 +3838,128 @@ async fn settled_hooks_execute_once_and_replay_across_resume() {
 }
 
 #[tokio::test]
+async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
+    // F07b: a warned run_started hook settles once. Resuming a run that really
+    // suspended on an interaction must replay it by marker, never execute it
+    // again - re-entering an already finished run proves nothing here.
+    struct AskOnceStep;
+    #[async_trait]
+    impl StepExecutor for AskOnceStep {
+        fn type_id(&self) -> &'static str {
+            "test.ask_once"
+        }
+        async fn execute(
+            &self,
+            ctx: &mut StepContext<'_>,
+            _node: &NodeDef,
+        ) -> Result<StepOutcome, StepError> {
+            if ctx.run.answers.contains_key("hitl-question") {
+                return Ok(StepOutcome::success(None));
+            }
+            Ok(StepOutcome::NeedsUser {
+                question: api::FormSpec {
+                    id: "hitl-question".into(),
+                    title: "Need input".into(),
+                    mcp_urls: None,
+                    title_i18n: Default::default(),
+                    fields: vec![],
+                },
+                files: Vec::new(),
+            })
+        }
+    }
+
+    let run_dir = temp_run_dir("hooks-warn-hitl-resume");
+    let _guard = TempGuard(run_dir.clone());
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = StepRegistry::new();
+    registry.register(FailOnceStep {
+        kind: "test.hook_once",
+        calls: Arc::clone(&hook_calls),
+        check_failed: true,
+    });
+    registry.register(AskOnceStep);
+    let mut flow = manifest(vec![node("ask", "test.ask_once")]);
+    flow.hooks
+        .run_started
+        .push(hook("seed", "test.hook_once", HookErrorPolicy::Warn));
+    let contract = test_contract(&run_dir, flow);
+    let options = |answers: BTreeMap<String, Value>| RunOptions {
+        answers,
+        ..run_options(run_dir.join("workspace"))
+    };
+
+    let suspended = Engine::new(registry.clone())
+        .run_with_id(
+            "hooks-warn-hitl".into(),
+            run_dir.join("meta"),
+            contract.clone(),
+            BTreeMap::new(),
+            options(BTreeMap::new()),
+        )
+        .await
+        .expect_err("the unanswered interaction must suspend the run");
+    match suspended {
+        EngineError::NeedsUser {
+            question_id,
+            question,
+        } => {
+            assert_eq!(question_id, "hitl-question");
+            assert_eq!(question.id, question_id);
+        }
+        other => panic!("the interaction must stay resumable, got: {other:?}"),
+    }
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        1,
+        "the warned run_started hook executes once before the suspension"
+    );
+
+    Engine::new(registry)
+        .run_with_id(
+            "hooks-warn-hitl".into(),
+            run_dir.join("meta"),
+            contract,
+            BTreeMap::new(),
+            options(BTreeMap::from([(
+                "hitl-question".into(),
+                json!({ "answer": "yes" }),
+            )])),
+        )
+        .await
+        .expect("the answered interaction must resume to completion");
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        1,
+        "the warned run_started hook must replay after HITL resume, not rerun"
+    );
+
+    let events = journal_events(&run_dir);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["t"] == "step_started" && event["node"] == "hook.run_started.seed")
+            .count(),
+        1,
+        "the warned hook must start exactly once: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["t"] == "hook_replayed"
+                && event["hook"] == "hook.run_started.seed"
+                && event["event"] == "run_started"
+        }),
+        "resume must journal the replay marker: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["t"] == "run_finished" && event["status"] == "success"),
+        "the resumed run must complete successfully: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn ordinary_execution_errors_reach_failure_hooks() {
     for (kind, failure) in [
         ("test.parallel_fail", None),
