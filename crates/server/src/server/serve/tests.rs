@@ -34,25 +34,37 @@ fn single_run_service(
     try_single_run_service(generators_dir, runs_dir).expect("service should initialize")
 }
 
-/// Acquires the exclusive run store, waiting for a refused boot to release
-/// it.
+/// Acquires the exclusive run store, polling until `timeout` for a
+/// refused boot to release it.
 ///
 /// A dropped `AppState` frees the lock only when the last clone of the
 /// service is gone, and a task that was already resident observes
 /// cancellation asynchronously, so the release is waited for instead of
 /// raced. The constructor is its own probe, so this asserts the real
 /// precondition and still fails when the store is never released.
+async fn acquire_store_within(
+    generators: &camino::Utf8Path,
+    runs: &camino::Utf8Path,
+    timeout: std::time::Duration,
+) -> LocalService {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match try_single_run_service(generators, runs) {
+            Ok(service) => return service,
+            Err(_) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(_) => panic!("the run store `{runs}` must be released"),
+        }
+    }
+}
+
+/// `acquire_store_within` with the short bound used after a refused boot.
 async fn acquire_store_after_release(
     generators: &camino::Utf8Path,
     runs: &camino::Utf8Path,
 ) -> LocalService {
-    for _ in 0..200 {
-        match try_single_run_service(generators, runs) {
-            Ok(service) => return service,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
-        }
-    }
-    panic!("the refused boot must release the runs directory `{runs}`");
+    acquire_store_within(generators, runs, std::time::Duration::from_secs(2)).await
 }
 
 /// Removes the temp root on drop so a failed assertion cannot leak test
@@ -71,6 +83,23 @@ fn temp_root(tag: &str) -> (TempGuard, camino::Utf8PathBuf) {
         .expect("temporary directory path should be UTF-8")
         .join(format!("{tag}-{}", uuid::Uuid::now_v7()));
     (TempGuard(root.clone()), root)
+}
+
+/// A temp root with `generators/` created, for tests that boot a service:
+/// the drop guard, the root, the generators directory and the run-store
+/// path. Bind the root as `_root` when a test does not need it.
+fn serve_dirs(
+    tag: &str,
+) -> (
+    TempGuard,
+    camino::Utf8PathBuf,
+    camino::Utf8PathBuf,
+    camino::Utf8PathBuf,
+) {
+    let (guard, root) = temp_root(tag);
+    let generators = root.join("generators");
+    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    (guard, root.clone(), generators, root.join("runs"))
 }
 
 // Async-aware mutex: tests mutate process-global environment, so the
@@ -219,10 +248,7 @@ async fn shutdown_gate_precedes_authentication_and_covers_every_mutating_route()
     // new work. Reads stay admissible. The gate runs before auth and
     // handlers, so dummy ids still 503 without touching runs.
     use tower::ServiceExt as _;
-    let (_temp_guard, root) = temp_root("e05-gate");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("e05-gate");
     let shutdown = CancellationToken::new();
     shutdown.cancel();
     let service = single_run_service(&generators, &runs);
@@ -493,10 +519,7 @@ async fn resident_gc_shutdown_boundary_redacts_path_bearing_errors() {
     // while still failing shutdown with a static category. Drives the
     // production shutdown helper with auto-GC enabled and a sentinel GC
     // error so the real `ResidentTasks::shutdown` boundary is exercised.
-    let (_temp_guard, root) = temp_root("gc-shutdown-redact");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("gc-shutdown-redact");
     let service = single_run_service(&generators, &runs);
     let shutdown = CancellationToken::new();
     // Auto-GC enabled: the real resident set (queued resumer plus
@@ -636,9 +659,7 @@ async fn abort_path_releases_engine_tasks_and_the_store_lock() {
     // E05: aborting the serve future must not strand per-run engine
     // tasks holding service clones and the run-store lock: after
     // abort-all plus drop, the same directory rebuilds cleanly.
-    let (_temp_guard, root) = temp_root("e05-abort");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("e05-abort");
     write_slow_generator(&generators);
     let service = single_run_service(&generators, &runs);
     start_live_slow_run(&service).await;
@@ -654,10 +675,7 @@ async fn aborted_serve_future_releases_the_store_lock() {
     // E05: aborting `serve_with_listener` itself (not graceful
     // shutdown) must still free the run-store lock via drop cleanup,
     // so an embedding host can rebuild on the same directory.
-    let (_temp_guard, root) = temp_root("e05-serve-abort");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("e05-serve-abort");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
@@ -696,37 +714,7 @@ async fn aborted_serve_future_releases_the_store_lock() {
     // theirs as they observe EOF. Poll for the reacquire so a still
     // draining probe connection cannot flake the assertion, while a
     // genuine leak still fails loudly at the deadline (E05).
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            match try_single_run_service(&generators, &runs) {
-                Ok(_) => break,
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-            }
-        }
-    })
-    .await
-    .expect("the run-store lock must be reacquirable after aborting serve");
-}
-
-#[tokio::test]
-async fn dropped_resident_tasks_abort_wedged_loops() {
-    // E05: dropping the task owner (panic/abort path) must not leak a
-    // detached maintenance loop: every owned handle is aborted.
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        std::future::pending::<()>().await;
-        let _ = done_tx.send(());
-        Ok::<(), service::ServiceError>(())
-    });
-    let abort = handle.abort_handle();
-    {
-        let _tasks = resident_tasks(vec![handle], vec![abort], None);
-        // Drop aborts the wedged loop here.
-    }
-    assert!(
-        done_rx.await.is_err(),
-        "the wedged loop must be aborted on drop, not detached"
-    );
+    acquire_store_within(&generators, &runs, std::time::Duration::from_secs(10)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -761,10 +749,7 @@ async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
     // go through the production `settle_shutdown_with_deadline` helper,
     // which owns `tasks` and its disarm, so a regression in the
     // production ordering fails this test.
-    let (_temp_guard, root) = temp_root("h04-graceful");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("h04-graceful");
     for order in ["resident-first", "run-first"] {
         // Fresh service per iteration: once cloned into the guard, the
         // local is dropped so the guard is the only store-lock holder.
@@ -851,23 +836,26 @@ async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
 async fn h04_abort_path_still_armed_without_disarm() {
     // H04-03: the abort path (outer deadline, serve abort) never disarms,
     // so Drop must still fire forced recovery. Assert the guard stays
-    // armed when shutdown is abandoned mid-wait and that Drop aborts
-    // resident handles.
+    // armed when shutdown is abandoned mid-wait, that Drop aborts a wedged
+    // resident loop instead of detaching it, and that the service clone is
+    // released with it.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
         std::future::pending::<()>().await;
+        let _ = done_tx.send(());
         Ok::<(), service::ServiceError>(())
     });
     let abort = handle.abort_handle();
-    let (_temp_guard, root) = temp_root("h04-abort");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("h04-abort");
     let service = single_run_service(&generators, &runs);
     {
         let _tasks = resident_tasks(vec![handle], vec![abort.clone()], Some(service.clone()));
         // Drop without disarm = abort path.
     }
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(1), done_rx)
+        .await
+        .expect("H04-03: abort-path Drop must abort the wedged resident loop")
+        .expect_err("the wedged loop must be aborted, not detached");
     assert!(
         abort.is_finished(),
         "H04-03: abort-path Drop must still force recovery"
@@ -881,9 +869,7 @@ async fn wedged_shutdown_surfaces_an_error_through_the_deadline_path() {
     // surface an error through the shared helper's outer deadline instead
     // of reporting clean success. Production and this test run the same
     // join/disarm/timeout sequence; only the run future is replaced.
-    let (_temp_guard, root) = temp_root("e05-deadline");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("e05-deadline");
     write_slow_generator(&generators);
     let service = single_run_service(&generators, &runs);
     start_live_slow_run(&service).await;
@@ -1223,7 +1209,10 @@ async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
 }
 
 #[test]
-fn oauth_public_origin_accepts_only_strict_https_origins() {
+fn oauth_public_origin_is_strict_and_never_echoes_values() {
+    // Strict HTTPS origin parsing: only an https origin without
+    // credentials, path, query or fragment is accepted, normalized to a
+    // lowercase host and no trailing slash.
     for (value, expected) in [
         ("https://qcg.example.com", "https://qcg.example.com"),
         ("https://qcg.example.com/", "https://qcg.example.com"),
@@ -1253,10 +1242,6 @@ fn oauth_public_origin_accepts_only_strict_https_origins() {
         let error = parse_oauth_public_origin(invalid).unwrap_err();
         assert!(error.contains("OAUTH_PUBLIC_ORIGIN"), "{invalid}: {error}");
     }
-}
-
-#[test]
-fn oauth_public_origin_errors_never_echo_values() {
     // Startup errors name the variable but never echo the raw origin,
     // which may carry credentials, tokens, or internal paths.
     for secret in [
@@ -1533,10 +1518,7 @@ async fn rate_limit_answers_429_only_inside_the_shutdown_gate() {
     // Retry-After, while a draining server still answers 503 before the
     // limiter can answer 429 (E05).
     use tower::ServiceExt as _;
-    let (_temp_guard, root) = temp_root("rate-limit");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("rate-limit");
     let shutdown = CancellationToken::new();
     let service = single_run_service(&generators, &runs);
     let state = Arc::new(test_state(service, runs.clone(), None, shutdown.clone()));
@@ -1591,14 +1573,17 @@ async fn rate_limit_answers_429_only_inside_the_shutdown_gate() {
 }
 
 #[tokio::test]
-async fn elapsed_budget_env_is_strict_shared_and_independent() {
+async fn scheduling_env_is_shared_strict_and_independent() {
     if crate::tests::isolate_environment_test(
-        "server::serve::tests::elapsed_budget_env_is_strict_shared_and_independent",
+        "server::serve::tests::scheduling_env_is_shared_strict_and_independent",
     ) {
         return;
     }
-    let _guard = BOOT_ENV_GUARD.lock().await;
+    let _env_guard = BOOT_ENV_GUARD.lock().await;
     let config = env_config();
+    // Elapsed-budget mode: one variable feeds both the server policy and
+    // the host deployment policy, independent of the other scheduling
+    // choices; invalid or non-Unicode values refuse both.
     unset_env("ELAPSED_BUDGET_MODE");
     assert_eq!(
         resolve_server_policy(&config).unwrap().elapsed_budget_mode,
@@ -1660,17 +1645,10 @@ async fn elapsed_budget_env_is_strict_shared_and_independent() {
                 .is_err()
         );
     }
-}
-
-#[tokio::test]
-async fn preemption_queue_position_env_is_shared_strict_and_independent() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::preemption_queue_position_env_is_shared_strict_and_independent",
-    ) {
-        return;
-    }
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let config = env_config();
+    unset_env("ELAPSED_BUDGET_MODE");
+    // Queue position: the same shared resolution keeps the server and host
+    // policies equal, including when preemption is disabled, and refuses a
+    // non-Unicode value in both.
     unset_env("PREEMPTION_QUEUE_POSITION");
     set_env("PREEMPTION", "false");
     set_env("PREEMPTION_MODE", "interrupt");
@@ -1733,10 +1711,7 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
     // wrapper plus lock release (which do not depend on the knob) are
     // asserted once per group through a representative boot.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let (_temp_guard, root) = temp_root("e04-boot");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("e04-boot");
     let config = boot_config(&generators, &runs);
 
     /// Boots one representative invalid config through the public serve
@@ -1871,10 +1846,7 @@ async fn service_construction_failure_starts_no_resident_tasks() {
     // E04: provider path and lock contention fail at service
     // construction, still before router, resume, and resident start.
     // No marker journal or resident task may exist afterwards.
-    let (_temp_guard, root) = temp_root("e04-construction");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, root, generators, runs) = serve_dirs("e04-construction");
     // Bad provider path fails service construction.
     let mut bad_provider = boot_config(&generators, &runs);
     bad_provider.providers_path = Some(root.join("missing-providers.toml"));
@@ -2015,10 +1987,7 @@ async fn resolved_policy_freeze_survives_mid_boot_env_change() {
     // (failing later at service construction for the bad providers path),
     // while a fresh resolve refuses with the env error.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let (_temp_guard, root) = temp_root("e04-freeze");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, root, generators, runs) = serve_dirs("e04-freeze");
     let mut config = boot_config(&generators, &runs);
     let registry = root.join("providers.toml");
     std::fs::write(&registry, "").expect("empty providers registry should be valid");
@@ -2072,10 +2041,7 @@ async fn router_failure_starts_zero_recovery_and_releases_the_lock() {
     // post-service) must start zero recovery, release the lock, and
     // journal no markers. Directories are intentionally left (they may
     // hold foreign runs); only the lock is released.
-    let (_temp_guard, root) = temp_root("e04-router-fail");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("e04-router-fail");
     let service = try_single_run_service(&generators, &runs)
         .expect("service should initialize and hold the lock");
     let state = Arc::new(test_state(
@@ -2132,10 +2098,7 @@ async fn omitted_request_body_limit_enforces_documented_default() {
     // `policy::DEFAULT_MAX_REQUEST_BYTES` (never unlimited), and an
     // explicit flag overrides it.
     use tower::ServiceExt as _;
-    let (_temp_guard, root) = temp_root("e04-body-default");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("e04-body-default");
     let service = single_run_service(&generators, &runs);
     let state = Arc::new(test_state(
         service,
@@ -2261,10 +2224,7 @@ async fn registry_parse_failure_reports_static_category_for_explicit_and_environ
     }
     let _env_guard = BOOT_ENV_GUARD.lock().await;
     for from_environment in [false, true] {
-        let (_temp_guard, root) = temp_root("policy-registry-leak");
-        let generators = root.join("generators");
-        let runs = root.join("runs");
-        std::fs::create_dir_all(&generators).expect("generators dir should create");
+        let (_temp_guard, root, generators, runs) = serve_dirs("policy-registry-leak");
         let parser_sentinel = format!("qcg-leak-parser-{}", uuid::Uuid::now_v7());
         let (path_sentinel, registry) =
             write_sentinel_registry(&root, format!("{parser_sentinel} = [[[not-toml\n"));
@@ -2334,12 +2294,9 @@ async fn missing_registry_refuses_preflight_before_run_store_from_explicit_and_e
     }
     let _env_guard = BOOT_ENV_GUARD.lock().await;
     for from_environment in [false, true] {
-        let (_temp_guard, root) = temp_root("missing-registry");
+        let (_temp_guard, root, generators, runs) = serve_dirs("missing-registry");
         let path_sentinel = format!("private-provider-path-{}", uuid::Uuid::now_v7());
         let registry = root.join(format!("{path_sentinel}.toml"));
-        let generators = root.join("generators");
-        let runs = root.join("runs");
-        std::fs::create_dir_all(&generators).expect("generators dir should create");
         let mut config = boot_config(&generators, &runs);
         let previous = std::env::var_os("PROVIDERS");
         if from_environment {
@@ -2375,12 +2332,9 @@ async fn full_registry_loader_refusal_is_not_hidden_by_policy_resolution() {
         return;
     }
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let (_temp_guard, root) = temp_root("full-registry-loader");
+    let (_temp_guard, root, generators, runs) = serve_dirs("full-registry-loader");
     let path_sentinel = format!("provider-directory-sentinel-{}", uuid::Uuid::now_v7());
-    let generators = root.join("generators");
-    let runs = root.join("runs");
     let registry_dir = root.join(&path_sentinel);
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
     std::fs::create_dir_all(&registry_dir).expect("registry directory should create");
     let mut config = boot_config(&generators, &runs);
     config.providers_path = Some(registry_dir.clone());
@@ -2408,10 +2362,7 @@ async fn policy_registry_invalid_bytes_report_static_category() {
     // naming the path; the server boundary must still refuse with the
     // static category only.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let (_temp_guard, root) = temp_root("policy-registry-bytes");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generators).expect("generators dir should create");
+    let (_temp_guard, root, generators, runs) = serve_dirs("policy-registry-bytes");
     let (path_sentinel, registry) = write_sentinel_registry(&root, [0xff, 0xfe, b'x', b'\n']);
     let mut config = boot_config(&generators, &runs);
     config.providers_path = Some(registry.clone());
@@ -2451,10 +2402,7 @@ async fn policy_registry_providers_env_non_utf8_path_reports_static_category() {
     // with the static category only.
     let _env_guard = BOOT_ENV_GUARD.lock().await;
     let sentinel = format!("qcg-leak-env-nonutf8-{}", uuid::Uuid::now_v7());
-    let (_temp_guard, root) = temp_root("policy-registry-env-nonutf8");
-    let generators = root.join("generators");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(generators.as_std_path()).expect("generators dir should create");
+    let (_temp_guard, _root, generators, runs) = serve_dirs("policy-registry-env-nonutf8");
     let config = boot_config(&generators, &runs);
     {
         use std::os::unix::ffi::OsStringExt;
