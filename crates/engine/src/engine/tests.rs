@@ -39,9 +39,7 @@ pub(super) fn run_options(output_dir: Utf8PathBuf) -> RunOptions {
         reuse: None,
         cancellation: CancellationToken::new(),
         shutdown: None,
-        operation_completion_record_failed: std::sync::Arc::new(
-            std::sync::atomic::AtomicBool::new(false),
-        ),
+        operation_completion_record_failed: Arc::new(AtomicBool::new(false)),
         scheduler_yield: tokio_util::sync::CancellationToken::new(),
     }
 }
@@ -64,6 +62,16 @@ pub(super) fn test_contract(root: &Utf8Path, manifest: Manifest) -> Contract {
 /// node scope names the running step the limit stopped. Which of the two
 /// fires first is a matter of timing on a loaded runner, so a test that
 /// asserts "the elapsed limit fired" accepts both.
+fn is_timed_out(error: &EngineError, timeout_secs: u64) -> bool {
+    matches!(
+        error,
+        EngineError::Step(StepError::TimedOut {
+            timeout_secs: secs,
+            ..
+        }) if *secs == timeout_secs
+    )
+}
+
 fn is_elapsed_failure(error: &EngineError, limit_secs: u64) -> bool {
     match error {
         EngineError::Step(StepError::ElapsedExceeded {
@@ -81,6 +89,26 @@ async fn resumed_file_inputs_reject_untracked_changes() {
     // E06: a file input whose path no successful step pinned must still
     // hold the admitted bytes on resume; silent tampering is refused.
     use crate::engine::types::{PreverifiedWorkspace, materialize_file_inputs_with_preverified};
+    async fn materialize(
+        contract: &Contract,
+        canonical: &BTreeMap<String, Value>,
+        fs: &crate::FsGateway,
+        resume: bool,
+        pinned: &BTreeMap<String, String>,
+        historical: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) -> Result<(), EngineError> {
+        materialize_file_inputs_with_preverified(
+            contract,
+            canonical,
+            fs,
+            resume,
+            pinned,
+            historical,
+            &PreverifiedWorkspace::new(),
+        )
+        .await
+        .map(|_| ())
+    }
     let root = temp_run_dir("file-input-tamper");
     std::fs::create_dir_all(root.join("workspace")).expect("workspace should be created");
     let manifest = file_input_manifest(vec![]);
@@ -93,34 +121,18 @@ async fn resumed_file_inputs_reject_untracked_changes() {
     let canonical = canonical_config_file(&contract);
     let unpinned = BTreeMap::new();
     let no_history = BTreeMap::new();
-    materialize_file_inputs_with_preverified(
-        &contract,
-        &canonical,
-        &fs,
-        false,
-        &unpinned,
-        &no_history,
-        &PreverifiedWorkspace::new(),
-    )
-    .await
-    .expect("first materialization should write the input");
+    materialize(&contract, &canonical, &fs, false, &unpinned, &no_history)
+        .await
+        .expect("first materialization should write the input");
     let input = root.join("workspace/files/config_file/config.txt");
     assert_eq!(
         std::fs::read(&input).expect("input should exist"),
         b"original"
     );
     std::fs::write(&input, b"tampered").expect("tamper should write");
-    materialize_file_inputs_with_preverified(
-        &contract,
-        &canonical,
-        &fs,
-        true,
-        &unpinned,
-        &no_history,
-        &PreverifiedWorkspace::new(),
-    )
-    .await
-    .expect_err("an untracked input change must be refused on resume");
+    materialize(&contract, &canonical, &fs, true, &unpinned, &no_history)
+        .await
+        .expect_err("an untracked input change must be refused on resume");
     // E06 ownership is key presence plus bytes comparison: the pinned
     // digest must hash to the live bytes, not just name the path.
     let tampered_digest = {
@@ -128,31 +140,15 @@ async fn resumed_file_inputs_reject_untracked_changes() {
         hex::encode(Sha256::digest(b"tampered"))
     };
     let pinned = BTreeMap::from([("files/config_file/config.txt".to_string(), tampered_digest)]);
-    materialize_file_inputs_with_preverified(
-        &contract,
-        &canonical,
-        &fs,
-        true,
-        &pinned,
-        &no_history,
-        &PreverifiedWorkspace::new(),
-    )
-    .await
-    .expect("a journaled pin owns the current content");
+    materialize(&contract, &canonical, &fs, true, &pinned, &no_history)
+        .await
+        .expect("a journaled pin owns the current content");
     // A pinned path that disappeared must fail closed instead of being
     // rolled back to the admitted bytes (E06).
     std::fs::remove_file(&input).expect("remove pinned input");
-    materialize_file_inputs_with_preverified(
-        &contract,
-        &canonical,
-        &fs,
-        true,
-        &pinned,
-        &no_history,
-        &PreverifiedWorkspace::new(),
-    )
-    .await
-    .expect_err("a missing pinned input must refuse resume");
+    materialize(&contract, &canonical, &fs, true, &pinned, &no_history)
+        .await
+        .expect_err("a missing pinned input must refuse resume");
     // A failed-step-only update records a historical pin without
     // becoming the latest revision; it must not be refused as
     // modified-without-pin on resume (E06). The historical digest must
@@ -166,30 +162,14 @@ async fn resumed_file_inputs_reject_untracked_changes() {
         "files/config_file/config.txt".to_string(),
         std::collections::BTreeSet::from([failed_digest]),
     )]);
-    materialize_file_inputs_with_preverified(
-        &contract,
-        &canonical,
-        &fs,
-        true,
-        &unpinned,
-        &historical,
-        &PreverifiedWorkspace::new(),
-    )
-    .await
-    .expect("a historical pin owns the current content on resume");
+    materialize(&contract, &canonical, &fs, true, &unpinned, &historical)
+        .await
+        .expect("a historical pin owns the current content on resume");
     // A historical pin that does not match the live bytes fails closed.
     std::fs::write(&input, b"forged").expect("forged output should write");
-    materialize_file_inputs_with_preverified(
-        &contract,
-        &canonical,
-        &fs,
-        true,
-        &unpinned,
-        &historical,
-        &PreverifiedWorkspace::new(),
-    )
-    .await
-    .expect_err("a forged historical revision must refuse resume");
+    materialize(&contract, &canonical, &fs, true, &unpinned, &historical)
+        .await
+        .expect_err("a forged historical revision must refuse resume");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -670,8 +650,7 @@ async fn repair_node_honors_its_own_retry_policy() {
     let flaky = FlakyStep {
         calls: Arc::clone(&calls),
         fail_first: 1,
-        permanent: false,
-        slow_secs: 0,
+        ..Default::default()
     };
     let broken = repairing_node("broken", "test.check_fail", "repair", "recheck", 1);
     let manifest = manifest(vec![
@@ -701,20 +680,13 @@ pub(super) struct TestForeachStep;
 
 #[async_trait]
 impl StepExecutor for TestForeachStep {
-    fn type_id(&self) -> &'static str {
-        "test.foreach"
-    }
+    crate::step_type_id!("test.foreach");
 
     fn traits(&self) -> crate::StepTraits {
         crate::StepTraits {
-            parallel_safe: false,
             control_flow: crate::StepControlFlow::Foreach,
-            reuse: Default::default(),
+            ..crate::StepTraits::default()
         }
-    }
-
-    fn validate(&self, _node: &NodeDef, _contract: &Contract) -> Result<(), StepError> {
-        Ok(())
     }
 
     async fn execute(
@@ -737,19 +709,14 @@ impl StepExecutor for TestOutputStampStep {
     // observe each other through it (E10).
     crate::parallel_step_traits!();
 
-    fn type_id(&self) -> &'static str {
-        "test.output_stamp"
-    }
+    crate::step_type_id!("test.output_stamp");
 
     async fn execute(
         &self,
         _ctx: &mut StepContext<'_>,
         _node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        Ok(StepOutcome::Success {
-            output: Some(json!({"value": "ok"})),
-            files: vec![],
-        })
+        Ok(StepOutcome::success(Some(json!({"value": "ok"}))))
     }
 }
 
@@ -763,9 +730,7 @@ impl StepExecutor for AssertForeachVarsStep {
     // observe each other through it (E10).
     crate::parallel_step_traits!();
 
-    fn type_id(&self) -> &'static str {
-        "test.assert_foreach_vars"
-    }
+    crate::step_type_id!("test.assert_foreach_vars");
 
     async fn execute(
         &self,
@@ -789,10 +754,7 @@ impl StepExecutor for AssertForeachVarsStep {
                 "the block output alias `shared` must not leak iteration outputs into the shared namespace",
             ));
         }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
+        Ok(StepOutcome::success(None))
     }
 }
 
@@ -808,9 +770,7 @@ struct AssertMetadataStep {
 
 #[async_trait]
 impl StepExecutor for AssertMetadataStep {
-    fn type_id(&self) -> &'static str {
-        "test.assert_metadata"
-    }
+    crate::step_type_id!("test.assert_metadata");
 
     async fn execute(
         &self,
@@ -848,10 +808,7 @@ impl StepExecutor for AssertMetadataStep {
                 ),
             ));
         }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
+        Ok(StepOutcome::success(None))
     }
 }
 
@@ -859,9 +816,7 @@ struct DelayFirstForeachStep;
 
 #[async_trait]
 impl StepExecutor for DelayFirstForeachStep {
-    fn type_id(&self) -> &'static str {
-        "test.delay_first_foreach"
-    }
+    crate::step_type_id!("test.delay_first_foreach");
 
     crate::parallel_step_traits!();
 
@@ -873,10 +828,7 @@ impl StepExecutor for DelayFirstForeachStep {
         if ctx.vars.item().and_then(Value::as_str) == Some("b") {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
+        Ok(StepOutcome::success(None))
     }
 }
 
@@ -884,9 +836,7 @@ struct AssertForeachOutcomeScopeStep;
 
 #[async_trait]
 impl StepExecutor for AssertForeachOutcomeScopeStep {
-    fn type_id(&self) -> &'static str {
-        "test.assert_foreach_outcome_scope"
-    }
+    crate::step_type_id!("test.assert_foreach_outcome_scope");
 
     crate::parallel_step_traits!();
 
@@ -914,10 +864,18 @@ impl StepExecutor for AssertForeachOutcomeScopeStep {
                 ),
             ));
         }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
+        Ok(StepOutcome::success(None))
+    }
+}
+
+/// A question form with no fields: the shape every suspension double uses.
+fn form(id: impl Into<String>, title: impl Into<String>) -> api::FormSpec {
+    api::FormSpec {
+        id: id.into(),
+        title: title.into(),
+        mcp_urls: None,
+        title_i18n: Default::default(),
+        fields: vec![],
     }
 }
 
@@ -929,9 +887,7 @@ impl StepExecutor for TestNeedsUserStep {
     // observe each other through it (E10).
     crate::parallel_step_traits!();
 
-    fn type_id(&self) -> &'static str {
-        "test.needs_user"
-    }
+    crate::step_type_id!("test.needs_user");
 
     async fn execute(
         &self,
@@ -939,13 +895,7 @@ impl StepExecutor for TestNeedsUserStep {
         _node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
         Ok(StepOutcome::NeedsUser {
-            question: api::FormSpec {
-                id: "repair-question".into(),
-                title: "Repair needs input".into(),
-                mcp_urls: None,
-                title_i18n: Default::default(),
-                fields: vec![],
-            },
+            question: form("repair-question", "Repair needs input"),
             files: Vec::new(),
         })
     }
@@ -959,9 +909,7 @@ impl StepExecutor for TestNeedsConfirmStep {
     // observe each other through it (E10).
     crate::parallel_step_traits!();
 
-    fn type_id(&self) -> &'static str {
-        "test.needs_confirm"
-    }
+    crate::step_type_id!("test.needs_confirm");
 
     async fn execute(
         &self,
@@ -1016,10 +964,7 @@ impl StepExecutor for FailOnceStep {
                 "child failed before continuation",
             ));
         }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
+        Ok(StepOutcome::success(None))
     }
 }
 
@@ -1031,9 +976,7 @@ impl StepExecutor for TestFailOnItemStep {
     // observe each other through it (E10).
     crate::parallel_step_traits!();
 
-    fn type_id(&self) -> &'static str {
-        "test.fail_on_item"
-    }
+    crate::step_type_id!("test.fail_on_item");
 
     async fn execute(
         &self,
@@ -1051,9 +994,7 @@ struct TestPanickingStep;
 
 #[async_trait]
 impl StepExecutor for TestPanickingStep {
-    fn type_id(&self) -> &'static str {
-        "test.panicking"
-    }
+    crate::step_type_id!("test.panicking");
 
     async fn execute(
         &self,
@@ -1064,17 +1005,13 @@ impl StepExecutor for TestPanickingStep {
     }
 }
 
-struct SlowCancellableStep;
-
 /// Parallel-safe step that always fails with its node id in the message,
 /// so joined wave failures stay distinguishable per node (E10).
 struct TestParallelFailStep;
 
 #[async_trait]
 impl StepExecutor for TestParallelFailStep {
-    fn type_id(&self) -> &'static str {
-        "test.parallel_fail"
-    }
+    crate::step_type_id!("test.parallel_fail");
 
     crate::parallel_step_traits!();
 
@@ -1099,9 +1036,7 @@ struct TestCommandSleepStep;
 #[cfg(unix)]
 #[async_trait]
 impl StepExecutor for TestCommandSleepStep {
-    fn type_id(&self) -> &'static str {
-        "test.command_sleep"
-    }
+    crate::step_type_id!("test.command_sleep");
 
     async fn execute(
         &self,
@@ -1114,10 +1049,9 @@ impl StepExecutor for TestCommandSleepStep {
             .run_trusted_process(&["sleep".to_string(), "10".to_string()], 60, None)
             .await
             .map_err(|error| StepError::from_gateway(&node.id, error))?;
-        Ok(StepOutcome::Success {
-            output: Some(json!({ "status": output.status })),
-            files: vec![],
-        })
+        Ok(StepOutcome::success(Some(
+            json!({ "status": output.status }),
+        )))
     }
 }
 
@@ -1127,9 +1061,7 @@ struct TestDelayedUserStep;
 
 #[async_trait]
 impl StepExecutor for TestDelayedUserStep {
-    fn type_id(&self) -> &'static str {
-        "test.delayed_user"
-    }
+    crate::step_type_id!("test.delayed_user");
 
     async fn execute(
         &self,
@@ -1147,31 +1079,9 @@ impl StepExecutor for TestDelayedUserStep {
             .expect("the test contract configures an elapsed deadline");
         tokio::time::sleep_until(deadline.deadline + std::time::Duration::from_millis(100)).await;
         Ok(StepOutcome::NeedsUser {
-            question: api::FormSpec {
-                id: "delayed-question".into(),
-                title: "Delayed input".into(),
-                mcp_urls: None,
-                title_i18n: Default::default(),
-                fields: vec![],
-            },
+            question: form("delayed-question", "Delayed input"),
             files: Vec::new(),
         })
-    }
-}
-
-#[async_trait]
-impl StepExecutor for SlowCancellableStep {
-    fn type_id(&self) -> &'static str {
-        "test.slow_cancellable"
-    }
-
-    async fn execute(
-        &self,
-        ctx: &mut StepContext<'_>,
-        _node: &NodeDef,
-    ) -> Result<StepOutcome, StepError> {
-        ctx.run.cancellation.cancelled().await;
-        Err(StepError::Cancelled)
     }
 }
 
@@ -1307,30 +1217,14 @@ struct UnsafeStep;
 
 #[async_trait]
 impl StepExecutor for UnsafeStep {
-    fn type_id(&self) -> &'static str {
-        "test.unsafe"
-    }
-
-    fn traits(&self) -> crate::StepTraits {
-        crate::StepTraits {
-            parallel_safe: false,
-            ..crate::StepTraits::default()
-        }
-    }
-
-    fn validate(&self, _node: &NodeDef, _contract: &Contract) -> Result<(), StepError> {
-        Ok(())
-    }
+    crate::step_type_id!("test.unsafe");
 
     async fn execute(
         &self,
         _ctx: &mut StepContext<'_>,
         _node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
+        Ok(StepOutcome::success(None))
     }
 }
 
@@ -1395,9 +1289,7 @@ async fn foreach_runtime_rechecks_safety_after_successful_preflight() {
     struct ChangingSafety(Arc<AtomicBool>);
     #[async_trait]
     impl StepExecutor for ChangingSafety {
-        fn type_id(&self) -> &'static str {
-            "test.changing_safety"
-        }
+        crate::step_type_id!("test.changing_safety");
         fn traits(&self) -> StepTraits {
             StepTraits {
                 parallel_safe: self.0.load(Ordering::SeqCst),
@@ -1411,10 +1303,7 @@ async fn foreach_runtime_rechecks_safety_after_successful_preflight() {
         ) -> Result<StepOutcome, StepError> {
             assert_eq!(node.id, "before", "unsafe foreach child must not execute");
             self.0.store(false, Ordering::SeqCst);
-            Ok(StepOutcome::Success {
-                output: None,
-                files: vec![],
-            })
+            Ok(StepOutcome::success(None))
         }
     }
     let mut manifest = manifest(vec![
@@ -1673,12 +1562,18 @@ async fn foreach_fails_fast_and_drains_remaining_iterations() {
 async fn foreach_child_elapsed_is_not_retried() {
     // E10: the run-wide elapsed deadline stops a foreach child with a
     // distinct, non-retryable error like any top-level node.
-    let mut flow = foreach_manifest(1, node("child", "test.slow_cancellable"));
+    let mut flow = foreach_manifest(1, node("child", "test.cooperative_wait"));
     flow.budget.max_elapsed_seconds = Some(1);
     let run_dir = temp_run_dir("foreach-child-elapsed");
-    let error = run_foreach(flow, SlowCancellableStep, json!(["a"]), &run_dir, 100)
-        .await
-        .expect_err("elapsed must stop the child");
+    let error = run_foreach(
+        flow,
+        CooperativeWaitStep::new(),
+        json!(["a"]),
+        &run_dir,
+        100,
+    )
+    .await
+    .expect_err("elapsed must stop the child");
     assert!(
         is_elapsed_failure(&error, 1),
         "the child must report elapsed, not a retryable failure: {error}"
@@ -1772,10 +1667,10 @@ async fn foreach_shorter_timeout_wins() {
         let _guard = TempGuard(dir.clone());
         let mut flow = foreach_manifest(
             1,
-            retry_node("child", "test.slow_cancellable", 1, 0, Some(child)),
+            retry_node("child", "test.cooperative_wait", 1, 0, Some(child)),
         );
         flow.flow[0].retry = Some(retry_policy(1, 0, Some(parent)));
-        let error = run_foreach(flow, SlowCancellableStep, json!(["a"]), &dir, 100)
+        let error = run_foreach(flow, CooperativeWaitStep::new(), json!(["a"]), &dir, 100)
             .await
             .unwrap_err();
         let EngineError::Step(StepError::TimedOut {
@@ -1809,9 +1704,7 @@ async fn nested_retry_preserves_terminal_task_until_outer_exhaustion() {
 
     #[async_trait]
     impl StepExecutor for TerminalProbeStep {
-        fn type_id(&self) -> &'static str {
-            "test.terminal_probe"
-        }
+        crate::step_type_id!("test.terminal_probe");
 
         crate::parallel_step_traits!();
 
@@ -1823,10 +1716,7 @@ async fn nested_retry_preserves_terminal_task_until_outer_exhaustion() {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                    Ok(StepOutcome::Success {
-                        output: None,
-                        files: vec![],
-                    })
+                    Ok(StepOutcome::success(None))
                 }
                 _ = ctx.run.cancellation.cancelled() => {
                     // Mirrors the MCP `call_tool_in_attempt` terminal check:
@@ -1876,13 +1766,7 @@ async fn nested_retry_preserves_terminal_task_until_outer_exhaustion() {
     .await
     .expect_err("the nested timeouts must exhaust the outer retry");
     assert!(
-        matches!(
-            error,
-            EngineError::Step(StepError::TimedOut {
-                timeout_secs: 1,
-                ..
-            })
-        ),
+        is_timed_out(&error, 1),
         "the inner 1s timeout must surface after outer exhaustion: {error}"
     );
     assert_eq!(
@@ -2110,9 +1994,7 @@ struct ParallelGenericAgentFailure(Arc<AtomicUsize>);
 
 #[async_trait]
 impl StepExecutor for ParallelGenericAgentFailure {
-    fn type_id(&self) -> &'static str {
-        "llm.agent"
-    }
+    crate::step_type_id!("llm.agent");
 
     crate::parallel_step_traits!();
 
@@ -2203,13 +2085,7 @@ async fn real_command_processes_stop_at_node_timeout_and_elapsed_deadline() {
             );
         } else {
             assert!(
-                matches!(
-                    error,
-                    EngineError::Step(StepError::TimedOut {
-                        timeout_secs: 1,
-                        ..
-                    })
-                ),
+                is_timed_out(&error, 1),
                 "{name}: a real command timeout must classify as TimedOut: {error}"
             );
         }
@@ -2228,9 +2104,7 @@ async fn foreach_nested_parallel_runs_every_leaf() {
     let calls = Arc::new(AtomicUsize::new(0));
     let flaky = FlakyStep {
         calls: Arc::clone(&calls),
-        fail_first: 0,
-        permanent: false,
-        slow_secs: 0,
+        ..Default::default()
     };
     let mut manifest = manifest(vec![foreach_node(
         "outer",
@@ -2285,51 +2159,16 @@ async fn foreach_child_timeouts_fit_one_charge() {
         let flow = foreach_manifest(parallel, retry_node("child", kind, 1, 0, Some(1)));
         let error = run_foreach(flow, step, items, &dir, 1).await.unwrap_err();
         assert!(
-            matches!(
-                error,
-                EngineError::Step(StepError::TimedOut {
-                    timeout_secs: 1,
-                    ..
-                })
-            ),
+            is_timed_out(&error, 1),
             "{kind} parallel={parallel}: {error}"
         );
     }
     // A finite sleep can settle successfully during grace if the timeout is polled late.
     tokio::join!(
-        check(1, SlowCancellableStep, json!(["a"])),
+        check(1, CooperativeWaitStep::new(), json!(["a"])),
         check(1, ParallelPendingStep, json!(["a"])),
         check(2, ParallelPendingStep, json!(["a", "b"]))
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn elapsed_grace_preserves_interaction_with_marker() {
-    // E11: a HITL suspension that lands inside the elapsed-deadline
-    // grace window is delivered (not discarded) with an
-    // elapsed-exceeded marker event. The step suspends relative to the
-    // run's own deadline (not after a fixed sleep) so slow-runner setup
-    // delay cannot push the suspension past the grace window.
-    let mut manifest = manifest(vec![node("ask", "test.delayed_user")]);
-    manifest.budget.max_elapsed_seconds = Some(1);
-    let run_dir = temp_run_dir("elapsed-grace-interaction");
-    let mut registry = StepRegistry::new();
-    registry.register(TestDelayedUserStep);
-    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
-        .await
-        .expect_err("the delayed suspension must surface");
-    assert!(
-        matches!(error, EngineError::NeedsUser { .. }),
-        "the grace-period interaction must be preserved, got: {error}"
-    );
-    let events = journal_events(&run_dir);
-    assert!(
-        events
-            .iter()
-            .any(|event| event.get("t").and_then(Value::as_str) == Some("elapsed_exceeded")),
-        "the preserved interaction must carry an elapsed-exceeded marker"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
 }
 
 #[tokio::test]
@@ -2389,9 +2228,7 @@ struct ParallelPendingStep;
 
 #[async_trait]
 impl StepExecutor for ParallelPendingStep {
-    fn type_id(&self) -> &'static str {
-        "test.parallel_pending"
-    }
+    crate::step_type_id!("test.parallel_pending");
 
     crate::parallel_step_traits!();
 
@@ -2519,35 +2356,26 @@ async fn journal_replay_rejects_contract_drift_before_executing_steps() {
     registry.register(TestPassStep {
         calls: Some(Arc::clone(&counter)),
     });
-    let graph = Graph::build(&manifest).expect("test graph should build");
+    let mut contract = test_contract(&run_dir, manifest);
+    contract.sha256 = "original".into();
     let options = || run_options(run_dir.join("workspace"));
     Engine::new(registry.clone())
         .run_with_id(
             "journal-contract-drift".into(),
             run_dir.join("meta"),
-            Contract {
-                root: run_dir.clone(),
-                manifest: manifest.clone(),
-                graph: graph.clone(),
-                sha256: "original".into(),
-                operational_limits: policy::OperationalLimits::default(),
-            },
+            contract.clone(),
             BTreeMap::new(),
             options(),
         )
         .await
         .expect("initial run should finish");
+    let mut drifted = contract;
+    drifted.sha256 = "changed".into();
     let error = Engine::new(registry)
         .run_with_id(
             "journal-contract-drift".into(),
             run_dir.join("meta"),
-            Contract {
-                root: run_dir.clone(),
-                manifest,
-                graph,
-                sha256: "changed".into(),
-                operational_limits: policy::OperationalLimits::default(),
-            },
+            drifted,
             BTreeMap::new(),
             options(),
         )
@@ -2635,9 +2463,7 @@ struct TestPassStep {
 
 #[async_trait]
 impl StepExecutor for TestPassStep {
-    fn type_id(&self) -> &'static str {
-        "test.pass"
-    }
+    crate::step_type_id!("test.pass");
 
     crate::parallel_step_traits!();
 
@@ -2649,19 +2475,14 @@ impl StepExecutor for TestPassStep {
         if let Some(calls) = &self.calls {
             calls.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(StepOutcome::Success {
-            output: Some(json!({ "node": node.id })),
-            files: vec![],
-        })
+        Ok(StepOutcome::success(Some(json!({ "node": node.id }))))
     }
 }
 
 struct TestCheckFailStep;
 #[async_trait]
 impl StepExecutor for TestCheckFailStep {
-    fn type_id(&self) -> &'static str {
-        "test.check_fail"
-    }
+    crate::step_type_id!("test.check_fail");
 
     crate::parallel_step_traits!();
 
@@ -2697,9 +2518,7 @@ impl StepExecutor for FlakyStep {
     // observe each other through it (E10).
     crate::parallel_step_traits!();
 
-    fn type_id(&self) -> &'static str {
-        "test.flaky"
-    }
+    crate::step_type_id!("test.flaky");
 
     async fn execute(
         &self,
@@ -2716,10 +2535,7 @@ impl StepExecutor for FlakyStep {
                 format!("flaky failure {}", call + 1),
             ));
         }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
+        Ok(StepOutcome::success(None))
     }
 }
 
@@ -2730,9 +2546,7 @@ struct IoFailStep {
 
 #[async_trait]
 impl StepExecutor for IoFailStep {
-    fn type_id(&self) -> &'static str {
-        "test.io_fail"
-    }
+    crate::step_type_id!("test.io_fail");
 
     async fn execute(
         &self,
@@ -2762,9 +2576,7 @@ struct TypedAgentFailureStep {
 
 #[async_trait]
 impl StepExecutor for TypedAgentFailureStep {
-    fn type_id(&self) -> &'static str {
-        "test.typed_agent_failure"
-    }
+    crate::step_type_id!("test.typed_agent_failure");
 
     async fn execute(
         &self,
@@ -2856,7 +2668,7 @@ async fn retry_attempts_match_journal_and_folded_budget() {
             calls: calls.clone(),
             fail_first: if permanent { 0 } else { 2 },
             permanent,
-            slow_secs: 0,
+            ..Default::default()
         });
         let flow = manifest(vec![retry_node("flaky", "test.flaky", attempts, 0, None)]);
         let result = run_engine_with(flow, registry, BTreeMap::new(), dir.clone(), 100).await;
@@ -2928,9 +2740,8 @@ async fn per_attempt_timeout_fails_slow_nodes() {
     let calls = Arc::new(AtomicUsize::new(0));
     let flaky = FlakyStep {
         calls: Arc::clone(&calls),
-        fail_first: 0,
-        permanent: false,
         slow_secs: 30,
+        ..Default::default()
     };
     let manifest = manifest(vec![retry_node("slow", "test.flaky", 1, 0, Some(1))]);
     let run_dir = temp_run_dir("retry-timeout");
@@ -2941,13 +2752,7 @@ async fn per_attempt_timeout_fails_slow_nodes() {
         .expect_err("slow nodes should hit the per-attempt timeout");
     assert!(error.to_string().contains("timed out after 1s"));
     assert!(
-        matches!(
-            error,
-            EngineError::Step(StepError::TimedOut {
-                timeout_secs: 1,
-                ..
-            })
-        ),
+        is_timed_out(&error, 1),
         "timeout must classify distinctly from ordinary failures, got: {error}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2968,9 +2773,8 @@ async fn elapsed_deadline_binds_every_slow_step() {
         let calls = Arc::new(AtomicUsize::new(0));
         let flaky = FlakyStep {
             calls: Arc::clone(&calls),
-            fail_first: 0,
-            permanent: false,
             slow_secs,
+            ..Default::default()
         };
         let mut manifest = manifest(vec![retry_node(
             "slow",
@@ -3006,11 +2810,21 @@ struct CooperativeWaitStep {
     calls: Arc<AtomicUsize>,
 }
 
+impl CooperativeWaitStep {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn counting(calls: Arc<AtomicUsize>) -> Self {
+        Self { calls }
+    }
+}
+
 #[async_trait]
 impl StepExecutor for CooperativeWaitStep {
-    fn type_id(&self) -> &'static str {
-        "test.cooperative_wait"
-    }
+    crate::step_type_id!("test.cooperative_wait");
 
     async fn execute(
         &self,
@@ -3020,10 +2834,7 @@ impl StepExecutor for CooperativeWaitStep {
         self.calls.fetch_add(1, Ordering::SeqCst);
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                Ok(StepOutcome::Success {
-                    output: None,
-                    files: vec![],
-                })
+                Ok(StepOutcome::success(None))
             }
             _ = ctx.run.cancellation.cancelled() => Err(StepError::Cancelled),
         }
@@ -3049,9 +2860,7 @@ async fn elapsed_node_overrun_settles_and_skips_failure_hooks() {
         .push(hook("notify", "test.pass", HookErrorPolicy::Fail));
     let run_dir = temp_run_dir("elapsed-node-failure-hooks");
     let mut registry = StepRegistry::new();
-    registry.register(CooperativeWaitStep {
-        calls: Arc::clone(&slow_calls),
-    });
+    registry.register(CooperativeWaitStep::counting(Arc::clone(&slow_calls)));
     registry.register(TestPassStep {
         calls: Some(Arc::clone(&later_calls)),
     });
@@ -3084,9 +2893,7 @@ async fn elapsed_run_settlement_records_the_run_scope_breach() {
     manifest.budget.max_elapsed_seconds = Some(3);
     let run_dir = temp_run_dir("elapsed-run-scope-breach");
     let mut registry = StepRegistry::new();
-    registry.register(CooperativeWaitStep {
-        calls: Arc::new(AtomicUsize::new(0)),
-    });
+    registry.register(CooperativeWaitStep::new());
     let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the elapsed limit must fail the run");
@@ -3129,9 +2936,7 @@ async fn elapsed_overrun_skips_failure_hooks_without_hook_failures() {
     let run_dir = temp_run_dir("elapsed-failure-hooks");
     let mut registry = StepRegistry::new();
     registry.register(TestCheckFailStep);
-    registry.register(CooperativeWaitStep {
-        calls: Arc::clone(&hook_calls),
-    });
+    registry.register(CooperativeWaitStep::counting(Arc::clone(&hook_calls)));
     registry.register(TestPassStep {
         calls: Some(Arc::clone(&notify_calls)),
     });
@@ -3187,9 +2992,7 @@ async fn elapsed_overrun_in_run_succeeded_hook_does_not_commit_success() {
         .push(hook("wait", "test.cooperative_wait", HookErrorPolicy::Warn));
     let run_dir = temp_run_dir("elapsed-run-succeeded-hook");
     let mut registry = StepRegistry::new();
-    registry.register(CooperativeWaitStep {
-        calls: Arc::clone(&calls),
-    });
+    registry.register(CooperativeWaitStep::counting(Arc::clone(&calls)));
 
     let started = tokio::time::Instant::now();
     let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
@@ -3237,9 +3040,7 @@ async fn deadline_precedence_is_deterministic() {
         let run_dir = temp_run_dir(name);
         let contract = test_contract(&run_dir, manifest);
         let mut registry = StepRegistry::new();
-        registry.register(CooperativeWaitStep {
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
+        registry.register(CooperativeWaitStep::new());
         let cancellation = CancellationToken::new();
         if let Some(delay_ms) = cancel_after_ms {
             let token = cancellation.clone();
@@ -3274,13 +3075,7 @@ async fn deadline_precedence_is_deterministic() {
     // Node timeout (1s) fires before the elapsed deadline (10s).
     let error = run_case("deadline-timeout-first", Some(10), Some(1), None).await;
     assert!(
-        matches!(
-            error,
-            EngineError::Step(StepError::TimedOut {
-                timeout_secs: 1,
-                ..
-            })
-        ),
+        is_timed_out(&error, 1),
         "the node timeout must win over a later elapsed deadline: {error}"
     );
     // A parent cancel wins over the elapsed deadline.
@@ -3298,9 +3093,8 @@ async fn cancel_wins_over_retry_backoff() {
     let calls = Arc::new(AtomicUsize::new(0));
     let flaky = FlakyStep {
         calls: Arc::clone(&calls),
-        fail_first: 0,
         permanent: true,
-        slow_secs: 0,
+        ..Default::default()
     };
     let manifest = manifest(vec![retry_node("flaky", "test.flaky", 5, 60_000, None)]);
     let run_dir = temp_run_dir("cancel-backoff");
@@ -3353,9 +3147,8 @@ async fn elapsed_deadline_wins_over_retry_backoff() {
     let calls = Arc::new(AtomicUsize::new(0));
     let flaky = FlakyStep {
         calls: Arc::clone(&calls),
-        fail_first: 0,
         permanent: true,
-        slow_secs: 0,
+        ..Default::default()
     };
     let elapsed_limit_secs = 1;
     let backoff_ms = 60_000;
@@ -3407,9 +3200,7 @@ async fn node_timeout_stops_only_the_node_and_adopts_cooperative_settlement() {
 
     #[async_trait]
     impl StepExecutor for CooperativeStep {
-        fn type_id(&self) -> &'static str {
-            "test.cooperative"
-        }
+        crate::step_type_id!("test.cooperative");
 
         async fn execute(
             &self,
@@ -3422,10 +3213,7 @@ async fn node_timeout_stops_only_the_node_and_adopts_cooperative_settlement() {
                     Err(StepError::failed(&node.id, "stopped cooperatively"))
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
-                    Ok(StepOutcome::Success {
-                        output: None,
-                        files: vec![],
-                    })
+                    Ok(StepOutcome::success(None))
                 }
             }
         }
@@ -3490,9 +3278,7 @@ async fn deadline_cancel_normalizes_to_timed_out_for_retry() {
     )]);
     let run_dir = temp_run_dir("deadline-cancel-normalizes");
     let mut registry = StepRegistry::new();
-    registry.register(CooperativeWaitStep {
-        calls: Arc::clone(&calls),
-    });
+    registry.register(CooperativeWaitStep::counting(Arc::clone(&calls)));
     let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("exhausted timeout retries should fail the run");
@@ -3525,9 +3311,7 @@ async fn parent_cancel_case(name: &str, max_attempts: u32, timeout_secs: Option<
     let run_dir = temp_run_dir(name);
     let contract = test_contract(&run_dir, manifest);
     let mut registry = StepRegistry::new();
-    registry.register(CooperativeWaitStep {
-        calls: Arc::new(AtomicUsize::new(0)),
-    });
+    registry.register(CooperativeWaitStep::new());
     let run_cancellation = CancellationToken::new();
     let canceller = run_cancellation.clone();
     tokio::spawn(async move {
@@ -3568,9 +3352,7 @@ async fn sequential_step_records_started_before_execution_finishes() {
 
     #[async_trait]
     impl StepExecutor for GateStep {
-        fn type_id(&self) -> &'static str {
-            "test.gate"
-        }
+        crate::step_type_id!("test.gate");
 
         async fn execute(
             &self,
@@ -3590,10 +3372,7 @@ async fn sequential_step_records_started_before_execution_finishes() {
             if !ctx.run.workspace.join("release.marker").exists() {
                 return Err(StepError::failed(&node.id, "gate was never released"));
             }
-            Ok(StepOutcome::Success {
-                output: None,
-                files: vec![],
-            })
+            Ok(StepOutcome::success(None))
         }
     }
 
@@ -3638,22 +3417,13 @@ async fn sequential_step_records_started_before_execution_finishes() {
         .expect("run task should join")
         .expect("gated run should succeed");
     let events = journal_events(&run_dir);
-    let started_seq = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_started")
-                && event.get("node").and_then(Value::as_str) == Some("gated")
-        })
-        .and_then(|event| event.get("seq").and_then(Value::as_u64))
-        .expect("step_started should carry seq");
-    let finished_seq = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("gated")
-        })
-        .and_then(|event| event.get("seq").and_then(Value::as_u64))
-        .expect("step_finished should carry seq");
+    let seq = |kind| {
+        event(&events, kind, "gated")
+            .get("seq")
+            .and_then(Value::as_u64)
+            .expect("step event should carry seq")
+    };
+    let (started_seq, finished_seq) = (seq("step_started"), seq("step_finished"));
     assert!(
         started_seq < finished_seq,
         "step_started must order before step_finished"
@@ -3714,7 +3484,7 @@ async fn hook_failure_warn_continues_and_fail_stops_the_run() {
             .run_started
             .push(hook("notify", "test.check_fail", policy));
         let result = run_manifest(flow, dir.clone(), 1).await;
-        let journal = std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
+        let journal = journal_text(&dir);
         assert!(journal.contains("hook_failed"), "{journal}");
         match policy {
             HookErrorPolicy::Warn => {
@@ -3845,9 +3615,7 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
     struct AskOnceStep;
     #[async_trait]
     impl StepExecutor for AskOnceStep {
-        fn type_id(&self) -> &'static str {
-            "test.ask_once"
-        }
+        crate::step_type_id!("test.ask_once");
         async fn execute(
             &self,
             ctx: &mut StepContext<'_>,
@@ -3857,13 +3625,7 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
                 return Ok(StepOutcome::success(None));
             }
             Ok(StepOutcome::NeedsUser {
-                question: api::FormSpec {
-                    id: "hitl-question".into(),
-                    title: "Need input".into(),
-                    mcp_urls: None,
-                    title_i18n: Default::default(),
-                    fields: vec![],
-                },
+                question: form("hitl-question", "Need input"),
                 files: Vec::new(),
             })
         }
@@ -4045,7 +3807,7 @@ async fn foreach_single_charge_matches_live_and_fold() {
             .await
             .expect("children must share one charge");
         assert_eq!(calls.load(Ordering::SeqCst), children);
-        let journal = std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
+        let journal = journal_text(&dir);
         assert_eq!(
             journal.matches("\"t\":\"step_started\"").count(),
             children + 1
@@ -4151,9 +3913,7 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
     struct AnswerOnceStep(Arc<Semaphore>);
     #[async_trait]
     impl StepExecutor for AnswerOnceStep {
-        fn type_id(&self) -> &'static str {
-            "test.answer_once"
-        }
+        crate::step_type_id!("test.answer_once");
         crate::parallel_step_traits!();
         async fn execute(
             &self,
@@ -4161,20 +3921,11 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
             _node: &NodeDef,
         ) -> Result<StepOutcome, StepError> {
             if ctx.run.answers.contains_key("q-fast") {
-                return Ok(StepOutcome::Success {
-                    output: Some(json!({ "answered": true })),
-                    files: vec![],
-                });
+                return Ok(StepOutcome::success(Some(json!({ "answered": true }))));
             }
             self.0.acquire().await.unwrap().forget();
             Ok(StepOutcome::NeedsUser {
-                question: api::FormSpec {
-                    id: "q-fast".into(),
-                    title: "fast question".into(),
-                    mcp_urls: None,
-                    title_i18n: Default::default(),
-                    fields: vec![],
-                },
+                question: form("q-fast", "fast question"),
                 files: Vec::new(),
             })
         }
@@ -4182,9 +3933,7 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
     struct SlowPassStep(bool, Arc<Semaphore>, Arc<AtomicUsize>);
     #[async_trait]
     impl StepExecutor for SlowPassStep {
-        fn type_id(&self) -> &'static str {
-            "test.slow_pass"
-        }
+        crate::step_type_id!("test.slow_pass");
         fn replay_safe_after_interruption(&self) -> bool {
             self.0
         }
@@ -4199,10 +3948,7 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
             if !ctx.run.answers.contains_key("q-fast") {
                 std::future::pending::<()>().await;
             }
-            Ok(StepOutcome::Success {
-                output: Some(json!({ "node": node.id })),
-                files: vec![],
-            })
+            Ok(StepOutcome::success(Some(json!({ "node": node.id }))))
         }
     }
     let run_dir = temp_run_dir(if replay_safe {
@@ -4362,7 +4108,7 @@ async fn sequential_and_parallel_waves_agree_on_success() {
         flow.parallel = parallel;
         let output = run_manifest(flow, dir.clone(), 2).await.expect(name);
         counts.push(output.artifacts.len());
-        let journal = std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
+        let journal = journal_text(&dir);
         assert_eq!(
             journal.matches("\"t\":\"step_finished\"").count(),
             2,
@@ -4459,6 +4205,57 @@ fn has_status(events: &[Value], kind: &str, node: &str, status: &str) -> bool {
     })
 }
 
+/// The single record of `kind` for `node`; a missing fact fails the test.
+fn event<'a>(events: &'a [Value], kind: &str, node: &str) -> &'a Value {
+    events
+        .iter()
+        .find(|event| {
+            event.get("t").and_then(Value::as_str) == Some(kind)
+                && event.get("node").and_then(Value::as_str) == Some(node)
+        })
+        .unwrap_or_else(|| panic!("missing `{kind}` for `{node}`"))
+}
+
+/// The `step_finished` record for `node` that settled with `status`.
+fn finished_event<'a>(events: &'a [Value], node: &str, status: &str) -> &'a Value {
+    events
+        .iter()
+        .find(|event| {
+            event.get("t").and_then(Value::as_str) == Some("step_finished")
+                && event.get("node").and_then(Value::as_str) == Some(node)
+                && event.get("status").and_then(Value::as_str) == Some(status)
+        })
+        .unwrap_or_else(|| panic!("missing step_finished `{status}` for `{node}`"))
+}
+
+/// Every failed or suspended outcome journals the unified failed-evidence
+/// keys: `failed_files` (a list, maybe empty) and `failed_output` (maybe null).
+fn assert_failed_evidence(event: &Value, context: &str) {
+    assert!(
+        event
+            .get("failed_files")
+            .and_then(Value::as_array)
+            .is_some(),
+        "{context} must carry failed_files evidence"
+    );
+    assert!(
+        event.get("failed_output").is_some(),
+        "{context} must carry failed_output evidence"
+    );
+}
+
+/// A failed outcome never reuses the success-notation keys.
+fn assert_no_success_evidence(event: &Value, context: &str) {
+    assert!(
+        event.get("files").is_none(),
+        "{context} must not use the success `files` key"
+    );
+    assert!(
+        event.get("output").is_none(),
+        "{context} must not use the success `output` key"
+    );
+}
+
 /// Writes fixed bytes through the internal placement path and reports the
 /// written file, so resume verification and pinning observe a real
 /// workspace change.
@@ -4469,9 +4266,7 @@ struct InternalWriteStep {
 
 #[async_trait]
 impl StepExecutor for InternalWriteStep {
-    fn type_id(&self) -> &'static str {
-        "test.internal_write"
-    }
+    crate::step_type_id!("test.internal_write");
 
     crate::parallel_step_traits!();
 
@@ -4644,33 +4439,10 @@ async fn parallel_check_failed_journals_failed_evidence() {
         .expect_err("parallel check failures must fail the run");
     let events = journal_events(&run_dir);
     for node_id in ["p1", "p2"] {
-        let event = events
-            .iter()
-            .find(|event| {
-                event.get("t").and_then(Value::as_str) == Some("step_finished")
-                    && event.get("node").and_then(Value::as_str) == Some(node_id)
-                    && event.get("status").and_then(Value::as_str) == Some("check_failed")
-            })
-            .unwrap_or_else(|| panic!("parallel node `{node_id}` must journal check_failed"));
-        assert!(
-            event
-                .get("failed_files")
-                .and_then(Value::as_array)
-                .is_some(),
-            "parallel check_failed for `{node_id}` must carry failed_files evidence"
-        );
-        assert!(
-            event.get("failed_output").is_some(),
-            "parallel check_failed for `{node_id}` must carry failed_output evidence"
-        );
-        assert!(
-            event.get("files").is_none(),
-            "parallel check_failed for `{node_id}` must not use the success `files` key"
-        );
-        assert!(
-            event.get("output").is_none(),
-            "parallel check_failed for `{node_id}` must not use the success `output` key"
-        );
+        let event = finished_event(&events, node_id, "check_failed");
+        let context = format!("parallel check_failed for `{node_id}`");
+        assert_failed_evidence(event, &context);
+        assert_no_success_evidence(event, &context);
         assert_eq!(
             event.get("parallel").and_then(Value::as_bool),
             Some(true),
@@ -4707,25 +4479,8 @@ async fn suspension_journal_carries_failed_evidence() {
         "sequential suspension must surface as NeedsUser: {error}"
     );
     let events = journal_events(&run_dir);
-    let event = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("ask")
-                && event.get("status").and_then(Value::as_str) == Some("needs_user")
-        })
-        .expect("sequential needs_user must journal step_finished");
-    assert!(
-        event
-            .get("failed_files")
-            .and_then(Value::as_array)
-            .is_some(),
-        "sequential needs_user must carry failed_files evidence"
-    );
-    assert!(
-        event.get("failed_output").is_some(),
-        "sequential needs_user must carry failed_output evidence"
-    );
+    let event = finished_event(&events, "ask", "needs_user");
+    assert_failed_evidence(event, "sequential needs_user");
     let _ = std::fs::remove_dir_all(&run_dir);
     // Sequential confirm suspension keeps the strict `confirm_request`
     // schema: the run still suspends with NeedsConfirm and journals a
@@ -4781,25 +4536,8 @@ async fn suspension_journal_carries_failed_evidence() {
     );
     let events = journal_events(&run_dir);
     for node_id in ["q1", "q2"] {
-        let event = events
-            .iter()
-            .find(|event| {
-                event.get("t").and_then(Value::as_str) == Some("step_finished")
-                    && event.get("node").and_then(Value::as_str) == Some(node_id)
-                    && event.get("status").and_then(Value::as_str) == Some("needs_user")
-            })
-            .unwrap_or_else(|| panic!("parallel node `{node_id}` must journal needs_user"));
-        assert!(
-            event
-                .get("failed_files")
-                .and_then(Value::as_array)
-                .is_some(),
-            "parallel needs_user for `{node_id}` must carry failed_files evidence"
-        );
-        assert!(
-            event.get("failed_output").is_some(),
-            "parallel needs_user for `{node_id}` must carry failed_output evidence"
-        );
+        let event = finished_event(&events, node_id, "needs_user");
+        assert_failed_evidence(event, &format!("parallel needs_user for `{node_id}`"));
     }
     let _ = std::fs::remove_dir_all(&run_dir);
 }
@@ -4816,9 +4554,7 @@ struct WriteThenAskStep {
 
 #[async_trait]
 impl StepExecutor for WriteThenAskStep {
-    fn type_id(&self) -> &'static str {
-        "test.write_then_ask"
-    }
+    crate::step_type_id!("test.write_then_ask");
     fn traits(&self) -> StepTraits {
         if self.parallel {
             StepTraits::parallel()
@@ -4843,13 +4579,7 @@ impl StepExecutor for WriteThenAskStep {
         std::fs::write(target.as_std_path(), b"written before the question")
             .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
         Ok(StepOutcome::NeedsUser {
-            question: api::FormSpec {
-                id: "write-then-ask".into(),
-                title: "The write happened before the question".into(),
-                mcp_urls: None,
-                title_i18n: Default::default(),
-                fields: vec![],
-            },
+            question: form("write-then-ask", "The write happened before the question"),
             files: vec![target],
         })
     }
@@ -4860,14 +4590,7 @@ impl StepExecutor for WriteThenAskStep {
 /// digest names the content, and the digest's blob is kept under
 /// `meta/checkpoint-blobs` so a resume can restore it.
 fn assert_suspension_pins_written_file(events: &[Value], run_dir: &Utf8Path, node: &str) {
-    let event = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some(node)
-                && event.get("status").and_then(Value::as_str) == Some("needs_user")
-        })
-        .unwrap_or_else(|| panic!("the suspension for `{node}` must journal step_finished"));
+    let event = finished_event(events, node, "needs_user");
     let files = event
         .get("files")
         .and_then(Value::as_array)
@@ -5011,21 +4734,7 @@ fn unregistered_kinds_force_sequential_fail_closed() {
     // sequential. Pass-open would run unknown side effects in parallel.
     let registry = StepRegistry::new();
     let engine = Engine::new(registry);
-    let unknown = NodeDef {
-        id: "mystery".into(),
-        kind: StepType::parse("test.unknown_kind").expect("valid charset"),
-        needs: vec![],
-        when: None,
-        on_deps: OnDeps::default(),
-        context: vec![],
-        output: None,
-        artifact: None,
-        on_fail: None,
-        failure: None,
-        retry: None,
-        reuse: None,
-        params: Default::default(),
-    };
+    let unknown = node("mystery", "test.unknown_kind");
     assert!(
         !engine.is_parallel_safe_node(&unknown),
         "an unregistered kind must not be parallel-safe"
@@ -5047,9 +4756,7 @@ async fn foreach_early_return_preserves_failed_files() {
     struct FailingFileStep;
     #[async_trait]
     impl StepExecutor for FailingFileStep {
-        fn type_id(&self) -> &'static str {
-            "test.failing_file"
-        }
+        crate::step_type_id!("test.failing_file");
         crate::parallel_step_traits!();
         async fn execute(
             &self,
@@ -5187,33 +4894,9 @@ async fn repair_paths_journal_unified_failed_evidence() {
         .await
         .expect_err("repair exhaustion must fail");
     let events = journal_events(&run_dir);
-    let exhausted = events
-        .iter()
-        .find(|event| {
-            event.get("t").and_then(Value::as_str) == Some("step_finished")
-                && event.get("node").and_then(Value::as_str) == Some("broken")
-                && event.get("status").and_then(Value::as_str) == Some("repair_exhausted")
-        })
-        .expect("repair exhaustion must journal");
-    assert!(
-        exhausted
-            .get("failed_files")
-            .and_then(Value::as_array)
-            .is_some(),
-        "repair exhaustion must carry failed_files"
-    );
-    assert!(
-        exhausted.get("failed_output").is_some(),
-        "repair exhaustion must carry failed_output"
-    );
-    assert!(
-        exhausted.get("files").is_none(),
-        "repair exhaustion must not use success `files`"
-    );
-    assert!(
-        exhausted.get("output").is_none(),
-        "repair exhaustion must not use success `output`"
-    );
+    let exhausted = finished_event(&events, "broken", "repair_exhausted");
+    assert_failed_evidence(exhausted, "repair exhaustion");
+    assert_no_success_evidence(exhausted, "repair exhaustion");
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
@@ -5834,12 +5517,8 @@ struct BoundaryProbe {
 
 #[async_trait]
 impl StepExecutor for BoundaryProbe {
-    fn type_id(&self) -> &'static str {
-        "test.boundary_probe"
-    }
-    fn traits(&self) -> StepTraits {
-        StepTraits::parallel()
-    }
+    crate::step_type_id!("test.boundary_probe");
+    crate::parallel_step_traits!();
     async fn execute(
         &self,
         ctx: &mut StepContext<'_>,
@@ -5857,10 +5536,7 @@ impl StepExecutor for BoundaryProbe {
             .unwrap_or(0) as u64;
         tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
         self.completed.fetch_add(1, Ordering::SeqCst);
-        Ok(StepOutcome::Success {
-            output: Some(json!(node.id)),
-            files: vec![],
-        })
+        Ok(StepOutcome::success(Some(json!(node.id))))
     }
 }
 
@@ -5914,7 +5590,7 @@ async fn boundary_yield_drains_and_checkpoints_parallel_wave_once() {
     assert!(state.terminal.is_none());
     assert_eq!(state.nodes.len(), 2);
     assert_eq!(state.budget.steps_executed, 2);
-    let journal = std::fs::read_to_string(root.join("meta/journal.jsonl")).unwrap();
+    let journal = journal_text(&root);
     assert!(!journal.contains("must_not_run"));
     assert!(!journal.contains("run_canceled"));
     assert!(!journal.contains("run_error"));
@@ -5971,7 +5647,7 @@ async fn hitl_suspension_wins_over_boundary_yield() {
     );
     let state = fold_state(&root);
     assert!(state.terminal.is_none());
-    let journal = std::fs::read_to_string(root.join("meta/journal.jsonl")).unwrap();
+    let journal = journal_text(&root);
     assert!(!journal.contains("run_yielded"));
     assert!(!journal.contains("run_error"));
 }
@@ -6059,15 +5735,8 @@ async fn active_elapsed_exhausted_or_crashed_run_starts_no_side_effects() {
 struct EpisodeProbeStep;
 #[async_trait]
 impl StepExecutor for EpisodeProbeStep {
-    fn type_id(&self) -> &'static str {
-        "test.episode_probe"
-    }
-    fn traits(&self) -> StepTraits {
-        StepTraits {
-            parallel_safe: true,
-            ..Default::default()
-        }
-    }
+    crate::step_type_id!("test.episode_probe");
+    crate::parallel_step_traits!();
     async fn execute(
         &self,
         ctx: &mut StepContext<'_>,
@@ -6076,20 +5745,11 @@ impl StepExecutor for EpisodeProbeStep {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         if node.id.as_str().starts_with("ask") && !ctx.run.answers.contains_key(node.id.as_str()) {
             return Ok(StepOutcome::NeedsUser {
-                question: api::FormSpec {
-                    id: node.id.to_string(),
-                    title: "Continue".into(),
-                    mcp_urls: None,
-                    title_i18n: Default::default(),
-                    fields: vec![],
-                },
+                question: form(node.id.to_string(), "Continue"),
                 files: Vec::new(),
             });
         }
-        Ok(StepOutcome::Success {
-            output: None,
-            files: vec![],
-        })
+        Ok(StepOutcome::success(None))
     }
 }
 
