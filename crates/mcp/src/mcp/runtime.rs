@@ -62,20 +62,105 @@ impl McpClient {
 }
 
 #[cfg(not(feature = "mcp-oauth"))]
+fn oauth_feature_message(server_id: &str) -> String {
+    format!("MCP server `{server_id}` uses OAuth, which requires the `mcp-oauth` cargo feature")
+}
+
+#[cfg(not(feature = "mcp-oauth"))]
 fn oauth_feature_error(server_id: &str) -> McpError {
-    McpError::Configuration(format!(
-        "MCP server `{server_id}` uses OAuth, which requires the `mcp-oauth` cargo feature"
-    ))
+    McpError::Configuration(oauth_feature_message(server_id))
+}
+
+#[cfg(not(feature = "mcp-oauth"))]
+fn oauth_authorization_feature_error() -> McpError {
+    McpError::Configuration("OAuth authorization requires the `mcp-oauth` cargo feature".into())
+}
+
+#[cfg(feature = "mcp-oauth")]
+fn url_query_state(url: &Url) -> Option<String> {
+    url.query_pairs()
+        .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
 }
 
 #[cfg(feature = "mcp-oauth")]
 fn oauth_callback_state(callback_url: &str) -> Result<String, McpError> {
     let callback =
         Url::parse(callback_url).map_err(|error| McpError::Authorization(error.to_string()))?;
-    callback
-        .query_pairs()
-        .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
+    url_query_state(&callback)
         .ok_or_else(|| McpError::Authorization("OAuth callback omitted state".into()))
+}
+
+#[cfg(feature = "mcp-oauth")]
+fn unknown_oauth_state() -> McpError {
+    McpError::Authorization("OAuth state is unknown or expired".into())
+}
+
+#[cfg(feature = "mcp-oauth")]
+fn expired_oauth_state() -> McpError {
+    McpError::Authorization("OAuth state expired".into())
+}
+
+#[cfg(feature = "mcp-oauth")]
+fn already_authorized(server_id: &str) -> McpError {
+    McpError::Configuration(format!("MCP server `{server_id}` is already authorized"))
+}
+
+#[cfg(feature = "mcp-oauth")]
+fn pending_expired(pending: &PendingAuthorization, now: Instant) -> bool {
+    pending.expires_at <= now
+}
+
+#[cfg(feature = "mcp-oauth")]
+fn remove_pending_server(pending: &mut HashMap<String, PendingAuthorization>, server_id: &str) {
+    pending.retain(|_, value| value.server_id != server_id);
+}
+
+fn map_entry<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    id: &str,
+    missing: &str,
+) -> Result<&'a V, McpError> {
+    map.get(id)
+        .ok_or_else(|| McpError::Configuration(format!("MCP server `{id}` {missing}")))
+}
+
+#[cfg(feature = "mcp-oauth")]
+fn deadline_elapsed(deadline: Option<tokio::time::Instant>) -> bool {
+    deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+}
+
+fn header_name(raw: &str) -> Result<http::HeaderName, McpError> {
+    http::HeaderName::from_bytes(raw.as_bytes())
+        .map_err(|error| McpError::Configuration(error.to_string()))
+}
+
+fn header_value(raw: &str) -> Result<http::HeaderValue, McpError> {
+    http::HeaderValue::from_str(raw).map_err(|error| McpError::Configuration(error.to_string()))
+}
+
+fn command_for(program: &str, args: &[String]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    command
+}
+
+fn resolve_env_from(
+    env_from: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, McpError> {
+    env_from
+        .iter()
+        .map(|(target, source)| Ok((target.clone(), required_env(source)?)))
+        .collect()
+}
+
+fn auth_credential(profile: &McpProfile, kind: &str) -> Result<String, McpError> {
+    let name = profile.spec.credential_env.as_deref().ok_or_else(|| {
+        McpError::Configuration(format!(
+            "MCP profile `{}` declares {kind} auth without a credential env",
+            profile.id()
+        ))
+    })?;
+    required_env(name)
 }
 
 /// Static failure class for a best-effort paused-task cancel diagnostic.
@@ -208,9 +293,8 @@ impl PreparedAuthorization {
         } = self;
         let mut pending = inner.pending.lock().await;
         let now = Instant::now();
-        pending.retain(|_, value| {
-            value.expires_at > now && value.server_id != authorization.server_id
-        });
+        pending.retain(|_, value| !pending_expired(value, now));
+        remove_pending_server(&mut pending, &authorization.server_id);
         pending.insert(csrf, authorization);
         drop(pending);
         drop(lifecycle);
@@ -269,10 +353,7 @@ impl McpRuntime {
         public: Option<Vec<McpServerSpec>>,
         mut regular: Vec<McpServerSpec>,
     ) -> Result<Self, String> {
-        let mut public = match public {
-            Some(specs) => specs,
-            None => shipped_public_profiles().to_vec(),
-        };
+        let mut public = public.unwrap_or_else(|| shipped_public_profiles().to_vec());
         for spec in &mut public {
             spec.mark_operator_registry();
             validate_public_spec(spec)?;
@@ -306,9 +387,7 @@ impl McpRuntime {
             }
             #[cfg(not(feature = "mcp-oauth"))]
             if spec.auth == McpAuth::Oauth {
-                return Err(format!(
-                    "MCP server `{id}` uses OAuth, which requires the `mcp-oauth` cargo feature"
-                ));
+                return Err(oauth_feature_message(&id));
             }
             #[cfg(feature = "mcp-oauth")]
             let keyring_account = match spec.url.as_deref() {
@@ -355,10 +434,18 @@ impl McpRuntime {
     }
 
     pub fn resolve(&self, id: &str) -> Result<&McpProfile, McpError> {
-        self.inner
-            .profiles
-            .get(id)
-            .ok_or_else(|| McpError::Configuration(format!("MCP server `{id}` is not registered")))
+        map_entry(&self.inner.profiles, id, "is not registered")
+    }
+
+    fn oauth_profile(&self, server_id: &str) -> Result<&McpProfile, McpError> {
+        let profile = self.resolve(server_id)?;
+        if profile.spec.auth == McpAuth::Oauth {
+            Ok(profile)
+        } else {
+            Err(McpError::Configuration(format!(
+                "MCP server `{server_id}` does not use OAuth"
+            )))
+        }
     }
 
     #[cfg(feature = "test-probe")]
@@ -388,48 +475,32 @@ impl McpRuntime {
         if profile.spec.auth != McpAuth::Oauth {
             return Ok(true);
         }
-        self.oauth_authorization_status(profile, server_id).await
+        self.oauth_authorization_status(profile).await
     }
 
     #[cfg(feature = "mcp-oauth")]
-    async fn oauth_authorization_status(
-        &self,
-        profile: &McpProfile,
-        server_id: &str,
-    ) -> Result<bool, McpError> {
-        if self
-            .inner
-            .authorized_clients
-            .lock()
-            .await
-            .contains_key(server_id)
-        {
+    async fn oauth_authorization_status(&self, profile: &McpProfile) -> Result<bool, McpError> {
+        if self.cached_authorized_client(profile.id()).await.is_some() {
             return Ok(true);
         }
         let seconds = profile.spec.timeout_seconds;
         let store = self.store(profile)?;
         let load = store.load();
-        let credentials = match deadline_after(tokio::time::Instant::now(), seconds) {
+        let loaded = match deadline_after(tokio::time::Instant::now(), seconds) {
             Some(deadline) => tokio::time::timeout_at(deadline, load)
                 .await
-                .map_err(|_| McpError::TimedOut { seconds })?
-                .map_err(auth_error)?,
-            None => load.await.map_err(auth_error)?,
+                .map_err(|_| McpError::TimedOut { seconds })?,
+            None => load.await,
         };
+        let credentials = loaded.map_err(auth_error)?;
         Ok(credentials.is_some_and(|credentials| {
             credentials.token_response.is_some() && credentials.issuer.is_some()
         }))
     }
 
     #[cfg(not(feature = "mcp-oauth"))]
-    async fn oauth_authorization_status(
-        &self,
-        _profile: &McpProfile,
-        server_id: &str,
-    ) -> Result<bool, McpError> {
-        Err(McpError::Configuration(format!(
-            "MCP server `{server_id}` uses OAuth, which requires the `mcp-oauth` cargo feature"
-        )))
+    async fn oauth_authorization_status(&self, profile: &McpProfile) -> Result<bool, McpError> {
+        Err(oauth_feature_error(profile.id()))
     }
 
     /// Prepare OAuth state without replacing an existing flow. Call
@@ -439,27 +510,21 @@ impl McpRuntime {
         server_id: &str,
         redirect_uri: &str,
     ) -> Result<PreparedAuthorization, McpError> {
-        let profile = self.resolve(server_id)?;
-        if profile.spec.auth != McpAuth::Oauth {
-            return Err(McpError::Configuration(format!(
-                "MCP server `{server_id}` does not use OAuth"
-            )));
-        }
-        self.prepare_oauth_authorization(server_id, profile, redirect_uri)
+        let profile = self.oauth_profile(server_id)?;
+        self.prepare_oauth_authorization(profile, redirect_uri)
             .await
     }
 
     #[cfg(feature = "mcp-oauth")]
     async fn prepare_oauth_authorization(
         &self,
-        server_id: &str,
         profile: &McpProfile,
         redirect_uri: &str,
     ) -> Result<PreparedAuthorization, McpError> {
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(tokio::time::Instant::now(), seconds);
         // Share one budget across the gate, credential loading, and OAuth setup.
-        let operation = self.prepare_oauth_authorization_inner(server_id, profile, redirect_uri);
+        let operation = self.prepare_oauth_authorization_inner(profile, redirect_uri);
         tokio::pin!(operation);
         tokio::select! {
             biased;
@@ -471,30 +536,17 @@ impl McpRuntime {
     #[cfg(feature = "mcp-oauth")]
     async fn prepare_oauth_authorization_inner(
         &self,
-        server_id: &str,
         profile: &McpProfile,
         redirect_uri: &str,
     ) -> Result<PreparedAuthorization, McpError> {
-        let lifecycle_gate = self.lifecycle_gate(server_id)?;
+        let lifecycle_gate = self.lifecycle_gate(profile.id())?;
         let lifecycle = lifecycle_gate.lock_owned().await;
-        if self
-            .inner
-            .authorized_clients
-            .lock()
-            .await
-            .contains_key(server_id)
-        {
-            return Err(McpError::Configuration(format!(
-                "MCP server `{server_id}` is already authorized"
-            )));
+        if self.cached_authorized_client(profile.id()).await.is_some() {
+            return Err(already_authorized(profile.id()));
         }
         let manager = match self.authorization_manager(profile, true).await? {
             OAuthState::Unauthorized(manager) => manager,
-            OAuthState::Authorized(_) => {
-                return Err(McpError::Configuration(format!(
-                    "MCP server `{server_id}` is already authorized"
-                )));
-            }
+            OAuthState::Authorized(_) => return Err(already_authorized(profile.id())),
             _ => {
                 return Err(McpError::Authorization(
                     "unexpected OAuth state before authorization".into(),
@@ -527,14 +579,11 @@ impl McpRuntime {
                 "authorization URL host `{authorization_host}` is not allowed"
             )));
         }
-        let csrf = authorization_url_parsed
-            .query_pairs()
-            .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
-            .ok_or_else(|| {
-                McpError::Authorization("authorization URL did not contain state".into())
-            })?;
+        let csrf = url_query_state(&authorization_url_parsed).ok_or_else(|| {
+            McpError::Authorization("authorization URL did not contain state".into())
+        })?;
         let pending = PendingAuthorization {
-            server_id: server_id.to_string(),
+            server_id: profile.id().to_string(),
             state,
             expires_at: Instant::now() + Duration::from_secs(profile.spec.oauth_state_ttl_seconds),
         };
@@ -550,11 +599,10 @@ impl McpRuntime {
     #[cfg(not(feature = "mcp-oauth"))]
     async fn prepare_oauth_authorization(
         &self,
-        server_id: &str,
-        _profile: &McpProfile,
+        profile: &McpProfile,
         _redirect_uri: &str,
     ) -> Result<PreparedAuthorization, McpError> {
-        Err(oauth_feature_error(server_id))
+        Err(oauth_feature_error(profile.id()))
     }
 
     /// Look up the pending server without consuming its OAuth callback state.
@@ -576,16 +624,14 @@ impl McpRuntime {
         let mut pending = self.inner.pending.lock().await;
         let now = Instant::now();
         match pending.get(&csrf) {
-            Some(authorization) if authorization.expires_at > now => {
+            Some(authorization) if !pending_expired(authorization, now) => {
                 Ok(authorization.server_id.clone())
             }
             Some(_) => {
                 pending.remove(&csrf);
-                Err(McpError::Authorization("OAuth state expired".into()))
+                Err(expired_oauth_state())
             }
-            None => Err(McpError::Authorization(
-                "OAuth state is unknown or expired".into(),
-            )),
+            None => Err(unknown_oauth_state()),
         }
     }
 
@@ -596,9 +642,7 @@ impl McpRuntime {
     ) -> Result<(), McpError> {
         let csrf = oauth_callback_state(callback_url)?;
         let mut pending = self.inner.pending.lock().await;
-        let authorization = pending
-            .get_mut(&csrf)
-            .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))?;
+        let authorization = pending.get_mut(&csrf).ok_or_else(unknown_oauth_state)?;
         authorization.expires_at = Instant::now() - Duration::from_secs(1);
         Ok(())
     }
@@ -608,9 +652,7 @@ impl McpRuntime {
         &self,
         _callback_url: &str,
     ) -> Result<String, McpError> {
-        Err(McpError::Configuration(
-            "OAuth authorization requires the `mcp-oauth` cargo feature".into(),
-        ))
+        Err(oauth_authorization_feature_error())
     }
 
     pub async fn complete_authorization(&self, callback_url: &str) -> Result<String, McpError> {
@@ -628,7 +670,7 @@ impl McpRuntime {
             .await
             .get(&csrf)
             .map(|authorization| authorization.server_id.clone())
-            .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))?;
+            .ok_or_else(unknown_oauth_state)?;
         let profile = self.resolve(&server_id)?;
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(start, seconds);
@@ -641,15 +683,13 @@ impl McpRuntime {
                 (lifecycle, self.inner.pending.lock().await)
             } => guards,
         };
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        if deadline_elapsed(deadline) {
             return Err(McpError::TimedOut { seconds });
         }
-        let mut authorization = pending
-            .remove(&csrf)
-            .ok_or_else(|| McpError::Authorization("OAuth state is unknown or expired".into()))?;
+        let mut authorization = pending.remove(&csrf).ok_or_else(unknown_oauth_state)?;
         drop(pending);
-        if authorization.expires_at <= Instant::now() {
-            return Err(McpError::Authorization("OAuth state expired".into()));
+        if pending_expired(&authorization, Instant::now()) {
+            return Err(expired_oauth_state());
         }
         let runtime = self.clone();
         let profile = profile.clone();
@@ -708,7 +748,7 @@ impl McpRuntime {
                 ))
             }),
         };
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        if deadline_elapsed(deadline) {
             return Err(McpError::TimedOut { seconds });
         }
         result
@@ -716,59 +756,43 @@ impl McpRuntime {
 
     #[cfg(not(feature = "mcp-oauth"))]
     async fn complete_oauth_authorization(&self, _callback_url: &str) -> Result<String, McpError> {
-        Err(McpError::Configuration(
-            "OAuth authorization requires the `mcp-oauth` cargo feature".into(),
-        ))
+        Err(oauth_authorization_feature_error())
     }
 
     pub async fn clear_authorization(&self, server_id: &str) -> Result<(), McpError> {
-        let profile = self.resolve(server_id)?;
-        if profile.spec.auth != McpAuth::Oauth {
-            return Err(McpError::Configuration(format!(
-                "MCP server `{server_id}` does not use OAuth"
-            )));
-        }
-        self.clear_oauth_authorization(server_id, profile).await
+        let profile = self.oauth_profile(server_id)?;
+        self.clear_oauth_authorization(profile).await
     }
 
     #[cfg(feature = "mcp-oauth")]
-    async fn clear_oauth_authorization(
-        &self,
-        server_id: &str,
-        profile: &McpProfile,
-    ) -> Result<(), McpError> {
+    async fn clear_oauth_authorization(&self, profile: &McpProfile) -> Result<(), McpError> {
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(tokio::time::Instant::now(), seconds);
-        let lifecycle_gate = self.lifecycle_gate(server_id)?;
+        let lifecycle_gate = self.lifecycle_gate(profile.id())?;
         let lifecycle = tokio::select! {
             biased;
             _ = wait_for_deadline(deadline) => return Err(McpError::TimedOut { seconds }),
             guard = lifecycle_gate.lock_owned() => guard,
         };
-        if self.active_sessions(server_id)?.load(Ordering::Acquire) != 0 {
+        if self.active_sessions(profile.id())?.load(Ordering::Acquire) != 0 {
             return Err(McpError::Configuration(format!(
-                "MCP server `{server_id}` authorization cannot be cleared while sessions are active"
+                "MCP server `{}` authorization cannot be cleared while sessions are active",
+                profile.id()
             )));
         }
         let store = self.store(profile)?;
-        if deadline
-            .as_ref()
-            .is_some_and(|deadline| tokio::time::Instant::now() >= *deadline)
-        {
+        if deadline_elapsed(deadline) {
             return Err(McpError::TimedOut { seconds });
         }
         let runtime = self.clone();
-        let server_id = server_id.to_string();
+        let server_id = profile.id().to_string();
         let task_deadline = deadline;
         let (completion, result) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             // A keyring delete may outlive this request. Keep the lifecycle gate
             // until it and the corresponding in-memory cleanup have completed.
             let _lifecycle = lifecycle;
-            if task_deadline
-                .as_ref()
-                .is_some_and(|deadline| tokio::time::Instant::now() >= *deadline)
-            {
+            if deadline_elapsed(task_deadline) {
                 let _ = completion.send(Err(McpError::TimedOut { seconds }));
                 return;
             }
@@ -780,12 +804,8 @@ impl McpRuntime {
                     .lock()
                     .await
                     .remove(&server_id);
-                runtime
-                    .inner
-                    .pending
-                    .lock()
-                    .await
-                    .retain(|_, pending| pending.server_id != server_id);
+                let mut pending = runtime.inner.pending.lock().await;
+                remove_pending_server(&mut pending, &server_id);
             }
             if let Err(Err(_)) = completion.send(clear_result) {
                 tracing::warn!(
@@ -809,48 +829,28 @@ impl McpRuntime {
     }
 
     #[cfg(not(feature = "mcp-oauth"))]
-    async fn clear_oauth_authorization(
-        &self,
-        server_id: &str,
-        _profile: &McpProfile,
-    ) -> Result<(), McpError> {
-        Err(oauth_feature_error(server_id))
+    async fn clear_oauth_authorization(&self, profile: &McpProfile) -> Result<(), McpError> {
+        Err(oauth_feature_error(profile.id()))
     }
 
     pub async fn cancel_pending_authorization(&self, server_id: &str) -> Result<(), McpError> {
-        let profile = self.resolve(server_id)?;
-        if profile.spec.auth != McpAuth::Oauth {
-            return Err(McpError::Configuration(format!(
-                "MCP server `{server_id}` does not use OAuth"
-            )));
-        }
-        self.cancel_oauth_authorization(server_id, profile).await
+        let profile = self.oauth_profile(server_id)?;
+        self.cancel_oauth_authorization(profile).await
     }
 
     #[cfg(feature = "mcp-oauth")]
-    async fn cancel_oauth_authorization(
-        &self,
-        server_id: &str,
-        profile: &McpProfile,
-    ) -> Result<(), McpError> {
-        let lifecycle_gate = self.lifecycle_gate(server_id)?;
+    async fn cancel_oauth_authorization(&self, profile: &McpProfile) -> Result<(), McpError> {
+        let lifecycle_gate = self.lifecycle_gate(profile.id())?;
         let _lifecycle =
             acquire_lifecycle_gate(&lifecycle_gate, None, profile.spec.timeout_seconds).await?;
-        self.inner
-            .pending
-            .lock()
-            .await
-            .retain(|_, pending| pending.server_id != server_id);
+        let mut pending = self.inner.pending.lock().await;
+        remove_pending_server(&mut pending, profile.id());
         Ok(())
     }
 
     #[cfg(not(feature = "mcp-oauth"))]
-    async fn cancel_oauth_authorization(
-        &self,
-        server_id: &str,
-        _profile: &McpProfile,
-    ) -> Result<(), McpError> {
-        Err(oauth_feature_error(server_id))
+    async fn cancel_oauth_authorization(&self, profile: &McpProfile) -> Result<(), McpError> {
+        Err(oauth_feature_error(profile.id()))
     }
 
     #[cfg(feature = "mcp-oauth")]
@@ -924,12 +924,7 @@ impl McpRuntime {
 
     #[cfg(feature = "mcp-oauth")]
     fn store(&self, profile: &McpProfile) -> Result<ProfileCredentialStore, McpError> {
-        self.inner.stores.get(profile.id()).cloned().ok_or_else(|| {
-            McpError::Configuration(format!(
-                "MCP server `{}` has no credential store",
-                profile.id()
-            ))
-        })
+        map_entry(&self.inner.stores, profile.id(), "has no credential store").cloned()
     }
 
     pub async fn connect(
@@ -1074,23 +1069,21 @@ impl McpRuntime {
     }
 
     pub(crate) fn active_sessions(&self, server_id: &str) -> Result<Arc<AtomicUsize>, McpError> {
-        self.inner
-            .active_sessions
-            .get(server_id)
-            .cloned()
-            .ok_or_else(|| {
-                McpError::Configuration(format!("MCP server `{server_id}` has no session counter"))
-            })
+        map_entry(
+            &self.inner.active_sessions,
+            server_id,
+            "has no session counter",
+        )
+        .cloned()
     }
 
     fn lifecycle_gate(&self, server_id: &str) -> Result<Arc<Mutex<()>>, McpError> {
-        self.inner
-            .lifecycle_gates
-            .get(server_id)
-            .cloned()
-            .ok_or_else(|| {
-                McpError::Configuration(format!("MCP server `{server_id}` has no lifecycle gate"))
-            })
+        map_entry(
+            &self.inner.lifecycle_gates,
+            server_id,
+            "has no lifecycle gate",
+        )
+        .cloned()
     }
 
     async fn connect_http(
@@ -1110,54 +1103,26 @@ impl McpRuntime {
         config.allow_stateless = true;
         let mut headers = HashMap::new();
         for (name, value) in &profile.spec.headers {
-            headers.insert(
-                http::HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|error| McpError::Configuration(error.to_string()))?,
-                http::HeaderValue::from_str(value)
-                    .map_err(|error| McpError::Configuration(error.to_string()))?,
-            );
+            headers.insert(header_name(name)?, header_value(value)?);
         }
         let credential_guard = match profile.spec.auth {
             McpAuth::None => CredentialGuard::None,
             McpAuth::Bearer => {
-                let credential =
-                    required_env(profile.spec.credential_env.as_deref().ok_or_else(|| {
-                        McpError::Configuration(format!(
-                            "MCP profile `{}` declares bearer auth without a credential env",
-                            profile.id()
-                        ))
-                    })?)?;
+                let credential = auth_credential(&profile, "bearer")?;
                 config = config.auth_header(credential.clone());
                 CredentialGuard::Static(vec![credential])
             }
             McpAuth::Header => {
-                let credential =
-                    required_env(profile.spec.credential_env.as_deref().ok_or_else(|| {
-                        McpError::Configuration(format!(
-                            "MCP profile `{}` declares header auth without a credential env",
-                            profile.id()
-                        ))
-                    })?)?;
-                headers.insert(
-                    http::HeaderName::from_bytes(
-                        profile
-                            .spec
-                            .auth_header
-                            .as_deref()
-                            .ok_or_else(|| {
-                                McpError::Configuration(format!(
-                                    "MCP profile `{}` declares header auth without an auth header",
-                                    profile.id()
-                                ))
-                            })?
-                            .as_bytes(),
-                    )
-                    .map_err(|error| McpError::Configuration(error.to_string()))?,
-                    http::HeaderValue::from_str(&format!(
-                        "{}{credential}",
-                        profile.spec.auth_prefix
+                let credential = auth_credential(&profile, "header")?;
+                let header = profile.spec.auth_header.as_deref().ok_or_else(|| {
+                    McpError::Configuration(format!(
+                        "MCP profile `{}` declares header auth without an auth header",
+                        profile.id()
                     ))
-                    .map_err(|error| McpError::Configuration(error.to_string()))?,
+                })?;
+                headers.insert(
+                    header_name(header)?,
+                    header_value(&format!("{}{credential}", profile.spec.auth_prefix))?,
                 );
                 CredentialGuard::Static(vec![credential])
             }
@@ -1165,14 +1130,16 @@ impl McpRuntime {
                 #[cfg(feature = "mcp-oauth")]
                 {
                     let auth_client = self.authorized_client(&profile, &cancellation).await?;
-                    config = config.custom_headers(headers);
                     let credential_guard = CredentialGuard::OAuth(auth_client.clone());
                     let origin = TaskSessionOrigin::default();
                     let client = super::oauth_transport::OAuthTransportClient {
                         auth: auth_client,
                         origin: origin.clone(),
                     };
-                    let transport = StreamableHttpClientTransport::with_client(client, config);
+                    let transport = StreamableHttpClientTransport::with_client(
+                        client,
+                        config.custom_headers(headers),
+                    );
                     return McpSession::serve(
                         profile,
                         transport,
@@ -1218,20 +1185,26 @@ impl McpRuntime {
     }
 
     #[cfg(feature = "mcp-oauth")]
+    async fn cached_authorized_client(
+        &self,
+        server_id: &str,
+    ) -> Option<AuthClient<BoundedHttpClient>> {
+        self.inner
+            .authorized_clients
+            .lock()
+            .await
+            .get(server_id)
+            .cloned()
+    }
+
+    #[cfg(feature = "mcp-oauth")]
     async fn authorized_client(
         &self,
         profile: &McpProfile,
         cancellation: &CancellationToken,
     ) -> Result<AuthClient<BoundedHttpClient>, McpError> {
-        if let Some(client) = self
-            .inner
-            .authorized_clients
-            .lock()
-            .await
-            .get(profile.id())
-            .cloned()
-        {
-            return Ok(client.clone());
+        if let Some(client) = self.cached_authorized_client(profile.id()).await {
+            return Ok(client);
         }
         let lifecycle_gate = self.lifecycle_gate(profile.id())?;
         let _lifecycle = acquire_lifecycle_gate(
@@ -1240,14 +1213,7 @@ impl McpRuntime {
             profile.spec.timeout_seconds,
         )
         .await?;
-        if let Some(client) = self
-            .inner
-            .authorized_clients
-            .lock()
-            .await
-            .get(profile.id())
-            .cloned()
-        {
+        if let Some(client) = self.cached_authorized_client(profile.id()).await {
             return Ok(client);
         }
         let state = self.authorization_manager(profile, false).await?;
@@ -1299,11 +1265,7 @@ impl McpRuntime {
             ))
         })?;
         let command = match permission.isolation {
-            McpCommandIsolation::TrustedHost => {
-                let mut command = tokio::process::Command::new(bin);
-                command.args(args);
-                (command, None)
-            }
+            McpCommandIsolation::TrustedHost => (command_for(bin, args), None),
             McpCommandIsolation::Container => {
                 let backend = permission
                     .runtime
@@ -1331,9 +1293,7 @@ impl McpRuntime {
                     .iter()
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
-                for (target, source) in &profile.spec.env_from {
-                    server_env.push((target.clone(), required_env(source)?));
-                }
+                server_env.extend(resolve_env_from(&profile.spec.env_from)?);
                 let workload: Vec<String> = std::iter::once(bin.to_string())
                     .chain(args.iter().cloned())
                     .collect();
@@ -1398,9 +1358,7 @@ impl McpRuntime {
                 let (bin, args) = argv
                     .split_first()
                     .ok_or_else(|| McpError::Configuration("MCP server argv is empty".into()))?;
-                let mut command = tokio::process::Command::new(bin);
-                command.args(args);
-                (command, Some(session))
+                (command_for(bin, args), Some(session))
             }
         };
         let (mut command, container_cleanup) = command;
@@ -1429,8 +1387,7 @@ impl McpRuntime {
             }
         }
         let mut sensitive_values = Vec::new();
-        for (target, source) in &profile.spec.env_from {
-            let value = required_env(source)?;
+        for (target, value) in resolve_env_from(&profile.spec.env_from)? {
             if passthrough_env {
                 command.env(target, &value);
             }
