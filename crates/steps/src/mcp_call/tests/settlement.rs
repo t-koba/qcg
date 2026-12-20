@@ -3,10 +3,14 @@ use super::direct::execute_direct_mcp_call;
 use super::settlement::settle_direct_mcp;
 use super::types::{McpCallParams, McpCallStep};
 use super::validate::DirectMcpCallOutcome;
-use api::McpCleanupPolicy::{self, FailFast, PreserveExecution};
+use api::{
+    FormSpec,
+    McpCleanupPolicy::{self, FailFast, PreserveExecution},
+};
 use camino::Utf8PathBuf;
 use contract::{Contract, NodeDef, ValueBag};
 use engine::{JournalWriter, RunContext, StepContext, StepError, StepExecutor, StepOutcome};
+use mcp::test_support::{OAuthFixture, OAuthRefresh};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
     CreateTaskResult, DetailedTask, ElicitRequest, ElicitRequestParams, GetTaskParams,
@@ -38,7 +42,31 @@ fn task(status: TaskStatus) -> Task {
 
 const EMPTY_TASK_POLLS: usize = 10;
 
+const CLEANUP_POLICIES: [Option<McpCleanupPolicy>; 3] =
+    [Some(PreserveExecution), Some(FailFast), None];
+
 const NO_STATE_URL: &str = "HTTPS://EXAMPLE.TEST/external?step=synthetic-direct-no-state";
+
+fn form_request(message: impl Into<String>, schema: Value) -> InputRequest {
+    InputRequest::Elicitation(ElicitRequest::new(
+        ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: message.into(),
+            requested_schema: serde_json::from_value(schema).unwrap(),
+        },
+    ))
+}
+
+fn url_request(message: impl Into<String>, url: &str) -> InputRequest {
+    InputRequest::Elicitation(ElicitRequest::new(
+        ElicitRequestParams::UrlElicitationParams {
+            meta: None,
+            message: message.into(),
+            url: url.into(),
+            elicitation_id: String::new(),
+        },
+    ))
+}
 
 #[derive(Clone)]
 struct CountingTool {
@@ -99,23 +127,13 @@ impl ServerHandler for CountingTool {
                     request.input_responses.as_ref(),
                 ) {
                     (None, None) => {
-                        let input = InputRequest::Elicitation(ElicitRequest::new(
-                            ElicitRequestParams::UrlElicitationParams {
-                                meta: None,
-                                message: "Follow the external steps".into(),
-                                url: NO_STATE_URL.into(),
-                                elicitation_id: String::new(),
-                            },
-                        ));
-                        let form = InputRequest::Elicitation(ElicitRequest::new(
-                            ElicitRequestParams::FormElicitationParams {
-                                meta: None,
-                                message: "Provide the reference".into(),
-                                requested_schema: serde_json::from_value(json!({
-                                    "type":"object", "properties":{"reference":{"type":"string"}}, "required":["reference"]
-                                })).unwrap(),
-                            },
-                        ));
+                        let input = url_request("Follow the external steps", NO_STATE_URL);
+                        let form = form_request(
+                            "Provide the reference",
+                            json!({
+                                "type":"object", "properties":{"reference":{"type":"string"}}, "required":["reference"]
+                            }),
+                        );
                         return Ok(InputRequiredResult::new(
                             Some(BTreeMap::from([
                                 ("external".into(), input),
@@ -134,15 +152,12 @@ impl ServerHandler for CountingTool {
                         return Ok(InputRequiredResult::new(Some(BTreeMap::new()), None).into());
                     }
                     (None, Some(responses)) if responses.is_empty() => {
-                        let input = InputRequest::Elicitation(ElicitRequest::new(
-                            ElicitRequestParams::FormElicitationParams {
-                                meta: None,
-                                message: format!("Provide a name after {NO_STATE_URL}"),
-                                requested_schema: serde_json::from_value(json!({
-                                    "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
-                                })).unwrap(),
-                            },
-                        ));
+                        let input = form_request(
+                            format!("Provide a name after {NO_STATE_URL}"),
+                            json!({
+                                "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
+                            }),
+                        );
                         return Ok(InputRequiredResult::new(
                             Some(BTreeMap::from([(NO_STATE_URL.into(), input)])),
                             Some(NO_STATE_URL.into()),
@@ -185,14 +200,7 @@ impl ServerHandler for CountingTool {
             );
             match request.request_state.as_deref() {
                 None => {
-                    let input = InputRequest::Elicitation(ElicitRequest::new(
-                        ElicitRequestParams::UrlElicitationParams {
-                            meta: None,
-                            message: "Follow the external steps".into(),
-                            url: elicitation_url.into(),
-                            elicitation_id: String::new(),
-                        },
-                    ));
+                    let input = url_request("Follow the external steps", elicitation_url);
                     return Ok(InputRequiredResult::new(
                         Some(BTreeMap::from([("external".into(), input)])),
                         Some("start-external".into()),
@@ -217,17 +225,13 @@ impl ServerHandler for CountingTool {
             }
         }
         if args["ask"] == true && request.input_responses.is_none() {
-            let input = InputRequest::Elicitation(ElicitRequest::new(
-                ElicitRequestParams::FormElicitationParams {
-                    meta: None,
-                    message: "Provide a name".into(),
-                    requested_schema: serde_json::from_value(json!({
-                        "type": "object", "properties": {"name": {"type": "string"}},
-                        "required": ["name"]
-                    }))
-                    .unwrap(),
-                },
-            ));
+            let input = form_request(
+                "Provide a name",
+                json!({
+                    "type": "object", "properties": {"name": {"type": "string"}},
+                    "required": ["name"]
+                }),
+            );
             return Ok(InputRequiredResult::new(
                 Some(BTreeMap::from([("profile".into(), input)])),
                 Some("opaque-state".into()),
@@ -277,13 +281,17 @@ impl ServerHandler for CountingTool {
                 input_requests: BTreeMap::new(),
             }
         } else if !empty_input && self.updates.lock().unwrap().is_empty() {
-            TaskPayload::InputRequired { input_requests: BTreeMap::from([(
-                "profile".into(), InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
-                    meta: None, message: "Provide a name".into(), requested_schema: serde_json::from_value(json!({
-                        "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
-                    })).unwrap(),
-                })),
-            )]) }
+            TaskPayload::InputRequired {
+                input_requests: BTreeMap::from([(
+                    "profile".into(),
+                    form_request(
+                        "Provide a name",
+                        json!({
+                            "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
+                        }),
+                    ),
+                )]),
+            }
         } else {
             TaskPayload::Completed {
                 result: json!({"content": [], "structuredContent": {"done": true}})
@@ -325,6 +333,18 @@ impl ServerHandler for CountingTool {
         }
         Ok(())
     }
+}
+
+fn mcp_runtime(id: &str, url: &str, auth: &str, timeout_seconds: u64) -> mcp::McpRuntime {
+    let mut spec = json!({
+        "id": id, "transport": "streamable_http", "lifecycle": "discover",
+        "url": url, "auth": auth,
+        "allowed_hosts": ["127.0.0.1"], "timeout_seconds": timeout_seconds
+    });
+    if auth == "oauth" {
+        spec["oauth_store"] = json!("memory");
+    }
+    mcp::McpRuntime::from_specs(vec![serde_json::from_value(spec).unwrap()]).unwrap()
 }
 
 struct MockMcp {
@@ -374,12 +394,7 @@ impl MockMcp {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let spec = serde_json::from_value(json!({
-            "id": "mock", "transport": "streamable_http", "lifecycle": "discover",
-            "url": format!("http://{address}/mcp"), "auth": "none",
-            "allowed_hosts": ["127.0.0.1"], "timeout_seconds": timeout_seconds
-        }))
-        .unwrap();
+        let url = format!("http://{address}/mcp");
 
         Self {
             updates,
@@ -388,9 +403,26 @@ impl MockMcp {
             task_cancelled,
             hits,
             task,
-            runtime: mcp::McpRuntime::from_specs(vec![spec]).unwrap(),
+            runtime: mcp_runtime("mock", &url, "none", timeout_seconds),
         }
     }
+}
+
+fn mcp_manifest(name: &str, extra: &str) -> String {
+    format!(
+        r#"
+[generator]
+id = "cleanup-test"
+name = "{name}"
+version = "0.1.0"
+[[flow]]
+id = "call"
+type = "mcp.call"
+[flow.params]
+server = "mock"
+tool = "echo"
+{extra}"#
+    )
 }
 
 struct Harness {
@@ -407,20 +439,7 @@ impl Drop for Harness {
 
 impl Harness {
     fn new() -> Self {
-        Self::with_manifest(
-            r#"
-[generator]
-id = "cleanup-test"
-name = "Cleanup test"
-version = "0.1.0"
-[[flow]]
-id = "call"
-type = "mcp.call"
-[flow.params]
-server = "mock"
-tool = "echo"
-"#,
-        )
+        Self::with_manifest(&mcp_manifest("Cleanup test", ""))
     }
 
     fn with_manifest(manifest: &str) -> Self {
@@ -482,6 +501,25 @@ fn tool_call_record(audit: &str) -> Value {
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find(|record| record["t"] == "tool_call")
         .unwrap()
+}
+
+fn journal_waiting(journal: &JournalWriter, node: &NodeDef, question: &FormSpec) {
+    let question = engine::journal_question(question);
+    journal
+        .event(
+            "run_waiting",
+            json!({"node": node.id, "question_id": question.id, "question": question}),
+        )
+        .unwrap();
+}
+
+fn journal_answer(journal: &JournalWriter, question_id: &str, values: Value) {
+    journal
+        .event(
+            "user_answered",
+            json!({"question_id": question_id, "values": values}),
+        )
+        .unwrap();
 }
 
 fn context<'a>(
@@ -547,20 +585,13 @@ optional = {optional}
 }
 
 fn authorization_step(auth: &str, timeout_seconds: u64) -> McpCallStep {
-    let mut spec = json!({
-        "id": "oauth",
-        "transport": "streamable_http",
-        "url": "http://127.0.0.1:1/mcp",
-        "auth": auth,
-        "allowed_hosts": ["127.0.0.1"],
-        "timeout_seconds": timeout_seconds
-    });
-    if auth == "oauth" {
-        spec["oauth_store"] = json!("memory");
-    }
-    let spec = serde_json::from_value(spec).unwrap();
     McpCallStep {
-        runtime: Arc::new(mcp::McpRuntime::from_specs(vec![spec]).unwrap()),
+        runtime: Arc::new(mcp_runtime(
+            "oauth",
+            "http://127.0.0.1:1/mcp",
+            auth,
+            timeout_seconds,
+        )),
     }
 }
 
@@ -705,7 +736,7 @@ async fn authorization_degrade_refuses_to_hide_a_prior_external_operation() {
     assert!(matches!(
         result,
         Err(StepError::Refused { message, .. })
-            if message.contains("MCP operation may have executed")
+            if message == "cannot degrade authorization after an MCP operation may have executed"
     ));
     let event = harness.records("mcp_authorization_required");
     assert_eq!(event.len(), 1);
@@ -761,7 +792,7 @@ async fn empty_authorization_form_answer_rechecks_and_never_dispatches() {
 #[tokio::test]
 async fn completed_result_survives_every_cleanup_disposition_and_replays_without_dispatch() {
     let mock = MockMcp::start().await;
-    for policy in [Some(PreserveExecution), Some(FailFast), None] {
+    for policy in CLEANUP_POLICIES {
         let harness = Harness::new();
         let journal = harness.journal();
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
@@ -805,7 +836,7 @@ async fn completed_result_survives_every_cleanup_disposition_and_replays_without
 #[tokio::test]
 async fn pending_continuation_survives_every_cleanup_disposition() {
     let mock = MockMcp::start().await;
-    for policy in [Some(PreserveExecution), Some(FailFast), None] {
+    for policy in CLEANUP_POLICIES {
         let mut harness = Harness::new();
         let journal = harness.journal();
         let mut vars = ValueBag::with_inputs(BTreeMap::new());
@@ -863,10 +894,9 @@ async fn direct_mcp_url_waits_for_consent_and_manual_retry_without_fetching() {
     let error = execute(&mock, &ctx, &harness.node, unsafe_url.clone())
         .await
         .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("MCP elicitation could not be safely presented")
+    assert_eq!(
+        error.to_string(),
+        "step `call` failed: MCP elicitation could not be safely presented"
     );
     assert!(!error.to_string().contains(&unsafe_url));
     assert!(journal.state().mcp_pending.is_empty());
@@ -914,12 +944,7 @@ async fn direct_mcp_url_waits_for_consent_and_manual_retry_without_fetching() {
         } else {
             json!({})
         };
-        journal
-            .event(
-                "run_waiting",
-                json!({"node":harness.node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
-            )
-            .unwrap();
+        journal_waiting(&journal, &harness.node, &question);
         drop(journal);
         journal = harness.journal();
         assert!(
@@ -931,21 +956,16 @@ async fn direct_mcp_url_waits_for_consent_and_manual_retry_without_fetching() {
                 .answers
                 .insert(question.id.clone(), values.clone());
             let ctx = context(&harness, &journal, &mut vars);
-            assert!(
+            assert_eq!(
                 execute(&mock, &ctx, &harness.node, url.clone())
                     .await
                     .unwrap_err()
-                    .to_string()
-                    .contains("requires an explicit answer")
+                    .to_string(),
+                "step `call` failed: MCP URL continuation requires an explicit answer to its pending question"
             );
             assert_eq!(mock.hits.lock().unwrap().len(), 2);
         }
-        journal
-            .event(
-                "user_answered",
-                json!({"question_id":question.id,"values":values}),
-            )
-            .unwrap();
+        journal_answer(&journal, &question.id, values);
         drop(journal);
         journal = harness.journal();
     }
@@ -974,18 +994,8 @@ async fn direct_mcp_url_server_error_after_consent_is_sanitized() {
         };
         question
     };
-    journal
-        .event(
-            "run_waiting",
-            json!({"node":harness.node.id,"question_id":question.id,"question":engine::journal_question(&question)}),
-        )
-        .unwrap();
-    journal
-        .event(
-            "user_answered",
-            json!({"question_id":question.id,"values":{"response_0":"accept"}}),
-        )
-        .unwrap();
+    journal_waiting(&journal, &harness.node, &question);
+    journal_answer(&journal, &question.id, json!({"response_0":"accept"}));
     let error = {
         let ctx = context(&harness, &journal, &mut vars);
         execute(&mock, &ctx, &harness.node, url.clone())
@@ -1058,12 +1068,7 @@ async fn direct_mcp_url_retry_after_restart_validates_original_result_before_red
                         .contains("Provide a name after [redacted]")
                 );
             }
-            journal
-                .event(
-                    "user_answered",
-                    json!({"question_id":question.id.clone(),"values":answer.clone()}),
-                )
-                .unwrap();
+            journal_answer(&journal, &question.id, answer.clone());
             let projection = journal.state().answers.remove(&question.id).unwrap();
             assert!(!projection.to_string().contains(NO_STATE_URL));
             harness.run.answers.insert(question.id, projection);
@@ -1139,11 +1144,29 @@ async fn direct_mcp_url_retry_after_restart_validates_original_result_before_red
     }
 }
 
+async fn settle_sized_result(mock: &MockMcp, harness: &Harness, size: usize) -> (Value, usize) {
+    let journal = harness.journal();
+    let mut vars = ValueBag::with_inputs(BTreeMap::new());
+    let ctx = context(harness, &journal, &mut vars);
+    let execution = execute_with_arguments(mock, &ctx, &harness.node, json!({"size": size}))
+        .await
+        .expect("direct call should succeed");
+    let DirectMcpCallOutcome::Complete { value: raw, .. } = &execution else {
+        panic!("{execution:?}");
+    };
+    let expected = raw.clone();
+    let raw_bytes = serde_json::to_vec(&expected).unwrap().len();
+    settle(&ctx, &harness.node, None, false, Ok(execution)).expect("settlement should succeed");
+    (expected, raw_bytes)
+}
+
 fn assert_disposition(result: &Result<StepOutcome, StepError>, policy: Option<McpCleanupPolicy>) {
     match policy {
         Some(PreserveExecution) | None => assert!(result.is_ok(), "{result:?}"),
         Some(FailFast) => assert!(
-            matches!(result, Err(StepError::Refused { message, .. }) if message.contains("fail_fast"))
+            matches!(result, Err(StepError::Refused { message, .. })
+                if message == "MCP cleanup failed; cleanup_failure = fail_fast"),
+            "{result:?}"
         ),
     }
 }
@@ -1166,7 +1189,7 @@ fn assert_policy(fact: &Value, policy: Option<McpCleanupPolicy>) {
 
 #[test]
 fn execution_errors_keep_their_own_handling_including_optional_degradation() {
-    for policy in [Some(PreserveExecution), Some(FailFast), None] {
+    for policy in CLEANUP_POLICIES {
         for optional in [false, true] {
             let harness = Harness::new();
             let journal = harness.journal();
@@ -1315,40 +1338,15 @@ async fn direct_mcp_event_value_limit_uses_the_contract_audit_config() {
         let audit = configured_limit
             .map(|limit| format!("\n[audit]\nmax_tool_value_bytes = {limit}\n"))
             .unwrap_or_default();
-        let harness = Harness::with_manifest(&format!(
-            r#"
-[generator]
-id = "cleanup-test"
-name = "Direct audit test"
-version = "0.1.0"
-[[flow]]
-id = "call"
-type = "mcp.call"
-[flow.params]
-server = "mock"
-tool = "echo"
-{audit}"#
-        ));
-        let journal = harness.journal();
-        let mut vars = ValueBag::with_inputs(BTreeMap::new());
-        let ctx = context(&harness, &journal, &mut vars);
+        let harness = Harness::with_manifest(&mcp_manifest("Direct audit test", &audit));
         let mock = MockMcp::start().await;
         // Between the shared 32 KiB ceiling and the direct path's 64 KiB
         // shipped default: only a configured override may truncate it.
-        let execution =
-            execute_with_arguments(&mock, &ctx, &harness.node, json!({"size": 20 * 1024}))
-                .await
-                .expect("direct call should succeed");
-        let DirectMcpCallOutcome::Complete { value: raw, .. } = &execution else {
-            panic!("{execution:?}");
-        };
-        let expected = raw.clone();
-        let raw_bytes = serde_json::to_vec(&expected).unwrap().len();
+        let (expected, raw_bytes) = settle_sized_result(&mock, &harness, 20 * 1024).await;
         assert!(
             raw_bytes > 32 * 1024 && raw_bytes < 64 * 1024,
             "fixture must separate the two limits: {raw_bytes}"
         );
-        settle(&ctx, &harness.node, None, false, Ok(execution)).expect("settlement should succeed");
         let fact = &harness.records("mcp_cleanup_settled")[0];
         assert_eq!(
             fact["truncated"], expect_truncated,
@@ -1363,32 +1361,25 @@ tool = "echo"
     }
 }
 
+fn raised_audit_limits() -> policy::OperationalLimits {
+    policy::OperationalLimits {
+        audit_tool_value_bytes: 128 * 1024,
+        direct_mcp_tool_value_bytes: 128 * 1024,
+        ..policy::OperationalLimits::default()
+    }
+}
+
 #[tokio::test]
 async fn raised_direct_audit_value_limit_retains_larger_tool_result() {
     // A deployment/contract must be able to raise the direct audit cap:
     // with a raised ceiling, an 80 KiB tool result (above the shipped 64
     // KiB direct default) is retained instead of truncated.
-    let raised = policy::OperationalLimits {
-        audit_tool_value_bytes: 128 * 1024,
-        direct_mcp_tool_value_bytes: 128 * 1024,
-        ..policy::OperationalLimits::default()
-    };
+    let raised = raised_audit_limits();
     let harness = Harness::with_manifest_and_limits(
-        r#"
-[generator]
-id = "cleanup-test"
-name = "Direct raised audit test"
-version = "0.1.0"
-[[flow]]
-id = "call"
-type = "mcp.call"
-[flow.params]
-server = "mock"
-tool = "echo"
-
-[audit]
-max_tool_value_bytes = 98304
-"#,
+        &mcp_manifest(
+            "Direct raised audit test",
+            "\n[audit]\nmax_tool_value_bytes = 98304\n",
+        ),
         &raised,
     );
     policy::AuditPolicy::from_config_with_limits(&harness.run.contract.manifest.audit, &raised)
@@ -1402,26 +1393,15 @@ max_tool_value_bytes = 98304
             .direct_tool_event_value_limit_bytes_with(&harness.run.contract.operational_limits),
         96 * 1024
     );
-    let journal = harness.journal();
-    let mut vars = ValueBag::with_inputs(BTreeMap::new());
-    let ctx = context(&harness, &journal, &mut vars);
     let mock = MockMcp::start().await;
     // `size` is doubled in the journaled result (`content` plus
     // `structuredContent`), so 35 KiB of text separates the 64 KiB shipped
     // default from the raised 96 KiB limit.
-    let execution = execute_with_arguments(&mock, &ctx, &harness.node, json!({"size": 35 * 1024}))
-        .await
-        .expect("direct call should succeed");
-    let DirectMcpCallOutcome::Complete { value: raw, .. } = &execution else {
-        panic!("{execution:?}");
-    };
-    let expected = raw.clone();
-    let raw_bytes = serde_json::to_vec(&expected).unwrap().len();
+    let (expected, raw_bytes) = settle_sized_result(&mock, &harness, 35 * 1024).await;
     assert!(
         raw_bytes > 64 * 1024 && raw_bytes < 96 * 1024,
         "fixture must exceed the shipped 64 KiB direct default yet fit the raised 96 KiB limit: {raw_bytes}"
     );
-    settle(&ctx, &harness.node, None, false, Ok(execution)).expect("settlement should succeed");
     let fact = &harness.records("mcp_cleanup_settled")[0];
     assert_eq!(
         fact["truncated"], false,
@@ -1432,11 +1412,7 @@ max_tool_value_bytes = 98304
 
 #[test]
 fn direct_audit_value_above_deployment_ceiling_is_refused() {
-    let raised = policy::OperationalLimits {
-        audit_tool_value_bytes: 128 * 1024,
-        direct_mcp_tool_value_bytes: 128 * 1024,
-        ..policy::OperationalLimits::default()
-    };
+    let raised = raised_audit_limits();
     let ceiling = raised
         .audit_tool_value_bytes
         .min(raised.direct_mcp_tool_value_bytes);
@@ -1660,12 +1636,7 @@ async fn direct_mcp_task_restores_form_and_updates_after_restart() {
                 json!({"node":harness.node.id,"question_id":question.id,"question":question}),
             )
             .unwrap();
-        journal
-            .event(
-                "user_answered",
-                json!({"question_id":question.id,"values":{"response_0":{"name":"Ada"}}}),
-            )
-            .unwrap();
+        journal_answer(&journal, &question.id, json!({"response_0":{"name":"Ada"}}));
         journal.state().answers
     };
     harness.run = RunContext::for_tests(
@@ -1775,7 +1746,7 @@ async fn direct_mcp_session_bound_task(empty_input: bool) {
         assert!(matches!(
             outcome,
             Err(StepError::Refused { message, .. })
-                if message.contains("cannot resume it after the session closes")
+                if message == "MCP task requires input but its receiver cannot resume it after the session closes"
         ));
     }
     assert_eq!(*mock.hits.lock().unwrap(), [arguments]);
@@ -1790,9 +1761,7 @@ async fn direct_mcp_session_bound_task(empty_input: bool) {
 }
 
 // Real OAuth session-open regression: expired/rejected refresh and reactive
-// 401 `invalid_grant` must flow through `mcp.call` contract behavior. Uses
-// the shared `mcp::test_support` issuer plus 401 MCP fixture.
-use mcp::test_support::{OAuthFixture, OAuthRefresh};
+// 401 `invalid_grant` must flow through `mcp.call` contract behavior.
 
 fn assert_no_oauth_disclosure(message: &str, debug: &str) {
     for rendered in [message, debug] {
