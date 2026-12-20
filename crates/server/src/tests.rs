@@ -126,11 +126,13 @@ command = ["sh", "-c", "sleep 30"]"#
     .expect("slow manifest");
 }
 
-async fn conditional_get(
+/// One conditional GET reduced to the parts an ETag test asserts: status,
+/// validator, and the parsed JSON body when the response carries one.
+async fn conditional_json(
     app: axum::Router,
     uri: String,
-    etag: Option<String>,
-) -> axum::response::Response {
+    etag: Option<&str>,
+) -> (StatusCode, Option<String>, Option<serde_json::Value>) {
     use tower::ServiceExt as _;
     let mut request = axum::http::Request::builder()
         .uri(uri)
@@ -139,10 +141,22 @@ async fn conditional_get(
     if let Some(etag) = etag {
         request.headers_mut().insert(
             header::IF_NONE_MATCH,
-            HeaderValue::from_str(&etag).expect("test etag should be a valid header value"),
+            HeaderValue::from_str(etag).expect("test etag should be a valid header value"),
         );
     }
-    app.oneshot(request).await.expect("request should route")
+    let response = app.oneshot(request).await.expect("request should route");
+    let status = response.status();
+    let etag = response
+        .headers()
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should read");
+    let json =
+        (!body.is_empty()).then(|| serde_json::from_slice(&body).expect("body should be JSON"));
+    (status, etag, json)
 }
 
 /// Wall-clock deadlock guard for tests that poll the service for an async
@@ -187,6 +201,96 @@ async fn add_package_identity_header(
     );
 }
 
+/// A `hello-template` start request whose only input is the template name.
+fn hello_template_run(name: &str) -> StartRun {
+    StartRun {
+        generator_id: "hello-template".into(),
+        inputs: BTreeMap::from([("name".into(), json!(name))]),
+        ..Default::default()
+    }
+}
+
+/// Headers for a keyed start of `hello-template` carrying the reviewed
+/// package identity the server preflights.
+async fn keyed_start_headers(service: &LocalService, key: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        IDEMPOTENCY_HEADER,
+        HeaderValue::from_str(key).expect("idempotency key should be a valid header value"),
+    );
+    add_package_identity_header(&mut headers, service, "hello-template").await;
+    headers
+}
+
+/// State and router for a one-slot server running one slow generator run:
+/// the shared setup of ETag tests that mutate a served body without moving
+/// the journal sequence. The caller cancels the run and removes the root.
+async fn slow_run_app(
+    prefix: &str,
+    purpose: &str,
+) -> (Arc<AppState>, axum::Router, Utf8PathBuf, String) {
+    let root = temp_root(prefix);
+    let generators = root.join("generators");
+    write_slow_generator(&generators, purpose);
+    let runs = root.join("runs");
+    let state = state_with(
+        single_run_service(generators.clone(), runs.clone()),
+        &runs,
+        None,
+    );
+    let config = ServerConfig {
+        max_active_runs: 1,
+        ..server_config(&generators, &runs)
+    };
+    let app = test_router(&state, &config);
+    let id = state
+        .service
+        .start_run(StartRun {
+            generator_id: "slow".into(),
+            inputs: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("slow run should start");
+    (state, app, root, id)
+}
+
+/// Copies the `hello-template` fixture into `generators` so a test can
+/// mutate or remove the installed package.
+fn install_hello_template(
+    workspace: &camino::Utf8Path,
+    generators: &camino::Utf8Path,
+) -> Utf8PathBuf {
+    let package = generators.join("hello-template");
+    std::fs::create_dir_all(&package).expect("create package directory");
+    for file in ["qcg.toml", "suite.json"] {
+        std::fs::copy(
+            workspace
+                .join("fixtures/generators/hello-template")
+                .join(file),
+            package.join(file),
+        )
+        .expect("copy fixture package");
+    }
+    package
+}
+
+/// Asserts a created-response error is the expected problem+json status
+/// and still carries the created run's Location, then returns it.
+fn created_error_location(response: axum::response::Response, expected: StatusCode) -> String {
+    assert_eq!(response.status(), expected);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let location = response.headers()[header::LOCATION]
+        .to_str()
+        .expect("created error location should be ASCII")
+        .to_string();
+    assert!(location.starts_with("/api/runs/"));
+    location
+}
+
 #[tokio::test]
 async fn start_rejects_missing_malformed_and_mismatched_identity_before_reservation() {
     let workspace = workspace_root();
@@ -202,11 +306,7 @@ async fn start_rejects_missing_malformed_and_mismatched_identity_before_reservat
     } else {
         format!("0{}", &detail.package_sha256[1..])
     };
-    let request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("preflight"))]),
-        ..Default::default()
-    };
+    let request = hello_template_run("preflight");
     for (identity, expected_status) in [
         (None, StatusCode::BAD_REQUEST),
         (Some("not-a-digest"), StatusCode::BAD_REQUEST),
@@ -294,53 +394,6 @@ pub(crate) fn single_run_service(
     .expect("service should initialize")
 }
 
-#[test]
-fn conditional_json_star_matches_any_existing_snapshot() {
-    // E16: `If-None-Match: *` reports 304 for an existing resource and
-    // unknown validators fall through to 200 (documented in the
-    // http-server guide alongside the snapshot validator). Single entry
-    // point: no caller ETag arg, one hash total. Body is a real
-    // `RunSnapshot`, never ad-hoc bytes, so queue-revision coverage
-    // stays on the served shape.
-    use crate::server::conditional_response;
-    let snapshot = api::RunSnapshot {
-        invalidation: None,
-        run_id: "run-star".to_string(),
-        state: api::RunStatus::Queued,
-        seq: 3,
-        contract_sha256: None,
-        generator_id: "gen".to_string(),
-        artifacts: None,
-        question: None,
-        confirm: None,
-        queued_at: None,
-        queue_position: Some(2),
-        queue_position_quality: api::QueuePositionQuality::Unavailable,
-        priority: 0,
-        parent_run_id: None,
-        metrics: None,
-        labels: BTreeMap::new(),
-        step_summaries: BTreeMap::new(),
-        unresolved_effect: false,
-    };
-    let body = serde_json::to_vec(&snapshot).expect("snapshot should serialize");
-    let mut star = axum::http::HeaderMap::new();
-    star.insert(
-        axum::http::header::IF_NONE_MATCH,
-        axum::http::HeaderValue::from_static("*"),
-    );
-    let response =
-        conditional_response(&star, body.clone(), "application/json").expect("conditional");
-    assert_eq!(response.status(), axum::http::StatusCode::NOT_MODIFIED);
-    let mut wrong = axum::http::HeaderMap::new();
-    wrong.insert(
-        axum::http::header::IF_NONE_MATCH,
-        axum::http::HeaderValue::from_static("W/\"deadbeef\""),
-    );
-    let response = conditional_response(&wrong, body, "application/json").expect("conditional");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-}
-
 #[tokio::test]
 async fn snapshot_etag_reflects_queue_position_changes() {
     // E16: this run's seq/state do not change when a run ahead of it
@@ -414,69 +467,33 @@ content = "done""#,
         .expect("target run should start");
     // Wait until the slow run holds the single slot: from then on the
     // queued order is deterministically front(1), target(2).
-    for _ in 0..400 {
-        if state
-            .service
-            .snapshot(slow.clone())
-            .await
-            .expect("snapshot")
-            .state
-            == api::RunStatus::Running
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let mut target_position = None;
-    for _ in 0..400 {
-        target_position = state
-            .service
-            .snapshot(target.clone())
-            .await
-            .expect("snapshot")
-            .queue_position;
-        if target_position == Some(2) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        target_position,
-        Some(2),
-        "target must queue behind the front run"
-    );
-    let get = |etag: Option<&str>| {
-        conditional_get(
-            app.clone(),
-            format!("/api/runs/{target}"),
-            etag.map(str::to_string),
-        )
-    };
+    wait_for_snapshot(
+        &state.service,
+        &slow,
+        "slow run should hold the single slot",
+        |snapshot| snapshot.state == api::RunStatus::Running,
+    )
+    .await;
+    wait_for_snapshot(
+        &state.service,
+        &target,
+        "target must queue behind the front run",
+        |snapshot| snapshot.queue_position == Some(2),
+    )
+    .await;
     // Capture the etag and body atomically from one response: the
     // front run still holds position 1 ahead, so position 2 is stable
     // here (E16).
-    let etag = {
-        let response = get(None).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let etag = response
-            .headers()
-            .get(header::ETAG)
-            .and_then(|value| value.to_str().ok())
-            .expect("etag should be present")
-            .to_string();
-        let body: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body"),
-        )
-        .expect("snapshot should be JSON");
-        assert_eq!(
-            body["queue_position"],
-            json!(2),
-            "HTTP body must carry the observed queue position"
-        );
-        etag
-    };
+    let (status, etag, body) =
+        conditional_json(app.clone(), format!("/api/runs/{target}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = etag.expect("etag should be present");
+    let body = body.expect("snapshot should be JSON");
+    assert_eq!(
+        body["queue_position"],
+        json!(2),
+        "HTTP body must carry the observed queue position"
+    );
     // Settle the front run without touching the target's journal.
     state
         .service
@@ -484,40 +501,22 @@ content = "done""#,
         .await
         .expect("front cancel");
     wait_for_terminal(&state.service, &front).await;
-    let mut moved = false;
-    for _ in 0..400 {
-        if state
-            .service
-            .snapshot(target.clone())
-            .await
-            .expect("snapshot")
-            .queue_position
-            == Some(1)
-        {
-            moved = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(moved, "target must advance to position 1 while queued");
-    let response = get(Some(&etag)).await;
+    wait_for_snapshot(
+        &state.service,
+        &target,
+        "target must advance to position 1 while queued",
+        |snapshot| snapshot.queue_position == Some(1),
+    )
+    .await;
+    let (status, updated_etag, body) =
+        conditional_json(app.clone(), format!("/api/runs/{target}"), Some(&etag)).await;
     assert_eq!(
-        response.status(),
+        status,
         StatusCode::OK,
         "a changed queue position must return the updated body, not 304"
     );
-    let updated_etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .expect("updated etag should be present")
-        .to_string();
-    let body: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body"),
-    )
-    .expect("snapshot should be JSON");
+    let updated_etag = updated_etag.expect("updated etag should be present");
+    let body = body.expect("snapshot should be JSON");
     assert_eq!(body["queue_position"], json!(1));
     assert_ne!(
         updated_etag, etag,
@@ -528,36 +527,52 @@ content = "done""#,
     // stable.
     let _ = state.service.cancel(slow).await;
     wait_for_terminal(&state.service, &target).await;
-    let response = get(None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let terminal_etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .expect("terminal etag should be present")
-        .to_string();
-    let response = get(Some(&terminal_etag)).await;
+    let (status, terminal_etag, _) =
+        conditional_json(app.clone(), format!("/api/runs/{target}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let terminal_etag = terminal_etag.expect("terminal etag should be present");
+    let (status, _, _) = conditional_json(
+        app.clone(),
+        format!("/api/runs/{target}"),
+        Some(&terminal_etag),
+    )
+    .await;
     assert_eq!(
-        response.status(),
+        status,
         StatusCode::NOT_MODIFIED,
         "an unchanged snapshot must reuse the conditional response"
     );
+    // `If-None-Match: *` matches the existing snapshot, while an unknown
+    // validator falls through to the full body (documented in the
+    // http-server guide alongside the snapshot validator).
+    let (status, _, _) =
+        conditional_json(app.clone(), format!("/api/runs/{target}"), Some("*")).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_MODIFIED,
+        "a star validator must match any existing snapshot"
+    );
+    let (status, _, _) = conditional_json(
+        app.clone(),
+        format!("/api/runs/{target}"),
+        Some("W/\"deadbeef\""),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an unknown validator must return the full body"
+    );
     // The artifacts endpoint uses the same exact-body validator: a
     // repeated conditional request is a 304, not a stale artifact list.
-    let artifacts = |etag: Option<String>| {
-        conditional_get(app.clone(), format!("/api/runs/{target}/artifacts"), etag)
-    };
-    let response = artifacts(None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let artifacts_etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .expect("artifacts etag should be present")
-        .to_string();
-    let response = artifacts(Some(artifacts_etag)).await;
+    let artifacts_uri = format!("/api/runs/{target}/artifacts");
+    let (status, artifacts_etag, _) =
+        conditional_json(app.clone(), artifacts_uri.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let artifacts_etag = artifacts_etag.expect("artifacts etag should be present");
+    let (status, _, _) = conditional_json(app.clone(), artifacts_uri, Some(&artifacts_etag)).await;
     assert_eq!(
-        response.status(),
+        status,
         StatusCode::NOT_MODIFIED,
         "an unchanged artifact body must reuse the conditional response"
     );
@@ -572,51 +587,18 @@ async fn snapshot_etag_tracks_live_metrics_across_seq() {
     // validator must never serve them as 304: the client always gets a
     // fresh body.
 
-    let root = temp_root("etag-live");
-    let generators = root.join("generators");
-    write_slow_generator(&generators, "metrics test");
-    let runs = root.join("runs");
-    let state = state_with(
-        single_run_service(generators.clone(), runs.clone()),
-        &runs,
-        None,
-    );
-    let config = ServerConfig {
-        max_active_runs: 1,
-        ..server_config(&generators, &runs)
-    };
-    let app = test_router(&state, &config);
-    let id = state
-        .service
-        .start_run(StartRun {
-            generator_id: "slow".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("slow run should start");
-    let get = |etag: Option<&str>| {
-        conditional_get(
-            app.clone(),
-            format!("/api/runs/{id}"),
-            etag.map(str::to_string),
-        )
-    };
-    let response = get(None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .expect("etag should be present")
-        .to_string();
+    let (state, app, root, id) = slow_run_app("etag-live", "metrics test").await;
+    let uri = format!("/api/runs/{id}");
+    let (status, etag, _) = conditional_json(app.clone(), uri.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = etag.expect("etag should be present");
     // Let live metrics advance while the journal stays put. Durations
     // quantize to seconds for stable ETags (E16), so sleep past a
     // second boundary to observe fresh metrics.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let response = get(Some(&etag)).await;
+    let (status, _, _) = conditional_json(app, uri, Some(&etag)).await;
     assert_eq!(
-        response.status(),
+        status,
         StatusCode::OK,
         "advanced live metrics must return a fresh body, not 304"
     );
@@ -630,29 +612,7 @@ async fn artifacts_etag_changes_without_a_sequence_move() {
     // put; the validator must follow the body and return 200 rather
     // than a stale 304.
 
-    let root = temp_root("etag-artifacts");
-    let generators = root.join("generators");
-    write_slow_generator(&generators, "artifacts test");
-    let runs = root.join("runs");
-    let state = state_with(
-        single_run_service(generators.clone(), runs.clone()),
-        &runs,
-        None,
-    );
-    let config = ServerConfig {
-        max_active_runs: 1,
-        ..server_config(&generators, &runs)
-    };
-    let app = test_router(&state, &config);
-    let id = state
-        .service
-        .start_run(StartRun {
-            generator_id: "slow".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("slow run should start");
+    let (state, app, root, id) = slow_run_app("etag-artifacts", "artifacts test").await;
     let manifest = |label: &str| {
         serde_json::json!({
             "artifacts": [{
@@ -672,25 +632,14 @@ async fn artifacts_etag_changes_without_a_sequence_move() {
         .expect("run dir");
     let meta = service::run_meta_dir(&run_dir);
     std::fs::write(meta.join("outputs.json"), manifest("v1")).expect("manifest v1");
-    let get = |etag: Option<&str>| {
-        conditional_get(
-            app.clone(),
-            format!("/api/runs/{id}/artifacts"),
-            etag.map(str::to_string),
-        )
-    };
-    let response = get(None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .expect("etag should be present")
-        .to_string();
+    let uri = format!("/api/runs/{id}/artifacts");
+    let (status, etag, _) = conditional_json(app.clone(), uri.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = etag.expect("etag should be present");
     std::fs::write(meta.join("outputs.json"), manifest("v2")).expect("manifest v2");
-    let response = get(Some(&etag)).await;
+    let (status, _, _) = conditional_json(app, uri, Some(&etag)).await;
     assert_eq!(
-        response.status(),
+        status,
         StatusCode::OK,
         "a changed artifact body must return 200, not a stale 304"
     );
@@ -867,21 +816,38 @@ options = ["yes"]"#,
     let _ = std::fs::remove_dir_all(&root);
 }
 
-async fn wait_for_waiting(service: &LocalService, run_id: &str) {
+/// Polls a run snapshot until `ready` accepts it, bounded by the liveness
+/// guard so a wedged service fails instead of hanging the suite.
+async fn wait_for_snapshot(
+    service: &LocalService,
+    run_id: &str,
+    expectation: &str,
+    ready: impl Fn(&api::RunSnapshot) -> bool,
+) -> api::RunSnapshot {
     tokio::time::timeout(TEST_LIVENESS_GUARD, async {
         loop {
-            if service
+            let snapshot = service
                 .snapshot(run_id.to_string())
                 .await
-                .is_ok_and(|snapshot| snapshot.state == api::RunStatus::Waiting)
-            {
-                break;
+                .expect("snapshot should load");
+            if ready(&snapshot) {
+                break snapshot;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("run should reach a waiting state");
+    .expect(expectation)
+}
+
+async fn wait_for_waiting(service: &LocalService, run_id: &str) {
+    wait_for_snapshot(
+        service,
+        run_id,
+        "run should reach a waiting state",
+        |snapshot| snapshot.state == api::RunStatus::Waiting,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -986,14 +952,8 @@ async fn concurrent_idempotent_start_creates_one_run() {
     let workspace = workspace_root();
     let runs = temp_root("idempotency");
     let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
-    let mut headers = HeaderMap::new();
-    headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("same-run"));
-    add_package_identity_header(&mut headers, &state.service, "hello-template").await;
-    let request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("test"))]),
-        ..Default::default()
-    };
+    let headers = keyed_start_headers(&state.service, "same-run").await;
+    let request = hello_template_run("test");
 
     let (first, second) = tokio::join!(
         start_run(
@@ -1054,14 +1014,8 @@ async fn concurrent_idempotent_start_creates_one_run() {
             );
         }
     }
-    let mut headers = HeaderMap::new();
-    headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("at-capacity"));
-    add_package_identity_header(&mut headers, &state.service, "hello-template").await;
-    let capacity_request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("test"))]),
-        ..Default::default()
-    };
+    let headers = keyed_start_headers(&state.service, "at-capacity").await;
+    let capacity_request = hello_template_run("test");
     let error = start_run(
         State(Arc::clone(&state)),
         headers,
@@ -1165,18 +1119,11 @@ async fn idempotent_conflict_starts_no_second_run() {
     let runs = temp_root("idempotency-conflict");
     let _temp_guard = IdempotencyTempGuard(runs.clone());
     let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
-    let request_for = |name: &str| StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!(name))]),
-        ..Default::default()
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("conflict-run"));
-    add_package_identity_header(&mut headers, &state.service, "hello-template").await;
+    let headers = keyed_start_headers(&state.service, "conflict-run").await;
     start_run(
         State(Arc::clone(&state)),
         headers.clone(),
-        Json(request_for("test")),
+        Json(hello_template_run("test")),
     )
     .await
     .expect("first request should start");
@@ -1198,7 +1145,7 @@ async fn idempotent_conflict_starts_no_second_run() {
         let error = start_run(
             State(Arc::clone(&state)),
             headers.clone(),
-            Json(request_for("someone-else")),
+            Json(hello_template_run("someone-else")),
         )
         .await
         .expect_err(&format!("{label} path must conflict on different content"));
@@ -1227,33 +1174,16 @@ async fn idempotent_start_replays_after_package_changes_or_disappears() {
         let root = temp_root("idempotency-package-replay");
         let _temp_guard = IdempotencyTempGuard(root.clone());
         let generators = root.join("generators");
-        let package = generators.join("hello-template");
-        std::fs::create_dir_all(&package).expect("create package directory");
-        for file in ["qcg.toml", "suite.json"] {
-            std::fs::copy(
-                workspace
-                    .join("fixtures/generators/hello-template")
-                    .join(file),
-                package.join(file),
-            )
-            .expect("copy fixture package");
-        }
+        let package = install_hello_template(&workspace, &generators);
         let runs = root.join("runs");
-        let mut state = Arc::new(test_state(
+        let mut state = state_with(
             crate::test_service(generators.clone(), runs.clone(), None)
                 .expect("service should initialize"),
-            runs.clone(),
+            &runs,
             None,
-            tokio_util::sync::CancellationToken::new(),
-        ));
-        let mut headers = HeaderMap::new();
-        headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("reviewed-run"));
-        add_package_identity_header(&mut headers, &state.service, "hello-template").await;
-        let request = StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), json!("test"))]),
-            ..Default::default()
-        };
+        );
+        let headers = keyed_start_headers(&state.service, "reviewed-run").await;
+        let request = hello_template_run("test");
         let first = start_run(
             State(Arc::clone(&state)),
             headers.clone(),
@@ -1337,17 +1267,7 @@ async fn matching_pending_start_waits_after_package_removal() {
     let root = temp_root("idempotency-pending-package");
     let _temp_guard = IdempotencyTempGuard(root.clone());
     let generators = root.join("generators");
-    let package = generators.join("hello-template");
-    std::fs::create_dir_all(&package).expect("create package directory");
-    for file in ["qcg.toml", "suite.json"] {
-        std::fs::copy(
-            workspace
-                .join("fixtures/generators/hello-template")
-                .join(file),
-            package.join(file),
-        )
-        .expect("copy fixture package");
-    }
+    let package = install_hello_template(&workspace, &generators);
     let runs = root.join("runs");
     let state = fixture_state(&generators, &runs);
     let detail = state
@@ -1356,11 +1276,7 @@ async fn matching_pending_start_waits_after_package_removal() {
         .await
         .expect("package detail");
     let package_sha256 = detail.package_sha256;
-    let request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("pending-retry"))]),
-        ..Default::default()
-    };
+    let request = hello_template_run("pending-retry");
     let run_id = state
         .service
         .start_run(request.clone())
@@ -1478,23 +1394,16 @@ async fn idempotent_start_reuses_run_after_restart() {
     let workspace = workspace_root();
     let runs = temp_root("idempotency-restart");
     let make_state = || {
-        Arc::new(test_state(
+        state_with(
             crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
                 .expect("service should initialize"),
-            runs.clone(),
+            &runs,
             None,
-            tokio_util::sync::CancellationToken::new(),
-        ))
+        )
     };
     let state = make_state();
-    let mut headers = HeaderMap::new();
-    headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("restart-run"));
-    add_package_identity_header(&mut headers, &state.service, "hello-template").await;
-    let request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("test"))]),
-        ..Default::default()
-    };
+    let headers = keyed_start_headers(&state.service, "restart-run").await;
+    let request = hello_template_run("test");
     let first = start_run(
         State(Arc::clone(&state)),
         headers.clone(),
@@ -1603,12 +1512,7 @@ async fn concurrent_same_key_starts_converge_on_one_run() {
             service::ServiceDeploymentPolicy::default(),
         )
         .expect("shared service should initialize");
-        Arc::new(test_state(
-            service,
-            runs.clone(),
-            None,
-            tokio_util::sync::CancellationToken::new(),
-        ))
+        state_with(service, &runs, None)
     };
     let before: std::collections::BTreeSet<String> =
         std::fs::read_dir(&runs).map_or(BTreeSet::new(), |entries| {
@@ -1619,14 +1523,8 @@ async fn concurrent_same_key_starts_converge_on_one_run() {
         });
     let state_a = make_state();
     let state_b = make_state();
-    let mut headers = HeaderMap::new();
-    headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("race-once"));
-    add_package_identity_header(&mut headers, &state_a.service, "hello-template").await;
-    let request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("test"))]),
-        ..Default::default()
-    };
+    let headers = keyed_start_headers(&state_a.service, "race-once").await;
+    let request = hello_template_run("test");
     let headers_b = headers.clone();
     let request_b = request.clone();
     let (first, second) = tokio::join!(
@@ -1669,11 +1567,7 @@ async fn descending_history_pages_cover_newest_runs_without_gaps() {
     for _ in 0..3 {
         state
             .service
-            .start_run(StartRun {
-                generator_id: "hello-template".into(),
-                inputs: BTreeMap::from([("name".into(), json!("test"))]),
-                ..Default::default()
-            })
+            .start_run(hello_template_run("test"))
             .await
             .expect("run should start");
     }
@@ -1741,11 +1635,7 @@ async fn idempotent_fork_reuses_run_and_conflicts_on_digest() {
     let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let source_id = state
         .service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), json!("test"))]),
-            ..Default::default()
-        })
+        .start_run(hello_template_run("test"))
         .await
         .expect("source run should start");
     wait_for_terminal(&state.service, &source_id).await;
@@ -2056,11 +1946,7 @@ async fn cost_metrics_endpoint_reports_terminal_totals() {
     let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
     let run_id = state
         .service
-        .start_run(StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), json!("test"))]),
-            ..Default::default()
-        })
+        .start_run(hello_template_run("test"))
         .await
         .expect("run should start");
     wait_for_terminal(&state.service, &run_id).await;
@@ -2085,37 +1971,23 @@ async fn cost_metrics_endpoint_reports_terminal_totals() {
 }
 
 async fn wait_for_terminal(service: &LocalService, run_id: &str) {
-    tokio::time::timeout(TEST_LIVENESS_GUARD, async {
-        loop {
-            let snapshot = service
-                .snapshot(run_id.to_string())
-                .await
-                .expect("snapshot should load");
-            if snapshot.state.is_terminal() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("run should reach a terminal state");
+    wait_for_snapshot(
+        service,
+        run_id,
+        "run should reach a terminal state",
+        |snapshot| snapshot.state.is_terminal(),
+    )
+    .await;
 }
 
 async fn wait_for_question(service: &LocalService, run_id: &str) -> String {
-    tokio::time::timeout(TEST_LIVENESS_GUARD, async {
-        loop {
-            let snapshot = service
-                .snapshot(run_id.to_string())
-                .await
-                .expect("snapshot should load");
-            if let Some(question) = snapshot.question {
-                break question.id;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+    wait_for_snapshot(service, run_id, "run should ask a question", |snapshot| {
+        snapshot.question.is_some()
     })
     .await
-    .expect("run should ask a question")
+    .question
+    .expect("a ready snapshot should carry the question")
+    .id
 }
 
 #[tokio::test]
@@ -2128,17 +2000,8 @@ async fn ready_persist_failure_then_retry_reuses_the_original_run() {
     let runs = temp_root("ready-fail");
     let _temp_guard = IdempotencyTempGuard(runs.clone());
     let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
-    let request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("ready"))]),
-        ..Default::default()
-    };
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        IDEMPOTENCY_HEADER,
-        HeaderValue::from_static("ready-fail-run"),
-    );
-    add_package_identity_header(&mut headers, &state.service, "hello-template").await;
+    let request = hello_template_run("ready");
+    let headers = keyed_start_headers(&state.service, "ready-fail-run").await;
     let first = start_run(
         State(Arc::clone(&state)),
         headers.clone(),
@@ -2440,11 +2303,7 @@ async fn created_snapshot_byte_errors_keep_location_for_start_and_fork() {
     );
     state.artifact_limits.max_bytes = Some(1);
     let state = Arc::new(state);
-    let request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("test"))]),
-        ..Default::default()
-    };
+    let request = hello_template_run("test");
     let mut headers = HeaderMap::new();
     add_package_identity_header(&mut headers, &state.service, "hello-template").await;
     let mut locations = Vec::new();
@@ -2460,17 +2319,8 @@ async fn created_snapshot_byte_errors_keep_location_for_start_and_fork() {
                 .expect_err("snapshot byte cap");
             assert_eq!(err.problem.status, 413);
             assert_eq!(err.problem.code, "payload_too_large");
-            let response = err.into_response();
-            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(
-                response.headers()[header::CONTENT_TYPE],
-                "application/problem+json"
-            );
-            let location = response.headers()[header::LOCATION]
-                .to_str()
-                .unwrap()
-                .to_string();
-            assert!(location.starts_with("/api/runs/"));
+            let location =
+                created_error_location(err.into_response(), StatusCode::PAYLOAD_TOO_LARGE);
             if first_location.is_empty() {
                 first_location = location;
             } else {
@@ -2502,12 +2352,8 @@ async fn created_snapshot_byte_errors_keep_location_for_start_and_fork() {
             .expect_err("fork snapshot byte cap");
             assert_eq!(err.problem.status, 413);
             assert_eq!(err.problem.code, "payload_too_large");
-            let response = err.into_response();
-            let location = response.headers()[header::LOCATION]
-                .to_str()
-                .unwrap()
-                .to_string();
-            assert!(location.starts_with("/api/runs/"));
+            let location =
+                created_error_location(err.into_response(), StatusCode::PAYLOAD_TOO_LARGE);
             if first_location.is_empty() {
                 first_location = location;
             } else {
@@ -2538,14 +2384,8 @@ async fn created_snapshot_entry_errors_keep_location_on_start_and_fork_replay() 
         tokio_util::sync::CancellationToken::new(),
     );
     let state = Arc::new(state);
-    let request = StartRun {
-        generator_id: "hello-template".into(),
-        inputs: BTreeMap::from([("name".into(), json!("test"))]),
-        ..Default::default()
-    };
-    let mut start_headers = HeaderMap::new();
-    add_package_identity_header(&mut start_headers, &state.service, "hello-template").await;
-    start_headers.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("entry-start"));
+    let request = hello_template_run("test");
+    let start_headers = keyed_start_headers(&state.service, "entry-start").await;
     let start = start_run(
         State(state.clone()),
         start_headers.clone(),
@@ -2617,11 +2457,9 @@ async fn created_snapshot_entry_errors_keep_location_on_start_and_fork_replay() 
             assert_eq!(error.problem.status, 422);
             assert_eq!(error.problem.code, "validation_failed");
             assert_eq!(error.problem.errors[0].field, "artifacts");
-            let response = error.into_response();
-            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(
-                response.headers()[header::LOCATION].to_str().unwrap(),
-                location
+                created_error_location(error.into_response(), StatusCode::UNPROCESSABLE_ENTITY),
+                location.as_str()
             );
         }
     }
