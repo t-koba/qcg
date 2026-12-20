@@ -1,5 +1,5 @@
 use api::RunStatus;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use contract::Contract;
 use engine::JournalWriter;
 use futures_util::StreamExt as _;
@@ -16,12 +16,36 @@ impl Drop for TempGuard {
     }
 }
 
+/// A unique temp root together with its drop guard.
+fn temp_root(tag: &str) -> (TempGuard, Utf8PathBuf) {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .expect("temporary directory path should be UTF-8")
+        .join(format!("{tag}-{}", uuid::Uuid::now_v7()));
+    (TempGuard(root.clone()), root)
+}
+
 /// Test-only service construction through the policy constructor (E04)
 /// with explicit defaults.
 fn test_service(
     generators_dir: Utf8PathBuf,
     runs_dir: Utf8PathBuf,
     providers_path: Option<Utf8PathBuf>,
+) -> Result<LocalService, service::ServiceError> {
+    test_service_with_deployment(
+        generators_dir,
+        runs_dir,
+        providers_path,
+        service::ServiceDeploymentPolicy::default(),
+    )
+}
+
+/// The same construction with an explicit deployment policy, for tests that
+/// need a smaller live event channel.
+fn test_service_with_deployment(
+    generators_dir: Utf8PathBuf,
+    runs_dir: Utf8PathBuf,
+    providers_path: Option<Utf8PathBuf>,
+    deployment: service::ServiceDeploymentPolicy,
 ) -> Result<LocalService, service::ServiceError> {
     LocalService::with_generator_roots_policy_and_store_mode(
         vec![generators_dir],
@@ -30,7 +54,85 @@ fn test_service(
         policy::DEFAULT_MAX_ACTIVE_RUNS,
         policy::DEFAULT_MAX_TRACKED_RUNS,
         service::RunStoreMode::Exclusive,
-        service::ServiceDeploymentPolicy::default(),
+        deployment,
+    )
+}
+
+/// An isolated run root with a `generators/demo` tree, cleaned up on drop.
+struct SubscribeFixture {
+    _guard: TempGuard,
+    run_id: String,
+    generators_dir: Utf8PathBuf,
+    generator_dir: Utf8PathBuf,
+    runs_dir: Utf8PathBuf,
+    run_dir: Utf8PathBuf,
+}
+
+impl SubscribeFixture {
+    fn new(prefix: &str) -> Self {
+        let (guard, root) = temp_root(&format!("service-subscribe-test/{prefix}"));
+        let run_id = root.file_name().expect("temp root has a name").to_owned();
+        let generators_dir = root.join("generators");
+        let generator_dir = generators_dir.join("demo");
+        let runs_dir = root.join("runs");
+        let run_dir = runs_dir.join(&run_id);
+        std::fs::create_dir_all(&generator_dir).unwrap();
+        Self {
+            _guard: guard,
+            run_id,
+            generators_dir,
+            generator_dir,
+            runs_dir,
+            run_dir,
+        }
+    }
+
+    fn service(&self) -> LocalService {
+        test_service(self.generators_dir.clone(), self.runs_dir.clone(), None)
+            .expect("service should initialize")
+    }
+
+    /// Writes the demo generator whose write flow emits `content`.
+    fn write_generator(&self, content: &str) {
+        std::fs::write(
+            self.generator_dir.join(contract::MANIFEST_FILE),
+            demo_manifest(content),
+        )
+        .unwrap();
+    }
+
+    /// Writes the demo generator and pins its package into the run directory.
+    fn pin_generator(&self, content: &str) -> (Contract, String) {
+        self.write_generator(content);
+        pin_fixture_package(&self.generator_dir, &self.run_dir)
+    }
+}
+
+/// The demo generator manifest: one write flow emitting `content`.
+fn demo_manifest(content: &str) -> String {
+    format!(
+        r#"[generator]
+id = "demo"
+name = "Demo"
+version = "0.1.0"
+
+[permissions]
+fs_read = []
+network = []
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+fs_write = ["workspace"]
+
+[permissions.containers]
+enabled = false
+[[flow]]
+id = "write"
+type = "write"
+artifact = {{ label = "Result", required = true }}
+[flow.params]
+output_file = "result.txt"
+content = "{content}""#
     )
 }
 
@@ -51,104 +153,106 @@ fn pin_fixture_package(generator_dir: &Utf8PathBuf, run_dir: &Utf8PathBuf) -> (C
     (contract, package_sha256)
 }
 
-#[tokio::test]
-async fn subscribe_replays_history_and_resumes_an_orphaned_run() {
-    let run_id = format!("history-{}", std::process::id());
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join("service-subscribe-test")
-        .join(&run_id);
-    let generators_dir = root.join("generators");
-    let generator_dir = generators_dir.join("demo");
-    let runs_dir = root.join("runs");
-    let run_dir = runs_dir.join(&run_id);
-    std::fs::create_dir_all(&generator_dir).unwrap();
-    std::fs::write(
-        generator_dir.join(contract::MANIFEST_FILE),
-        r#"[generator]
-id = "demo"
-name = "Demo"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "write"
-type = "write"
-artifact = { label = "Result", required = true }
-[flow.params]
-output_file = "result.txt"
-content = "resumed""#,
-    )
-    .unwrap();
-    let (contract, package_sha256) = pin_fixture_package(&generator_dir, &run_dir);
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).unwrap();
-    // A realistic orphaned journal starts with the durable admission event:
-    // execution reuses the journaled ceiling and refuses to re-resolve one
-    // (E04), so a journal without `run_queued` must fail closed, never run.
-    let writer = JournalWriter::create(
-        &run_meta_dir(&run_dir).join("journal.jsonl"),
-        &run_id,
+/// Appends one event to the run journal.
+fn journal_event(run_dir: &Utf8Path, run_id: &str, kind: &str, data: serde_json::Value) {
+    JournalWriter::create(
+        &run_meta_dir(run_dir).join("journal.jsonl"),
+        run_id,
         false,
         None,
     )
+    .unwrap()
+    .event(kind, data)
     .unwrap();
-    writer
-        .event(
-            "run_queued",
-            json!({
-                "generator": "demo@0.1.0",
-                "generator_path": generator_dir,
-                "contract_sha256": contract.sha256,
-                "package_sha256": &package_sha256,
-                "inputs": {},
-                "answers": {},
-                "confirmations": {},
+}
 
-                "elapsed_budget_mode": "wall_clock",
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "retention_days": 0,
-                "priority": 0,
-                "parent_run_id": null,
-                "effective_max_total_steps": 64,
-                "effective_policy_origin": "test",
-            }),
-        )
-        .unwrap();
-    writer
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo",
-                "generator_path": generator_dir,
-                "contract_sha256": contract.sha256,
-                "package_sha256": &package_sha256,
-                "inputs": {},
-                "resource_hashes": [],
+/// The durable admission event a recoverable run's journal starts with.
+fn journal_run_queued(
+    run_dir: &Utf8Path,
+    run_id: &str,
+    generator_dir: &Utf8Path,
+    contract: &Contract,
+    package_sha256: &str,
+) {
+    journal_event(
+        run_dir,
+        run_id,
+        "run_queued",
+        json!({
+            "generator": "demo@0.1.0",
+            "generator_path": generator_dir,
+            "contract_sha256": &contract.sha256,
+            "package_sha256": package_sha256,
+            "inputs": {},
+            "answers": {},
+            "confirmations": {},
+            "elapsed_budget_mode": "wall_clock",
+            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "retention_days": 0,
+            "priority": 0,
+            "parent_run_id": null,
+            "effective_max_total_steps": 64,
+            "effective_policy_origin": "test",
+        }),
+    );
+}
 
-                "elapsed_budget_mode": "wall_clock",
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            }),
-        )
-        .unwrap();
-    drop(writer);
+/// The `run_started` identity event for the demo generator.
+fn journal_run_started(
+    run_dir: &Utf8Path,
+    run_id: &str,
+    generator_dir: &Utf8Path,
+    contract: &Contract,
+    package_sha256: Option<&str>,
+) {
+    let mut data = json!({
+        "generator": "demo",
+        "generator_path": generator_dir,
+        "contract_sha256": &contract.sha256,
+        "inputs": {},
+        "resource_hashes": [],
+        "elapsed_budget_mode": "wall_clock",
+        "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
+        "schema_version": api::JOURNAL_SCHEMA_VERSION,
+    });
+    if let Some(package_sha256) = package_sha256 {
+        data["package_sha256"] = json!(package_sha256);
+    }
+    journal_event(run_dir, run_id, "run_started", data);
+}
 
-    let service = test_service(generators_dir, runs_dir, None).expect("service should initialize");
+#[tokio::test]
+async fn subscribe_replays_history_and_resumes_an_orphaned_run() {
+    let fixture = SubscribeFixture::new("history");
+    let (contract, package_sha256) = fixture.pin_generator("resumed");
+    // A realistic orphaned journal starts with the durable admission event:
+    // execution reuses the journaled ceiling and refuses to re-resolve one
+    // (E04), so a journal without `run_queued` must fail closed, never run.
+    journal_run_queued(
+        &fixture.run_dir,
+        &fixture.run_id,
+        &fixture.generator_dir,
+        &contract,
+        &package_sha256,
+    );
+    journal_run_started(
+        &fixture.run_dir,
+        &fixture.run_id,
+        &fixture.generator_dir,
+        &contract,
+        Some(&package_sha256),
+    );
+
+    let service = fixture.service();
     assert_eq!(
-        service.snapshot(run_id.clone()).await.unwrap().state,
+        service
+            .snapshot(fixture.run_id.clone())
+            .await
+            .unwrap()
+            .state,
         RunStatus::Queued
     );
-    let mut events = service.subscribe(run_id.clone()).await.unwrap();
+    let mut events = service.subscribe(fixture.run_id.clone()).await.unwrap();
     let admitted = events.next().await.unwrap();
     assert_eq!(admitted.kind, "run_queued");
     let first = events.next().await.unwrap();
@@ -176,169 +280,86 @@ content = "resumed""#,
     .expect("resumed run should finish");
     assert_eq!(terminal.kind, "run_finished");
     assert_eq!(
-        service.snapshot(run_id).await.unwrap().state,
+        service
+            .snapshot(fixture.run_id.clone())
+            .await
+            .unwrap()
+            .state,
         RunStatus::Succeeded
     );
     assert_eq!(
-        std::fs::read_to_string(run_dir.join("workspace/result.txt")).unwrap(),
+        std::fs::read_to_string(fixture.run_dir.join("workspace/result.txt")).unwrap(),
         "resumed"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
-async fn subscribe_with_future_cursor_is_clamped_not_skipped() {
-    // E12: a cursor ahead of known history clamps to the history end so
-    // events the client never saw are not skipped forever.
-    let run_id = format!("cursor-{}", uuid::Uuid::now_v7());
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join("service-subscribe-test")
-        .join(&run_id);
-    let _guard = TempGuard(root.clone());
-    let runs_dir = root.join("runs");
-    let run_dir = runs_dir.join(&run_id);
-    let generator_dir = root.join("generators").join("demo");
-    std::fs::create_dir_all(&generator_dir).unwrap();
-    std::fs::write(
-        generator_dir.join(contract::MANIFEST_FILE),
-        r#"[generator]
-id = "demo"
-name = "Demo"
-version = "0.1.0"
+async fn subscribe_cursor_semantics_never_skip_history() {
+    // E12: history_last_seq is 1 here. Cursor 0 replays the single history
+    // event; cursor 1 is exactly the history end and pends on the live tail;
+    // cursors beyond the end (2 or a far-future value) fail closed toward
+    // replay so an unseen event is never skipped. `Last-Event-ID` is
+    // client-controlled (`run_detail` is FOREIGN): empty or garbage cursors
+    // map to 0 and replay; a corrupt cursor can duplicate (filtered by seq)
+    // but never lose real events.
+    let fixture = SubscribeFixture::new("cursor");
+    let (contract, package_sha256) = fixture.pin_generator("resumed");
+    journal_run_started(
+        &fixture.run_dir,
+        &fixture.run_id,
+        &fixture.generator_dir,
+        &contract,
+        Some(&package_sha256),
+    );
+    let service = fixture.service();
 
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "write"
-type = "write"
-artifact = { label = "Result", required = true }
-[flow.params]
-output_file = "result.txt"
-content = "resumed""#,
-    )
-    .unwrap();
-    let (contract, package_sha256) = pin_fixture_package(&generator_dir, &run_dir);
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).unwrap();
-    JournalWriter::create(
-        &run_meta_dir(&run_dir).join("journal.jsonl"),
-        &run_id,
-        false,
-        None,
-    )
-    .unwrap()
-    .event(
-        "run_started",
-        json!({
-            "generator": "demo",
-            "generator_path": generator_dir,
-            "contract_sha256": contract.sha256,
-            "package_sha256": &package_sha256,
-            "inputs": {},
-            "resource_hashes": [],
-
-            "elapsed_budget_mode": "wall_clock",
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        }),
-    )
-    .unwrap();
-    let service = test_service(root.join("generators"), runs_dir, None).unwrap();
-    let mut stream = service
-        .subscribe_with_cursor(run_id, 999_999)
+    let mut replay = service
+        .subscribe_with_cursor(fixture.run_id.clone(), 0)
         .await
-        .expect("future cursor must clamp, not fail");
-    let first = stream
-        .next()
+        .expect("cursor 0 should replay history");
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), replay.next())
         .await
-        .expect("clamped stream must replay history");
-    assert_eq!(first.seq, 1, "clamped cursor must not skip unseen events");
-}
+        .expect("history replay should arrive promptly")
+        .expect("history must not end");
+    assert_eq!(
+        first.seq, 1,
+        "cursor 0 must replay the single history event"
+    );
 
-#[tokio::test]
-async fn subscribe_with_garbage_cursor_replays_from_start() {
-    // E12 cursor-failure policy: `Last-Event-ID` is client-controlled
-    // (`run_detail` is FOREIGN). Empty, missing, or garbage cursors fail
-    // toward REPLAY (never skip): the HTTP layer maps them to 0, and 0
-    // replays the full history here. A corrupt cursor can only duplicate
-    // (filtered by seq), never lose real events.
-    let run_id = format!("garbage-{}", uuid::Uuid::now_v7());
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join("service-subscribe-test")
-        .join(&run_id);
-    let _guard = TempGuard(root.clone());
-    let runs_dir = root.join("runs");
-    let run_dir = runs_dir.join(&run_id);
-    let generator_dir = root.join("generators").join("demo");
-    std::fs::create_dir_all(&generator_dir).unwrap();
-    std::fs::write(
-        generator_dir.join(contract::MANIFEST_FILE),
-        r#"[generator]
-id = "demo"
-name = "Demo"
-version = "0.1.0"
+    // Cursor 1 is exactly the history end: nothing to replay, pend on the
+    // live tail.
+    let mut live = service
+        .subscribe_with_cursor(fixture.run_id.clone(), 1)
+        .await
+        .expect("boundary subscribe should succeed");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), live.next())
+            .await
+            .is_err(),
+        "cursor 1 must replay nothing and pend on live tail"
+    );
 
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
+    for cursor in [2, 999_999] {
+        let mut future = service
+            .subscribe_with_cursor(fixture.run_id.clone(), cursor)
+            .await
+            .expect("future cursor must clamp, not fail");
+        let replayed = tokio::time::timeout(std::time::Duration::from_secs(5), future.next())
+            .await
+            .expect("future cursor replay should arrive promptly")
+            .expect("future cursor stream must not end");
+        assert_eq!(
+            replayed.seq, 1,
+            "a future cursor must replay from history, never skip it"
+        );
+    }
 
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "write"
-type = "write"
-artifact = { label = "Result", required = true }
-[flow.params]
-output_file = "result.txt"
-content = "resumed""#,
-    )
-    .unwrap();
-    let (contract, package_sha256) = pin_fixture_package(&generator_dir, &run_dir);
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).unwrap();
-    JournalWriter::create(
-        &run_meta_dir(&run_dir).join("journal.jsonl"),
-        &run_id,
-        false,
-        None,
-    )
-    .unwrap()
-    .event(
-        "run_started",
-        json!({
-            "generator": "demo",
-            "generator_path": generator_dir,
-            "contract_sha256": contract.sha256,
-            "package_sha256": &package_sha256,
-            "inputs": {},
-            "resource_hashes": [],
-
-            "elapsed_budget_mode": "wall_clock",
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        }),
-    )
-    .unwrap();
-    let service = test_service(root.join("generators"), runs_dir, None).unwrap();
     // The HTTP layer maps empty/garbage to 0; prove 0 replays from start.
     for garbage in ["", "not-a-seq", "99999999999999999999999", "-1"] {
         let parsed: u64 = garbage.parse().unwrap_or(0);
         assert_eq!(parsed, 0, "garbage `{garbage}` must fail toward replay (0)");
         let mut stream = service
-            .subscribe_with_cursor(run_id.clone(), parsed)
+            .subscribe_with_cursor(fixture.run_id.clone(), parsed)
             .await
             .expect("garbage cursor must replay, not fail");
         let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
@@ -353,192 +374,38 @@ content = "resumed""#,
 }
 
 #[tokio::test]
-async fn subscribe_boundary_cursor_replays_exactly_once() {
-    // E12: a cursor of exactly history_last_seq replays nothing old and
-    // misses nothing new; history_last_seq + 1 (no such event yet) behaves
-    // the same instead of skipping the next real event.
-    let run_id = format!("boundary-{}", uuid::Uuid::now_v7());
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join("service-subscribe-test")
-        .join(&run_id);
-    let _guard = TempGuard(root.clone());
-    let runs_dir = root.join("runs");
-    let run_dir = runs_dir.join(&run_id);
-    let generator_dir = root.join("generators").join("demo");
-    std::fs::create_dir_all(&generator_dir).unwrap();
-    std::fs::write(
-        generator_dir.join(contract::MANIFEST_FILE),
-        r#"[generator]
-id = "demo"
-name = "Demo"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "write"
-type = "write"
-artifact = { label = "Result", required = true }
-[flow.params]
-output_file = "result.txt"
-content = "resumed""#,
-    )
-    .unwrap();
-    let (contract, package_sha256) = pin_fixture_package(&generator_dir, &run_dir);
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).unwrap();
-    JournalWriter::create(
-        &run_meta_dir(&run_dir).join("journal.jsonl"),
-        &run_id,
-        false,
-        None,
-    )
-    .unwrap()
-    .event(
-        "run_started",
-        json!({
-            "generator": "demo",
-            "generator_path": generator_dir,
-            "contract_sha256": contract.sha256,
-            "package_sha256": &package_sha256,
-            "inputs": {},
-            "resource_hashes": [],
-
-            "elapsed_budget_mode": "wall_clock",
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        }),
-    )
-    .unwrap();
-    let service = test_service(root.join("generators"), runs_dir, None).unwrap();
-    // history_last_seq is 1 here: cursor 0 replays it at once, while
-    // cursors 1 and 2 replay nothing and pend on the live tail instead of
-    // skipping the next real event.
-    let mut replay = service
-        .subscribe_with_cursor(run_id.clone(), 0)
-        .await
-        .expect("cursor 0 should replay history");
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), replay.next())
-        .await
-        .expect("history replay should arrive promptly")
-        .expect("history must not end");
-    assert_eq!(
-        first.seq, 1,
-        "cursor 0 must replay the single history event"
-    );
-    // Cursor 1 is exactly the history end: nothing to replay, pend on
-    // the live tail.
-    let mut live = service
-        .subscribe_with_cursor(run_id.clone(), 1)
-        .await
-        .expect("boundary subscribe should succeed");
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), live.next())
-            .await
-            .is_err(),
-        "cursor 1 must replay nothing and pend on live tail"
-    );
-    // Cursor 2 is beyond the history end (no such event yet): fail closed
-    // toward replay so the unseen event is never skipped.
-    let mut future = service
-        .subscribe_with_cursor(run_id.clone(), 2)
-        .await
-        .expect("future subscribe should succeed");
-    let replayed = tokio::time::timeout(std::time::Duration::from_secs(5), future.next())
-        .await
-        .expect("future cursor replay should arrive promptly")
-        .expect("future cursor stream must not end");
-    assert_eq!(
-        replayed.seq, 1,
-        "a future cursor must replay from history, never skip it"
-    );
-}
-
-#[tokio::test]
 async fn subscribe_to_a_settled_run_ends_without_hanging() {
     // E12: subscribing to an already-terminal run must return history and
     // end, never pend on the live broadcast.
-    let run_id = format!("settled-{}", std::process::id());
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join("service-subscribe-settled-test")
-        .join(&run_id);
-    let generators_dir = root.join("generators");
-    let generator_dir = generators_dir.join("demo");
-    let runs_dir = root.join("runs");
-    let run_dir = runs_dir.join(&run_id);
-    let _temp_guard = TempGuard(root.clone());
-    std::fs::create_dir_all(&generator_dir).unwrap();
-    std::fs::write(
-        generator_dir.join(contract::MANIFEST_FILE),
-        r#"[generator]
-id = "demo"
-name = "Demo"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "write"
-type = "write"
-artifact = { label = "Result", required = true }
-[flow.params]
-output_file = "result.txt"
-content = "done""#,
-    )
-    .unwrap();
+    let fixture = SubscribeFixture::new("settled");
+    fixture.write_generator("done");
     let contract = Contract::load_with_operational_limits(
-        &generator_dir,
+        &fixture.generator_dir,
         &policy::OperationalLimits::default(),
     )
     .unwrap();
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).unwrap();
-    let writer = JournalWriter::create(
-        &run_meta_dir(&run_dir).join("journal.jsonl"),
-        &run_id,
-        false,
+    journal_run_started(
+        &fixture.run_dir,
+        &fixture.run_id,
+        &fixture.generator_dir,
+        &contract,
         None,
-    )
-    .unwrap();
-    writer
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo",
-                "generator_path": generator_dir,
-                "contract_sha256": contract.sha256,
-                "inputs": {},
-                "resource_hashes": [],
+    );
+    journal_event(
+        &fixture.run_dir,
+        &fixture.run_id,
+        "run_finished",
+        json!({"status": "success"}),
+    );
+    journal_event(
+        &fixture.run_dir,
+        &fixture.run_id,
+        "graph_resolved",
+        json!({"nodes": []}),
+    );
 
-                "step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version": api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock",
-            }),
-        )
-        .unwrap();
-    writer
-        .event("run_finished", json!({"status": "success"}))
-        .unwrap();
-    writer.event("graph_resolved", json!({"nodes":[]})).unwrap();
-    drop(writer);
-
-    let service = test_service(generators_dir, runs_dir, None).expect("service should initialize");
-    let mut events = service.subscribe(run_id.clone()).await.unwrap();
+    let service = fixture.service();
+    let mut events = service.subscribe(fixture.run_id.clone()).await.unwrap();
     let kinds = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut kinds = Vec::new();
         while let Some(event) = events.next().await {
@@ -559,7 +426,7 @@ content = "done""#,
         (99, vec![1, 2, 3]),
     ] {
         let stream = service
-            .subscribe_with_cursor(run_id.clone(), cursor)
+            .subscribe_with_cursor(fixture.run_id.clone(), cursor)
             .await
             .unwrap();
         let seqs = tokio::time::timeout(
@@ -579,10 +446,7 @@ async fn hitl_two_streams_continue_to_terminal_through_subscribe() {
     use api::{AnswerPayload, StartRun};
     use std::collections::BTreeMap;
 
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("subscribe-hitl-{}", uuid::Uuid::now_v7()));
-    let _temp_guard = TempGuard(root.clone());
+    let (_guard, root) = temp_root("subscribe-hitl");
     let generators_dir =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let runs_dir = root.join("runs");
@@ -650,10 +514,7 @@ async fn broadcast_overflow_continues_through_resubscribe() {
     // A small real live channel makes lag deterministic with eight writes.
     // The question is the synchronization point: subscribe before releasing
     // execution, leave the receiver unread, then resume from its lag cursor.
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("subscribe-overflow-{}", uuid::Uuid::now_v7()));
-    let _guard = TempGuard(root.clone());
+    let (_guard, root) = temp_root("subscribe-overflow");
     let generators = root.join("generators");
     let generator = generators.join("flood");
     std::fs::create_dir_all(&generator).unwrap();
@@ -711,13 +572,10 @@ output_file = "done.txt"
 "#,
     )
     .unwrap();
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
+    let service = test_service_with_deployment(
+        generators,
         root.join("runs"),
         None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        policy::DEFAULT_MAX_TRACKED_RUNS,
-        service::RunStoreMode::Exclusive,
         service::ServiceDeploymentPolicy {
             live_event_channel_capacity: 8,
             ..Default::default()
@@ -852,82 +710,21 @@ async fn subscribe_serves_history_while_execution_lease_is_held() {
     // store lock nor the per-run execution lease. Holding the execution
     // lease (exclusive writer contention, as a live peer would) must not
     // block history delivery.
-    let run_id = format!("lease-contended-{}", std::process::id());
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join("service-subscribe-test")
-        .join(&run_id);
-    let generators_dir = root.join("generators");
-    let generator_dir = generators_dir.join("demo");
-    let runs_dir = root.join("runs");
-    let run_dir = runs_dir.join(&run_id);
-    std::fs::create_dir_all(&generator_dir).unwrap();
-    std::fs::write(
-        generator_dir.join(contract::MANIFEST_FILE),
-        r#"[generator]
-id = "demo"
-name = "Demo"
-version = "0.1.0"
+    let fixture = SubscribeFixture::new("lease-contended");
+    let (contract, package_sha256) = fixture.pin_generator("resumed");
+    journal_run_queued(
+        &fixture.run_dir,
+        &fixture.run_id,
+        &fixture.generator_dir,
+        &contract,
+        &package_sha256,
+    );
 
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "write"
-type = "write"
-artifact = { label = "Result", required = true }
-[flow.params]
-output_file = "result.txt"
-content = "resumed""#,
-    )
-    .unwrap();
-    let (contract, package_sha256) = pin_fixture_package(&generator_dir, &run_dir);
-    std::fs::create_dir_all(run_meta_dir(&run_dir)).unwrap();
-    let writer = JournalWriter::create(
-        &run_meta_dir(&run_dir).join("journal.jsonl"),
-        &run_id,
-        false,
-        None,
-    )
-    .unwrap();
-    writer
-        .event(
-            "run_queued",
-            json!({
-                "generator": "demo@0.1.0",
-                "generator_path": generator_dir,
-                "contract_sha256": contract.sha256,
-                "package_sha256": &package_sha256,
-                "inputs": {},
-                "answers": {},
-                "confirmations": {},
-
-                "elapsed_budget_mode": "wall_clock",
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "retention_days": 0,
-                "priority": 0,
-                "parent_run_id": null,
-                "effective_max_total_steps": 64,
-                "effective_policy_origin": "test",
-            }),
-        )
-        .unwrap();
-    drop(writer);
-
-    let service = test_service(generators_dir, runs_dir, None).expect("service should initialize");
+    let service = fixture.service();
     // Exclusive writer contention: a peer holds the run execution lease
     // (`<meta>/execution.lock`, same file the engine locks). Subscribe
     // joins neither this lease nor the store lock, so history still serves.
-    let meta = run_meta_dir(&run_dir);
-    std::fs::create_dir_all(&meta).unwrap();
+    let meta = run_meta_dir(&fixture.run_dir);
     let lease = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -936,11 +733,10 @@ content = "resumed""#,
         .open(meta.join("execution.lock"))
         .unwrap();
     lease.try_lock().expect("execution lease should lock");
-    let mut events = service.subscribe(run_id.clone()).await.unwrap();
+    let mut events = service.subscribe(fixture.run_id.clone()).await.unwrap();
     let admitted = tokio::time::timeout(std::time::Duration::from_secs(5), events.next())
         .await
         .expect("history must arrive despite the held lease")
         .expect("stream must yield");
     assert_eq!(admitted.kind, "run_queued");
-    let _ = std::fs::remove_dir_all(root);
 }
