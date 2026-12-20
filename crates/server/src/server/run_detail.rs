@@ -1,6 +1,6 @@
 use super::config::AppState;
 use super::error::{ApiHttpError, ReadContext};
-use super::idempotency::{IdempotentCall, with_idempotency};
+use super::idempotency::{ExecutorContext, IdempotentCall, with_idempotency};
 use anyhow::Result;
 use api::{AnswerPayload, ConfirmDecision};
 use axum::Json;
@@ -59,18 +59,39 @@ pub(crate) async fn delete_run(
         .map_err(|e| ApiHttpError::from_api("delete_run", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
+/// Digest body for a target-scoped idempotent mutation: the child id, a NUL
+/// separator, then the JSON payload, exactly as the service side reads it.
+fn idempotent_body(
+    id: &str,
+    payload: &impl serde::Serialize,
+    operation: &'static str,
+) -> Result<Vec<u8>, ApiHttpError> {
+    let mut body = Vec::with_capacity(id.len() + 1);
+    body.extend_from_slice(id.as_bytes());
+    body.push(0);
+    body.extend_from_slice(
+        &serde_json::to_vec(payload).map_err(|e| ApiHttpError::internal(operation, e))?,
+    );
+    Ok(body)
+}
+/// Reservation guard for target mutations (E02): the pending claim carries the
+/// target id, and executing a different run than reserved could never commit.
+/// Returns the claimed operation id for the mutations that adopt it.
+fn reserved_target(context: ExecutorContext, id: &str) -> Result<Option<String>, api::ApiError> {
+    match context.reserved_run_id {
+        Some(reserved) if reserved == id => Ok(context.operation_id),
+        _ => Err(api::ApiError::Internal {
+            detail: "idempotency reservation does not match the target run".into(),
+        }),
+    }
+}
 pub(crate) async fn answer_run(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((id, question_id)): Path<(String, String)>,
     Json(payload): Json<AnswerPayload>,
 ) -> Result<Response, ApiHttpError> {
-    let mut body = Vec::with_capacity(question_id.len() + 1);
-    body.extend_from_slice(question_id.as_bytes());
-    body.push(0);
-    body.extend_from_slice(
-        &serde_json::to_vec(&payload).map_err(|e| ApiHttpError::internal("answer_run", e))?,
-    );
+    let body = idempotent_body(&question_id, &payload, "answer_run")?;
     with_idempotency(IdempotentCall {
         state: &state,
         headers: &headers,
@@ -80,21 +101,13 @@ pub(crate) async fn answer_run(
         digest_context: None,
         created: false,
         reserved_run_id: Some(id.clone()),
-        // The target id rides in the pending claim for uniformity (E02).
-        // Reject on mismatch instead of ignoring it: executing a different
-        // run than reserved could never commit.
         execute: |context| async {
-            let reserved = context.reserved_run_id;
-            match reserved {
-                Some(reserved) if reserved == id => state
-                    .service
-                    .answer(id.clone(), question_id.clone(), payload)
-                    .await
-                    .map(|()| id.clone()),
-                _ => Err(api::ApiError::Internal {
-                    detail: "idempotency reservation does not match the target run".into(),
-                }),
-            }
+            reserved_target(context, &id)?;
+            state
+                .service
+                .answer(id.clone(), question_id.clone(), payload)
+                .await
+                .map(|()| id.clone())
         },
     })
     .await
@@ -105,12 +118,7 @@ pub(crate) async fn confirm_run(
     Path((id, confirmation_id)): Path<(String, String)>,
     Json(decision): Json<ConfirmDecision>,
 ) -> Result<Response, ApiHttpError> {
-    let mut body = Vec::with_capacity(confirmation_id.len() + 1);
-    body.extend_from_slice(confirmation_id.as_bytes());
-    body.push(0);
-    body.extend_from_slice(
-        &serde_json::to_vec(&decision).map_err(|e| ApiHttpError::internal("confirm_run", e))?,
-    );
+    let body = idempotent_body(&confirmation_id, &decision, "confirm_run")?;
     with_idempotency(IdempotentCall {
         state: &state,
         headers: &headers,
@@ -120,19 +128,13 @@ pub(crate) async fn confirm_run(
         digest_context: None,
         created: false,
         reserved_run_id: Some(id.clone()),
-        // Reservation check mirrors `answer_run` (E02).
         execute: |context| async {
-            let reserved = context.reserved_run_id;
-            match reserved {
-                Some(reserved) if reserved == id => state
-                    .service
-                    .confirm(id.clone(), confirmation_id.clone(), decision)
-                    .await
-                    .map(|()| id.clone()),
-                _ => Err(api::ApiError::Internal {
-                    detail: "idempotency reservation does not match the target run".into(),
-                }),
-            }
+            reserved_target(context, &id)?;
+            state
+                .service
+                .confirm(id.clone(), confirmation_id.clone(), decision)
+                .await
+                .map(|()| id.clone())
         },
     })
     .await
@@ -151,27 +153,31 @@ pub(crate) async fn cancel_run(
         digest_context: None,
         created: false,
         reserved_run_id: Some(id.clone()),
-        // Reservation check mirrors `answer_run` (E02).
         execute: |context| async {
-            let reserved = context.reserved_run_id;
-            match reserved {
-                Some(reserved) if reserved == id => match context.operation_id {
-                    Some(operation_id) => {
-                        state
-                            .service
-                            .cancel_with_operation_id(id.clone(), operation_id)
-                            .await
-                    }
-                    None => state.service.cancel(id.clone()).await,
+            let operation_id = reserved_target(context, &id)?;
+            match operation_id {
+                Some(operation_id) => {
+                    state
+                        .service
+                        .cancel_with_operation_id(id.clone(), operation_id)
+                        .await
                 }
-                .map(|()| id.clone()),
-                _ => Err(api::ApiError::Internal {
-                    detail: "idempotency reservation does not match the target run".into(),
-                }),
+                None => state.service.cancel(id.clone()).await,
             }
+            .map(|()| id.clone())
         },
     })
     .await
+}
+fn route_not_found(method: &Method, path: &str) -> ApiHttpError {
+    ApiHttpError::new(
+        StatusCode::NOT_FOUND,
+        "Resource not found",
+        "not_found",
+        format!("route `{method} {path}` was not found"),
+        path,
+        Vec::new(),
+    )
 }
 pub(crate) async fn cancel_run_from_path(
     State(state): State<Arc<AppState>>,
@@ -179,13 +185,9 @@ pub(crate) async fn cancel_run_from_path(
     Path(path_id): Path<String>,
 ) -> Result<Response, ApiHttpError> {
     let Some(id) = path_id.strip_suffix(":cancel").filter(|id| !id.is_empty()) else {
-        return Err(ApiHttpError::new(
-            StatusCode::NOT_FOUND,
-            "Resource not found",
-            "not_found",
-            format!("route `POST /api/runs/{path_id}` was not found"),
-            format!("/api/runs/{path_id}"),
-            Vec::new(),
+        return Err(route_not_found(
+            &Method::POST,
+            &format!("/api/runs/{path_id}"),
         ));
     };
     cancel_run(State(state), headers, Path(id.to_string())).await
@@ -194,14 +196,7 @@ pub(crate) async fn dispatch_fallback(
     method: Method,
     original_uri: OriginalUri,
 ) -> Result<Response, ApiHttpError> {
-    Err(ApiHttpError::new(
-        StatusCode::NOT_FOUND,
-        "Resource not found",
-        "not_found",
-        format!("route `{method} {}` was not found", original_uri.path()),
-        original_uri.path(),
-        Vec::new(),
-    ))
+    Err(route_not_found(&method, original_uri.path()))
 }
 pub(crate) fn unsafe_generator_asset_path(path: &str) -> bool {
     let Some((prefix, asset_path)) = path.split_once("/assets/") else {
@@ -226,14 +221,7 @@ fn reserved_json_response(
         state.artifact_limits.effective().max_bytes.unwrap(),
         &state.artifact_response_budget,
     )?;
-    // The validator names the exact bytes, not a run sequence or manifest file.
-    let served = body_etag(&body);
-    conditional_response_with_etag(
-        headers,
-        reservation.into_body(body),
-        "application/json",
-        &served,
-    )
+    reserved_conditional_response(headers, body, reservation, "application/json")
 }
 /// The exact-body ETag shared by every conditional JSON endpoint, so a
 /// digest change can never diverge between snapshot and artifact paths
@@ -291,6 +279,7 @@ pub(super) fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, Ap
     }
     let mut tags = Vec::new();
     let mut cursor = 0;
+    let mut needs_comma = false;
     while cursor < bytes.len() {
         while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
             cursor += 1;
@@ -300,7 +289,11 @@ pub(super) fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, Ap
         }
         if bytes[cursor] == b',' {
             cursor += 1;
+            needs_comma = false;
             continue;
+        }
+        if needs_comma {
+            return Err(invalid());
         }
         if bytes[cursor..].starts_with(b"W/") {
             cursor += 2;
@@ -322,34 +315,21 @@ pub(super) fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, Ap
         }
         tags.push(bytes[tag_start..cursor].to_vec());
         cursor += 1;
-        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
-            cursor += 1;
-        }
-        if cursor == bytes.len() {
-            break;
-        }
-        if bytes[cursor] != b',' {
-            return Err(invalid());
-        }
-        cursor += 1;
+        needs_comma = true;
     }
     if tags.is_empty() {
         return Err(invalid());
     }
     Ok(IfNoneMatch::Tags(tags))
 }
-pub(super) fn tag_list_matches(tags: &[Vec<u8>], current_opaque: &str) -> bool {
-    tags.iter()
-        .any(|tag| tag.as_slice() == current_opaque.as_bytes())
-}
 /// Weak comparison of a current opaque tag against a parsed precondition:
 /// `*` matches any existing representation, otherwise any listed tag equal
 /// to the current one matches (E16).
-pub(super) fn if_none_match_matches(precondition: &IfNoneMatch, current_opaque: &str) -> bool {
+pub(super) fn if_none_match_matches(precondition: &IfNoneMatch, current: &str) -> bool {
     match precondition {
         IfNoneMatch::Absent => false,
         IfNoneMatch::Star => true,
-        IfNoneMatch::Tags(tags) => tag_list_matches(tags, current_opaque),
+        IfNoneMatch::Tags(tags) => tags.iter().any(|tag| tag.as_slice() == current.as_bytes()),
     }
 }
 /// Current opaque tag from a weak ETag value (`W/"..."` or `"..."`).
@@ -378,6 +358,19 @@ pub(crate) fn conditional_response(
     let served = body_etag(&body);
     conditional_response_with_etag(headers, body, content_type, &served)
 }
+/// One 304 shape for every conditional endpoint: the current validator and an
+/// empty body, never cached.
+pub(super) fn not_modified_response(
+    etag: String,
+    operation: &'static str,
+) -> Result<Response, ApiHttpError> {
+    Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .map_err(|e| ApiHttpError::internal(operation, e))
+}
 /// Core conditional responder sharing one precomputed validator (E16):
 /// [`conditional_response`] funnels here so the hash runs exactly once per
 /// response. `served` must be `body_etag(&body)`.
@@ -389,12 +382,7 @@ fn conditional_response_with_etag(
 ) -> Result<Response, ApiHttpError> {
     let precondition = parse_if_none_match(headers)?;
     if if_none_match_matches(&precondition, &current_opaque_tag(served)) {
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, served)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .map_err(|e| ApiHttpError::internal("conditional_response_with_etag", e));
+        return not_modified_response(served.to_string(), "conditional_response_with_etag");
     }
     Response::builder()
         .status(StatusCode::OK)
@@ -446,8 +434,6 @@ pub(crate) fn json_response_with_etag(
         })
         .map_err(|e| ApiHttpError::internal("json_response_with_etag", e))
 }
-/// HTTP range decimals are unbounded; saturation preserves comparisons with the
-/// u64 representation size without accepting signs or overflowing.
 /// Current display-only queue position for one run. The response is never
 /// cached: callers use it to observe peer queue changes while the run stays
 /// queued, and it carries no artifacts or metrics.

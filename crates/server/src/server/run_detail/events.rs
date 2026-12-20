@@ -7,6 +7,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::StreamExt as FuturesStreamExt;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Serialize a run event for SSE. Only durable run events establish a
 /// browser reconnection cursor: transport markers can have a diagnostic seq
@@ -49,6 +50,17 @@ pub(super) fn sse_event_for_run_event(run_id: &str, event: &api::RunEvent) -> (E
                 true,
             )
         }
+    }
+}
+
+/// Tracks whether the stream is already terminated: queue lifecycle events
+/// reopen it, terminal and failure events close it. Shared by the history
+/// drain and the live scan so shutdown-marker suppression agrees on both.
+fn note_terminal_kind(kind: &str, terminal: &AtomicBool) {
+    if api::is_terminal_event_kind(kind) || kind == api::STREAM_ERROR_KIND {
+        terminal.store(true, Ordering::SeqCst);
+    } else if matches!(kind, "run_queued" | "run_started" | "run_resumed") {
+        terminal.store(false, Ordering::SeqCst);
     }
 }
 
@@ -101,26 +113,20 @@ async fn run_events_response(
             .history_events(&id, after_seq)
             .await
             .map_err(|e| ApiHttpError::from_api("run_events", e))?;
-        let terminal_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(terminal_seen));
+        let terminal_flag = Arc::new(AtomicBool::new(terminal_seen));
         let terminal_for_history = terminal_flag.clone();
         let history_stream = history.map(move |event| {
-            if api::is_terminal_event_kind(&event.kind) || event.kind == api::STREAM_ERROR_KIND {
-                terminal_for_history.store(true, std::sync::atomic::Ordering::Relaxed);
-            } else if matches!(
-                event.kind.as_str(),
-                "run_queued" | "run_started" | "run_resumed"
-            ) {
-                terminal_for_history.store(false, std::sync::atomic::Ordering::Relaxed);
-            }
+            note_terminal_kind(&event.kind, &terminal_for_history);
             let (frame, serialization_failed) = sse_event_for_run_event(&read.run_id, &event);
             if serialization_failed {
-                terminal_for_history.store(true, std::sync::atomic::Ordering::Relaxed);
+                terminal_for_history.store(true, Ordering::SeqCst);
             }
             Ok(frame)
         });
-        let marker = shutdown_marker_stream_with_seq(
+        // The history is final, so the marker's next seq is fixed.
+        let marker = shutdown_marker_stream_dynamic(
             shutdown.clone(),
-            last_delivered.saturating_add(1),
+            Arc::new(AtomicU64::new(last_delivered)),
             terminal_flag,
         );
         return Ok(Sse::new(history_stream.chain(marker))
@@ -139,8 +145,8 @@ async fn run_events_response(
     // chained marker reads both so it reports the next seq as diagnostics
     // (with no SSE id, preserving the browser cursor) and is suppressed when
     // a terminal already closed the stream.
-    let terminal_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let last_delivered = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(after_seq));
+    let terminal_seen = Arc::new(AtomicBool::new(false));
+    let last_delivered = Arc::new(AtomicU64::new(after_seq));
     let terminal_for_scan = terminal_seen.clone();
     let delivered_for_scan = last_delivered.clone();
     let stream = state
@@ -163,22 +169,13 @@ async fn run_events_response(
             // terminal event, but it is a failure-close, never a normal
             // outcome: consumers distinguish it by kind (E05).
             let is_failure = event.kind == api::STREAM_ERROR_KIND;
-            let is_terminal = api::is_terminal_event_kind(event.kind.as_str()) || is_failure;
+            note_terminal_kind(&event.kind, &terminal_for_scan);
             *done = is_failure;
-            if matches!(
-                event.kind.as_str(),
-                "run_queued" | "run_started" | "run_resumed"
-            ) {
-                terminal_for_scan.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-            if is_terminal {
-                terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            delivered_for_scan.store(event.seq, std::sync::atomic::Ordering::SeqCst);
+            delivered_for_scan.store(event.seq, Ordering::SeqCst);
             let (frame, serialization_failed) = sse_event_for_run_event(&read.run_id, &event);
             if serialization_failed {
                 *done = true;
-                terminal_for_scan.store(true, std::sync::atomic::Ordering::SeqCst);
+                terminal_for_scan.store(true, Ordering::SeqCst);
             }
             std::future::ready(Some(Some(Ok(frame))))
         })
@@ -209,52 +206,24 @@ async fn run_events_response(
 /// flowed before the drain are reflected.
 pub(super) fn shutdown_marker_stream_dynamic(
     shutdown: tokio_util::sync::CancellationToken,
-    last_delivered: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    terminal_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    last_delivered: Arc<AtomicU64>,
+    terminal_seen: Arc<AtomicBool>,
 ) -> impl tokio_stream::Stream<Item = Result<Event, Infallible>> {
-    let shutdown_for_marker = shutdown.clone();
-    futures_util::stream::unfold(false, move |emitted| {
-        let shutdown = shutdown_for_marker.clone();
-        let last_delivered = last_delivered.clone();
-        let terminal_seen = terminal_seen.clone();
-        async move {
-            if emitted || !shutdown.is_cancelled() {
-                return None;
-            }
-            // A terminal event already closed the stream: suppress the
-            // shutdown marker so clients never observe double termination
-            // (E05).
-            if terminal_seen.load(std::sync::atomic::Ordering::SeqCst) {
-                return None;
-            }
-            let seq = last_delivered
-                .load(std::sync::atomic::Ordering::SeqCst)
-                .saturating_add(1);
-            let data = serde_json::json!({
-                "seq": seq,
-                "kind": api::SHUTDOWN_KIND,
-                "data": {"reason": "server is shutting down"},
-            });
-            let text = serde_json::to_string(&data)
-                .unwrap_or_else(|_| r#"{"kind":"shutdown"}"#.to_string());
-            Some((
-                Some(Ok(Event::default().event(api::SHUTDOWN_KIND).data(text))),
-                true,
-            ))
+    // Exactly one immediate check, never a wait: the marker only follows a
+    // stream that already ended, and must not keep a non-drain close open.
+    futures_util::stream::once(async move {
+        if !shutdown.is_cancelled() || terminal_seen.load(Ordering::SeqCst) {
+            return None;
         }
+        let seq = last_delivered.load(Ordering::SeqCst).saturating_add(1);
+        let data = serde_json::json!({
+            "seq": seq,
+            "kind": api::SHUTDOWN_KIND,
+            "data": {"reason": "server is shutting down"},
+        });
+        let text =
+            serde_json::to_string(&data).unwrap_or_else(|_| r#"{"kind":"shutdown"}"#.to_string());
+        Some(Ok(Event::default().event(api::SHUTDOWN_KIND).data(text)))
     })
     .filter_map(std::future::ready)
-}
-/// Static-seq marker for the history-only drain path (E05): the last
-/// delivered seq is already final (no live tail), so the next seq is frozen
-/// at stream construction. Terminal suppression still applies.
-fn shutdown_marker_stream_with_seq(
-    shutdown: tokio_util::sync::CancellationToken,
-    next_seq: u64,
-    terminal_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> impl tokio_stream::Stream<Item = Result<Event, Infallible>> {
-    let last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-        next_seq.saturating_sub(1),
-    ));
-    shutdown_marker_stream_dynamic(shutdown, last, terminal_seen)
 }

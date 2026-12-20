@@ -2,8 +2,8 @@ use super::super::artifact_response;
 use super::super::config::AppState;
 use super::super::error::{ApiHttpError, ReadContext};
 use super::{
-    IfNoneMatch, current_opaque_tag, if_none_match_matches, parse_if_none_match,
-    reserved_conditional_response, tag_list_matches, weak_etag,
+    current_opaque_tag, if_none_match_matches, not_modified_response, parse_if_none_match,
+    reserved_conditional_response, weak_etag,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
@@ -14,6 +14,45 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+
+/// The one "pinned source changed under the reader" diagnostic.
+fn journal_changed(operation: &'static str, source: &'static str) -> ApiHttpError {
+    ApiHttpError::internal_in(operation, source, "journal_changed")
+}
+
+/// Adds to a running length, failing closed on overflow with the endpoint's
+/// established diagnostic.
+fn checked_journal_len(
+    current: u64,
+    add: u64,
+    operation: &'static str,
+    source: &'static str,
+) -> Result<u64, ApiHttpError> {
+    current
+        .checked_add(add)
+        .ok_or_else(|| ApiHttpError::internal_in(operation, source, "size_overflow"))
+}
+
+/// Appends served bytes to the bounded output buffer. Growing past the
+/// pre-measured output length means the pinned file changed under us.
+fn push_bounded(
+    output: &mut Vec<u8>,
+    bytes: &[u8],
+    expected_output_len: usize,
+    source: &'static str,
+) -> Result<(), ApiHttpError> {
+    let next_len = checked_journal_len(
+        output.len() as u64,
+        bytes.len() as u64,
+        "filter_journal",
+        source,
+    )?;
+    if next_len > expected_output_len as u64 {
+        return Err(journal_changed("filter_journal", source));
+    }
+    output.extend_from_slice(bytes);
+    Ok(())
+}
 
 /// Counts the exact nonblank NDJSON bytes the merged view will serve without
 /// retaining the source files. The merge preserves every nonblank line and
@@ -40,22 +79,15 @@ pub(super) async fn count_journal_response_bytes(
             .await
             .map_err(|e| ApiHttpError::internal_in("measure_journal", source, e))?;
         if read == 0 {
-            return Err(ApiHttpError::internal_in(
-                "measure_journal",
-                source,
-                "journal_changed",
-            ));
+            return Err(journal_changed("measure_journal", source));
         }
         remaining -= read as u64;
         for byte in &chunk[..read] {
-            line_len = line_len.checked_add(1).ok_or_else(|| {
-                ApiHttpError::internal_in("measure_journal", source, "size_overflow")
-            })?;
+            line_len = checked_journal_len(line_len, 1, "measure_journal", source)?;
             if *byte == b'\n' {
                 if line_has_content {
-                    output_len = output_len.checked_add(line_len).ok_or_else(|| {
-                        ApiHttpError::internal_in("measure_journal", source, "size_overflow")
-                    })?;
+                    output_len =
+                        checked_journal_len(output_len, line_len, "measure_journal", source)?;
                 }
                 line_len = 0;
                 line_has_content = false;
@@ -65,12 +97,8 @@ pub(super) async fn count_journal_response_bytes(
         }
     }
     if line_len != 0 && line_has_content {
-        let final_len = line_len
-            .checked_add(1)
-            .ok_or_else(|| ApiHttpError::internal_in("measure_journal", source, "size_overflow"))?;
-        output_len = output_len
-            .checked_add(final_len)
-            .ok_or_else(|| ApiHttpError::internal_in("measure_journal", source, "size_overflow"))?;
+        let final_len = checked_journal_len(line_len, 1, "measure_journal", source)?;
+        output_len = checked_journal_len(output_len, final_len, "measure_journal", source)?;
     }
     file.seek(std::io::SeekFrom::Start(0))
         .await
@@ -114,75 +142,42 @@ pub(super) async fn read_nonblank_pinned_journal(
             .await
             .map_err(|e| ApiHttpError::internal_in("filter_journal", source, e))?;
         if read == 0 {
-            return Err(ApiHttpError::internal_in(
-                "filter_journal",
-                source,
-                "journal_changed",
-            ));
+            return Err(journal_changed("filter_journal", source));
         }
         remaining -= read as u64;
-        let chunk_end = offset
-            .checked_add(read as u64)
-            .ok_or_else(|| ApiHttpError::internal_in("filter_journal", source, "size_overflow"))?;
+        let chunk_end = checked_journal_len(offset, read as u64, "filter_journal", source)?;
 
         for (index, byte) in chunk[..read].iter().enumerate() {
             let absolute = offset + index as u64;
-            line_len = line_len.checked_add(1).ok_or_else(|| {
-                ApiHttpError::internal_in("filter_journal", source, "size_overflow")
-            })?;
+            line_len = checked_journal_len(line_len, 1, "filter_journal", source)?;
             if *byte == b'\n' {
                 if line_has_content {
-                    let next_len = output.len().checked_add(1).ok_or_else(|| {
-                        ApiHttpError::internal_in("filter_journal", source, "size_overflow")
-                    })?;
-                    if next_len > expected_output_len {
-                        return Err(ApiHttpError::internal_in(
-                            "filter_journal",
-                            source,
-                            "journal_changed",
-                        ));
-                    }
-                    output.push(*byte);
+                    push_bounded(&mut output, &[*byte], expected_output_len, source)?;
                 }
                 line_start = absolute + 1;
                 line_len = 0;
                 line_has_content = false;
             } else if byte.is_ascii_whitespace() {
                 if line_has_content {
-                    let next_len = output.len().checked_add(1).ok_or_else(|| {
-                        ApiHttpError::internal_in("filter_journal", source, "size_overflow")
-                    })?;
-                    if next_len > expected_output_len {
-                        return Err(ApiHttpError::internal_in(
-                            "filter_journal",
-                            source,
-                            "journal_changed",
-                        ));
-                    }
-                    output.push(*byte);
+                    push_bounded(&mut output, &[*byte], expected_output_len, source)?;
                 }
             } else {
                 if line_len > expected_output_len as u64 {
-                    return Err(ApiHttpError::internal_in(
-                        "filter_journal",
-                        source,
-                        "journal_changed",
-                    ));
+                    return Err(journal_changed("filter_journal", source));
                 }
                 if !line_has_content {
                     // The first content byte proves the withheld line is
                     // nonblank: flush its whitespace prefix and this byte
                     // directly into the bounded output without a per-record
                     // buffer.
-                    let total = (output.len() as u64).checked_add(line_len).ok_or_else(|| {
-                        ApiHttpError::internal_in("filter_journal", source, "size_overflow")
-                    })?;
+                    let total = checked_journal_len(
+                        output.len() as u64,
+                        line_len,
+                        "filter_journal",
+                        source,
+                    )?;
                     if total > expected_output_len as u64 {
-                        return Err(ApiHttpError::internal_in(
-                            "filter_journal",
-                            source,
-                            "journal_changed",
-                        ));
+                        return Err(journal_changed("filter_journal", source));
                     }
                     let mut prefix_remaining = line_len.checked_sub(1).ok_or_else(|| {
                         ApiHttpError::internal_in("filter_journal", source, "size_overflow")
@@ -197,55 +192,24 @@ pub(super) async fn read_nonblank_pinned_journal(
                                 ApiHttpError::internal_in("filter_journal", source, e)
                             })?;
                             if got == 0 {
-                                return Err(ApiHttpError::internal_in(
-                                    "filter_journal",
-                                    source,
-                                    "journal_changed",
-                                ));
+                                return Err(journal_changed("filter_journal", source));
                             }
                             prefix_remaining -= got as u64;
-                            let next_len = output.len().checked_add(got).ok_or_else(|| {
-                                ApiHttpError::internal_in("filter_journal", source, "size_overflow")
-                            })?;
-                            if next_len > expected_output_len {
-                                return Err(ApiHttpError::internal_in(
-                                    "filter_journal",
-                                    source,
-                                    "journal_changed",
-                                ));
-                            }
-                            output.extend_from_slice(&prefix_buf[..got]);
+                            push_bounded(
+                                &mut output,
+                                &prefix_buf[..got],
+                                expected_output_len,
+                                source,
+                            )?;
                         }
                         file.seek(std::io::SeekFrom::Start(chunk_end))
                             .await
                             .map_err(|e| ApiHttpError::internal_in("filter_journal", source, e))?;
                     }
-                    {
-                        let next_len = output.len().checked_add(1).ok_or_else(|| {
-                            ApiHttpError::internal_in("filter_journal", source, "size_overflow")
-                        })?;
-                        if next_len > expected_output_len {
-                            return Err(ApiHttpError::internal_in(
-                                "filter_journal",
-                                source,
-                                "journal_changed",
-                            ));
-                        }
-                        output.push(*byte);
-                    }
+                    push_bounded(&mut output, &[*byte], expected_output_len, source)?;
                     line_has_content = true;
                 } else {
-                    let next_len = output.len().checked_add(1).ok_or_else(|| {
-                        ApiHttpError::internal_in("filter_journal", source, "size_overflow")
-                    })?;
-                    if next_len > expected_output_len {
-                        return Err(ApiHttpError::internal_in(
-                            "filter_journal",
-                            source,
-                            "journal_changed",
-                        ));
-                    }
-                    output.push(*byte);
+                    push_bounded(&mut output, &[*byte], expected_output_len, source)?;
                 }
             }
         }
@@ -253,25 +217,10 @@ pub(super) async fn read_nonblank_pinned_journal(
     }
 
     if line_has_content {
-        let next_len = output
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| ApiHttpError::internal_in("filter_journal", source, "size_overflow"))?;
-        if next_len > expected_output_len {
-            return Err(ApiHttpError::internal_in(
-                "filter_journal",
-                source,
-                "journal_changed",
-            ));
-        }
-        output.push(b'\n');
+        push_bounded(&mut output, b"\n", expected_output_len, source)?;
     }
     if output.len() != expected_output_len {
-        return Err(ApiHttpError::internal_in(
-            "filter_journal",
-            source,
-            "journal_changed",
-        ));
+        return Err(journal_changed("filter_journal", source));
     }
     Ok(output)
 }
@@ -692,20 +641,12 @@ pub(super) fn merged_journal_response(
             .ok_or_else(|| ApiHttpError::internal("merged_journal_response", "size_overflow"))?;
     }
     if total != output_len {
-        return Err(ApiHttpError::internal(
-            "merged_journal_response",
-            "journal_changed",
-        ));
+        return Err(journal_changed("merged_journal_response", "journal"));
     }
     let served = merged_journal_etag(&durable, &observed, &records);
     let precondition = parse_if_none_match(headers)?;
     if if_none_match_matches(&precondition, &current_opaque_tag(&served)) {
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, served)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .map_err(|e| ApiHttpError::internal("merged_journal_response", e));
+        return not_modified_response(served, "merged_journal_response");
     }
     let stream = MergedJournalStream {
         durable,
@@ -755,8 +696,7 @@ async fn read_journal_response(
     // `audit.jsonl`, so the public journal view interleaves both streams by
     // seq. Count exact output bytes with a fixed-size buffer, then reserve
     // before reading or constructing the response body.
-    if stream.audit.is_some() {
-        let mut audit = stream.audit.take().expect("checked above");
+    if let Some(mut audit) = stream.audit.take() {
         let durable_len =
             count_journal_response_bytes(&mut stream.file, stream.len, "journal.jsonl").await?;
         let audit_len =
@@ -810,26 +750,11 @@ async fn read_journal_response(
     let revision_etag = weak_etag(&format!("{size_at_open}-{mtime_nanos}"));
     // Weak comparison for the revision validator (same parser as exact-body
     // paths, single precondition surface).
-    match parse_if_none_match(&headers)? {
-        IfNoneMatch::Absent => {}
-        IfNoneMatch::Star => {
-            return Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(header::ETAG, revision_etag)
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(Body::empty())
-                .map_err(|e| ApiHttpError::internal("read_journal", e));
-        }
-        IfNoneMatch::Tags(tags) => {
-            if tag_list_matches(&tags, &current_opaque_tag(&revision_etag)) {
-                return Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(header::ETAG, revision_etag)
-                    .header(header::CACHE_CONTROL, "no-store")
-                    .body(Body::empty())
-                    .map_err(|e| ApiHttpError::internal("read_journal", e));
-            }
-        }
+    if if_none_match_matches(
+        &parse_if_none_match(&headers)?,
+        &current_opaque_tag(&revision_etag),
+    ) {
+        return not_modified_response(revision_etag, "read_journal");
     }
     // Rewind: `open_journal_stream` may leave the cursor elsewhere; the
     // bounded size above is measured from the start. A seek failure fails

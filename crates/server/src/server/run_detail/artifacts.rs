@@ -1,6 +1,6 @@
 use super::{
-    ApiHttpError, AppState, ReadContext, if_none_match_matches, parse_if_none_match,
-    reserved_json_response,
+    ApiHttpError, AppState, ReadContext, if_none_match_matches, not_modified_response,
+    parse_if_none_match, reserved_json_response,
 };
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -29,16 +29,7 @@ pub(crate) async fn read_run_bundle(
                 "bundle_stream_failed",
                 move |writer| service::write_run_bundle_stream_with_limits(&parts, writer, &limits),
             );
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/zip")
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{id}-bundle.zip\""),
-                )
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(body)
-                .map_err(|e| ApiHttpError::internal("read_run_bundle", e))
+            zip_response(&id, "bundle", body, "read_run_bundle")
         })
         .await
 }
@@ -60,6 +51,27 @@ pub(crate) async fn run_artifacts(
         .await
 }
 
+/// Streaming ZIPs have no ETag: use the snapshot or artifact list as the
+/// validator (E16). One response shape for every archive download.
+fn zip_response(
+    id: &str,
+    archive: &str,
+    body: Body,
+    operation: &'static str,
+) -> Result<Response, ApiHttpError> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{id}-{archive}.zip\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .map_err(|e| ApiHttpError::internal(operation, e))
+}
+/// HTTP range decimals are unbounded; saturation preserves comparisons with the
+/// u64 representation size without accepting signs or overflowing.
 fn range_decimal(value: &str) -> Option<u64> {
     if value.is_empty() {
         return None;
@@ -244,12 +256,7 @@ async fn read_artifact_response(
     }
     drop(file);
     if not_modified {
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, strong_etag)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .map_err(|e| ApiHttpError::internal("read_artifact", e));
+        return not_modified_response(strong_etag, "read_artifact");
     }
     if unsatisfiable {
         return Response::builder()
@@ -314,21 +321,11 @@ pub(crate) async fn read_artifacts_zip(
                     service::write_artifacts_zip_stream_with_limits(&run_dir, writer, &limits)
                 },
             );
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/zip")
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{id}-artifacts.zip\""),
-                )
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(body)
-                .map_err(|e| ApiHttpError::internal("read_artifacts_zip", e))
+            zip_response(&id, "artifacts", body, "read_artifacts_zip")
         })
         .await
 }
 
-// Streaming ZIPs have no ETag: use the snapshot or artifact list as the validator (E16).
 fn archive_body(
     shutdown: tokio_util::sync::CancellationToken,
     archive: &'static str,
@@ -394,39 +391,18 @@ pub(super) fn zip_response_stream(
     let weak = Arc::downgrade(&receiver);
     let shutdown_watch = shutdown.clone();
     let watcher = tokio::spawn(async move {
-        tokio::select! {
+        let cancelled = tokio::select! {
             _ = shutdown_watch.cancelled() => {
                 if let Some(receiver) = weak.upgrade() {
                     // Close before awaiting: abort cannot interrupt blocking_send.
                     // This must not depend on the body's next poll or its drop.
                     receiver.lock().unwrap_or_else(|e| e.into_inner()).close();
                 }
-                blocking.abort();
-                if let Err(error) = blocking.await
-                    && !error.is_cancelled()
-                {
-                    tracing::warn!(
-                        diagnostic_code = "zip_writer_failed",
-                        operation = "shutdown_abort", archive, run_id = read.run_id, task_id = %error.id(),
-                        cause = "panic",
-                        "zip writer failed during shutdown abort"
-                    );
-                }
+                Some(("shutdown_abort", "zip writer failed during shutdown abort"))
             }
             // Dropping the body closes the receiver, so blocking_send fails.
-            // Abort alone cannot stop a started writer; always join it (E05).
             _ = sender.closed() => {
-                blocking.abort();
-                if let Err(error) = blocking.await
-                    && !error.is_cancelled()
-                {
-                    tracing::warn!(
-                        diagnostic_code = "zip_writer_failed",
-                        operation = "disconnect_abort", archive, run_id = read.run_id, task_id = %error.id(),
-                        cause = "panic",
-                        "zip writer failed during disconnect abort"
-                    );
-                }
+                Some(("disconnect_abort", "zip writer failed during disconnect abort"))
             }
             result = &mut blocking => {
                 // Normal completion needs no abort; artifact limits bound the task.
@@ -440,7 +416,23 @@ pub(super) fn zip_response_stream(
                         "zip writer task failed"
                     );
                 }
+                None
             }
+        };
+        // Abort alone cannot stop a started writer; always join it (E05).
+        let Some((operation, message)) = cancelled else {
+            return;
+        };
+        blocking.abort();
+        if let Err(error) = blocking.await
+            && !error.is_cancelled()
+        {
+            tracing::warn!(
+                diagnostic_code = "zip_writer_failed",
+                operation, archive, run_id = read.run_id, task_id = %error.id(),
+                cause = "panic",
+                "{message}"
+            );
         }
     });
     // Lock only around nonblocking poll_recv/close, never an await or send.
