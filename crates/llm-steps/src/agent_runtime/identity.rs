@@ -71,10 +71,7 @@ pub(crate) fn answer_for_question<'a>(
 /// redacted resumes match, while distinct secrets still separate via their
 /// distinct question ids (E08 two-field).
 pub(crate) fn canonical_agent_registry_args(tools: &[ToolDecl], name: &str, args: &Value) -> Value {
-    let kind = tools
-        .iter()
-        .find(|tool| tool.name() == name)
-        .map(|tool| tool.kind());
+    let kind = declared_tool(tools, name).map(|tool| tool.kind());
     match kind {
         Some("ask_user") => minimized_builtin_args(args),
         Some("mcp") => crate::tool_events::canonical_mcp_key_args(args),

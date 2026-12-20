@@ -151,7 +151,7 @@ pub(super) fn pending_call_digest(
     run_id: &str,
     call: &llm::ChatToolCall,
 ) -> Option<String> {
-    let tool = tools.iter().find(|tool| tool.name() == call.name)?;
+    let tool = declared_tool(tools, &call.name)?;
     match tool {
         ToolDecl::FsWrite { path_prefix, .. } => {
             let path = call.args.get("path")?.as_str()?;
@@ -352,16 +352,8 @@ pub(super) async fn execute_agent_fs_patch_call(
     path_prefix: &str,
     writes: &mut AgentWrites,
 ) -> Result<AgentToolOutcome, StepError> {
-    let path = args
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| StepError::failed(&node.id, "fs.patch tool requires path"))?;
-    let expected_base = args
-        .get("expected_base_sha256")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            StepError::failed(&node.id, "fs.patch tool requires expected_base_sha256")
-        })?;
+    let path = required_str_arg(node, args, "fs.patch", "path")?;
+    let expected_base = required_str_arg(node, args, "fs.patch", "expected_base_sha256")?;
     let raw_edits = args
         .get("edits")
         .and_then(Value::as_array)

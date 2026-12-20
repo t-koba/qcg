@@ -10,11 +10,12 @@ mod http;
 mod identity;
 pub(crate) use identity::*;
 
-use api::FormSpec;
-use api::{ToolCallErrorCode, ToolCallPhase, ToolCallStatus};
+use api::{FormSpec, ToolCallErrorCode, ToolCallPhase, ToolCallStatus};
 use camino::{Utf8Path, Utf8PathBuf};
-use contract::{AgentFailureAction, NodeDef, ToolDecl, validate_form_values};
-use contract::{AgentFailureCode, FieldType, InputField};
+use contract::{
+    AgentFailureAction, AgentFailureCode, FieldType, InputField, NodeDef, ToolDecl,
+    validate_form_values,
+};
 use engine::{HttpRequest, ResultExt, StepContext, StepError};
 use llm::{ChatMessage, ChatToolCall, LlmRuntime};
 use policy::path_is_within_prefix;
@@ -74,18 +75,17 @@ impl AgentWrites {
     }
 
     pub(crate) fn reported(&self) -> Vec<Utf8PathBuf> {
-        self.outputs
-            .iter()
-            .filter(|(path, _)| !self.removed.contains(path))
-            .map(|(_, resolved)| resolved.clone())
-            .collect()
+        self.reported_where(|_| true)
     }
 
     pub(crate) fn reported_present(&self, ctx: &StepContext<'_>) -> Vec<Utf8PathBuf> {
-        let present = self.present(ctx);
+        self.reported_where(|resolved| ctx.run.fs.file_present(resolved))
+    }
+
+    fn reported_where(&self, keep: impl Fn(&Utf8Path) -> bool) -> Vec<Utf8PathBuf> {
         self.outputs
             .iter()
-            .filter(|(path, _)| !self.removed.contains(path) && present.contains(path))
+            .filter(|(path, resolved)| !self.removed.contains(path) && keep(resolved))
             .map(|(_, resolved)| resolved.clone())
             .collect()
     }
@@ -182,32 +182,26 @@ pub(crate) fn redact_agent_tool_args_for_journal(
     name: &str,
     args: &Value,
 ) -> Value {
-    let kind = tools
-        .iter()
-        .find(|tool| tool.name() == name)
-        .map(|tool| tool.kind());
-    let mut redacted = if kind == Some("http") {
-        engine::redact_http_args_for_journal(args)
-    } else if kind == Some("fs.write") {
-        engine::redact_fs_write_args_for_journal(args)
-    } else if kind == Some("fs.patch") {
-        engine::redact_fs_patch_args_for_journal(args)
-    } else {
-        engine::redact_credential_values(args)
-    };
-    if kind == Some("http")
-        && let Some(url) = redacted
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        && let Some(object) = redacted.as_object_mut()
-    {
-        object.insert(
-            "url".into(),
-            Value::String(policy::redact_all_query_values(&url)),
-        );
+    match declared_tool(tools, name).map(|tool| tool.kind()) {
+        Some("http") => {
+            let mut redacted = engine::redact_http_args_for_journal(args);
+            if let Some(url) = redacted
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                && let Some(object) = redacted.as_object_mut()
+            {
+                object.insert(
+                    "url".into(),
+                    Value::String(policy::redact_all_query_values(&url)),
+                );
+            }
+            redacted
+        }
+        Some("fs.write") => engine::redact_fs_write_args_for_journal(args),
+        Some("fs.patch") => engine::redact_fs_patch_args_for_journal(args),
+        _ => engine::redact_credential_values(args),
     }
-    redacted
 }
 
 /// Reports whether an agent tool call is a safe HTTP read (`GET`/`HEAD`,
@@ -218,10 +212,8 @@ pub(crate) fn redact_agent_tool_args_for_journal(
 /// unrecorded work (E07-3). A present-but-invalid method is never treated
 /// as safe: fail-closed to the guarded path (E07).
 pub(crate) fn is_safe_http_tool_call(tools: &[ToolDecl], name: &str, args: &Value) -> bool {
-    let is_http = tools
-        .iter()
-        .find(|tool| tool.name() == name)
-        .is_some_and(|tool| matches!(tool, ToolDecl::Http { .. }));
+    let is_http =
+        declared_tool(tools, name).is_some_and(|tool| matches!(tool, ToolDecl::Http { .. }));
     if !is_http {
         return false;
     }
@@ -266,9 +258,7 @@ pub(crate) fn minimized_builtin_full_args(args: &Value) -> Value {
 /// reach the journal. Keys stay visible for diagnosability.
 fn redact_minimized_strings(value: Value) -> Value {
     match value {
-        Value::String(text) => Value::String(policy::redact_credential_assignments_in_text(
-            &policy::redact_urls_in_text(&text),
-        )),
+        Value::String(text) => Value::String(redact_text_for_journal(&text)),
         Value::Array(items) => {
             Value::Array(items.into_iter().map(redact_minimized_strings).collect())
         }
@@ -340,34 +330,18 @@ pub(crate) fn http_details_with_url(
     engine::http_details_with_url(method, headers, body, sensitive, salt, url)
 }
 
+/// Redacts URL secrets and credential assignments (in that order) for a
+/// journaled copy; keys stay visible for diagnosability (E09).
+fn redact_text_for_journal(text: &str) -> String {
+    policy::redact_credential_assignments_in_text(&policy::redact_urls_in_text(text))
+}
+
 /// Redacts a command target for journaling (E09c). Credential assignments
 /// and URL secrets are stripped; keys stay visible for diagnosability.
 /// Plain commands (for example `echo hi`) pass through unchanged so
 /// existing digests stay stable.
 pub(crate) fn redact_command_target_for_journal(target: &str) -> String {
-    policy::redact_credential_assignments_in_text(&policy::redact_urls_in_text(target))
-}
-
-/// Redacted Debug for [`AgentHttpRequest`]: URL, headers, body, and
-/// sensitive values never reach logs in plaintext.
-pub(crate) fn debug_agent_http_request(
-    request: &AgentHttpRequest,
-    formatter: &mut std::fmt::Formatter<'_>,
-) -> std::fmt::Result {
-    formatter
-        .debug_struct("AgentHttpRequest")
-        .field("method", &request.method)
-        .field("url", &policy::redact_all_query_values(&request.url))
-        .field("headers", &policy::redact_header_values(&request.headers))
-        .field(
-            "body",
-            &request.body.as_ref().map(|body| {
-                use sha2::Digest as _;
-                format!("[BODY:sha256:{}]", hex::encode(sha2::Sha256::digest(body)))
-            }),
-        )
-        .field("operation_id", &request.operation_id)
-        .finish()
+    redact_text_for_journal(target)
 }
 
 /// Enforces the used-call registry: the same call id with the same args
@@ -429,14 +403,11 @@ pub(crate) fn executed_http_positions_hold_marker(
     body: Option<&str>,
     sensitive: &std::collections::BTreeMap<String, String>,
 ) -> bool {
-    engine::contains_redaction_marker(url)
-        || headers
-            .values()
-            .any(|value| engine::contains_redaction_marker(value))
-        || body.is_some_and(engine::contains_redaction_marker)
-        || sensitive
-            .values()
-            .any(|value| engine::contains_redaction_marker(value))
+    std::iter::once(url)
+        .chain(headers.values().map(String::as_str))
+        .chain(body)
+        .chain(sensitive.values().map(String::as_str))
+        .any(engine::contains_redaction_marker)
 }
 
 /// Cached success for a redacted resume: the same invocation already
@@ -622,9 +593,24 @@ pub(crate) struct AgentHttpRequest {
     pub(crate) operation_id: Option<String>,
 }
 
+/// Redacted Debug for [`AgentHttpRequest`]: URL, headers, body, and
+/// sensitive values never reach logs in plaintext.
 impl std::fmt::Debug for AgentHttpRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        debug_agent_http_request(self, formatter)
+        formatter
+            .debug_struct("AgentHttpRequest")
+            .field("method", &self.method)
+            .field("url", &policy::redact_all_query_values(&self.url))
+            .field("headers", &policy::redact_header_values(&self.headers))
+            .field(
+                "body",
+                &self.body.as_ref().map(|body| {
+                    use sha2::Digest as _;
+                    format!("[BODY:sha256:{}]", hex::encode(sha2::Sha256::digest(body)))
+                }),
+            )
+            .field("operation_id", &self.operation_id)
+            .finish()
     }
 }
 
@@ -698,6 +684,58 @@ pub(crate) async fn execute_agent_http_request(
     }
 }
 
+/// Finishes a redacted write operation as indeterminate and returns the
+/// fail-closed refusal: placeholder bytes must never become file content.
+fn refuse_redacted_write(ctx: &StepContext<'_>, node: &NodeDef, operation_id: &str) -> StepError {
+    let message = format!(
+        "operation `{operation_id}` holds redacted file content; refusing to re-execute without the original bytes"
+    );
+    ctx.run.finish_external_operation_with_warn(
+        ctx.journal,
+        node,
+        operation_id,
+        engine::OperationOutcome::Indeterminate {
+            reason: message.clone(),
+        },
+    );
+    StepError::Refused {
+        node: node.id.clone(),
+        message,
+    }
+}
+
+/// Resumes a redacted `fs.write` without executing placeholder bytes: a
+/// cached success or guard resend returns the recorded result, and any
+/// guard `Proceed` is finished as indeterminate and refused (E07/E09).
+fn resume_redacted_write(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    call_id: &str,
+    path: &str,
+    details: &Option<Value>,
+    writes: &mut AgentWrites,
+) -> Result<AgentToolOutcome, StepError> {
+    let operation_id = engine::operation_id_for(&ctx.run.run_id, &node.id, call_id);
+    let state = ctx.journal.state();
+    let record = state.operation_records.get(&operation_id).cloned();
+    if let Some(result) = redacted_success_resend(record.as_ref()) {
+        record_replayed_write(ctx, node, path, writes)?;
+        return Ok(AgentToolOutcome::Result(result));
+    }
+    match ctx
+        .run
+        .guard_external_operation(ctx.journal, node, "fs.write", path, details, call_id)?
+    {
+        engine::GuardDecision::Resend { result, .. } => {
+            record_replayed_write(ctx, node, path, writes)?;
+            Ok(AgentToolOutcome::Result(result))
+        }
+        engine::GuardDecision::Proceed { operation_id } => {
+            Err(refuse_redacted_write(ctx, node, &operation_id))
+        }
+    }
+}
+
 /// Executes `fs.patch`; validate before approval and release pending payloads when rejected.
 pub(crate) async fn execute_agent_tool(
     ctx: &mut StepContext<'_>,
@@ -716,20 +754,12 @@ pub(crate) async fn execute_agent_tool(
         activated_skills,
         writes,
     } = invocation;
-    let tool = tools
-        .iter()
-        .find(|tool| tool.name() == name)
+    let tool = declared_tool(tools, name)
         .ok_or_else(|| StepError::failed(&node.id, format!("tool `{name}` is not declared")))?;
     match tool {
         ToolDecl::FsWrite { path_prefix, .. } => {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| StepError::failed(&node.id, "fs.write tool requires path"))?;
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| StepError::failed(&node.id, "fs.write tool requires content"))?;
+            let path = required_str_arg(node, args, "fs.write", "path")?;
+            let content = required_str_arg(node, args, "fs.write", "content")?;
             ensure_path_within_prefix(node, name, path, path_prefix)?;
             // Same side-effect and durability gate as command and HTTP tools
             // (E07): the checkpoint alone is not a durable record. Approval,
@@ -752,99 +782,11 @@ pub(crate) async fn execute_agent_tool(
                         content.as_bytes()
                     ),
                 }));
-                // A journaled redacted copy must never be executed with the
-                // hash placeholder as file content (E07/E09). A cached
-                // `Succeeded` result under the same invocation-bound
-                // operation id resends before the guard (the caller already
-                // enforced the used-call registry, so both operation id and
-                // call identity match); every other redacted resume routes
-                // through the engine guard below, where a guard `Start`
-                // (including a `FailedClean` clean retry with matching
-                // content) proceeds to execution and only a guard refusal
-                // fails closed (E07-1). The unconditional journal
-                // redaction in the gateway stays as-is (fail-closed for
-                // secrecy); legitimate retries carry their original bytes
-                // and never enter this path, so they keep their normal
-                // clean-retry reachability through the guard below (E07-2).
-                // No new confirmation is minted here for placeholder
-                // digests: a prior operation record under the same
-                // invocation proves the approval gate already passed, so a
-                // `Proceed` reuses it instead of asking the user to approve
-                // a placeholder.
+                // Placeholder bytes from a journaled redacted copy must never
+                // be executed as file content (E07/E09): cached successes and
+                // guard resends replay their result; any other resume refuses.
                 if args_contain_redaction_marker(args) {
-                    let operation_id = engine::operation_id_for(&ctx.run.run_id, &node.id, call_id);
-                    let state = ctx.journal.state();
-                    let record = state.operation_records.get(&operation_id).cloned();
-                    if let Some(result) = redacted_success_resend(record.as_ref()) {
-                        record_replayed_write(ctx, node, path, writes)?;
-                        return Ok(AgentToolOutcome::Result(result));
-                    }
-                    let had_record = record.is_some();
-                    match ctx.run.guard_external_operation(
-                        ctx.journal,
-                        node,
-                        "fs.write",
-                        path,
-                        &details,
-                        call_id,
-                    )? {
-                        engine::GuardDecision::Resend { result, .. } => {
-                            record_replayed_write(ctx, node, path, writes)?;
-                            return Ok(AgentToolOutcome::Result(result));
-                        }
-                        engine::GuardDecision::Proceed { operation_id } => {
-                            if !had_record {
-                                // The guard would start a first attempt, but
-                                // the bytes are placeholders from a journaled
-                                // copy (a crash between checkpoint and guard
-                                // leaves no record): finish the just-started
-                                // operation as indeterminate and refuse
-                                // fail-closed instead of writing the
-                                // placeholder as file content.
-                                ctx.run.finish_external_operation_with_warn(
-                                    ctx.journal,
-                                    node,
-                                    &operation_id,
-                                    engine::OperationOutcome::Indeterminate {
-                                        reason: format!(
-                                            "operation `{operation_id}` holds redacted file content; refusing to re-execute without the original bytes"
-                                        ),
-                                    },
-                                );
-                                return Err(StepError::Refused {
-                                    node: node.id.clone(),
-                                    message: format!(
-                                        "operation `{operation_id}` holds redacted file content; refusing to re-execute without the original bytes"
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                    // Guard `Proceed` with a prior record (for example a
-                    // `FailedClean` clean retry whose content matches): the
-                    // redaction marker is still present by construction of
-                    // this branch, and file content is digest-bound, so the
-                    // live bytes are placeholders, not the original content.
-                    // Refuse fail-closed instead of writing the placeholder
-                    // as file content. (No fall-through to execution exists
-                    // here by design.)
-                    let operation_id = engine::operation_id_for(&ctx.run.run_id, &node.id, call_id);
-                    ctx.run.finish_external_operation_with_warn(
-                        ctx.journal,
-                        node,
-                        &operation_id,
-                        engine::OperationOutcome::Indeterminate {
-                            reason: format!(
-                                "operation `{operation_id}` holds redacted file content; refusing to re-execute without the original bytes"
-                            ),
-                        },
-                    );
-                    return Err(StepError::Refused {
-                        node: node.id.clone(),
-                        message: format!(
-                            "operation `{operation_id}` holds redacted file content; refusing to re-execute without the original bytes"
-                        ),
-                    });
+                    return resume_redacted_write(ctx, node, call_id, path, &details, writes);
                 }
                 if let Some(confirm) = ctx.run.require_side_effect(
                     ctx.journal,
@@ -879,10 +821,7 @@ pub(crate) async fn execute_agent_tool(
             }
         }
         ToolDecl::FsRead { path_prefix, .. } => {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| StepError::failed(&node.id, "fs.read tool requires path"))?;
+            let path = required_str_arg(node, args, "fs.read", "path")?;
             ensure_path_within_prefix(node, name, path, path_prefix)?;
             let offset = args
                 .get("offset")
@@ -973,7 +912,7 @@ pub(crate) async fn execute_agent_tool(
             // silent drop (which would flip a Select into a String and
             // accept an unconstrained answer for a constrained question).
             // Validated here, before the question id is minted.
-            let validated_options: Vec<String> = match args.get("options") {
+            let options: Vec<String> = match args.get("options") {
                 None => Vec::new(),
                 Some(Value::Array(options)) => options
                     .iter()
@@ -999,14 +938,8 @@ pub(crate) async fn execute_agent_tool(
             // E09d: the journaled title never carries raw secrets. Strip
             // credential assignments and URL secrets, then truncate long
             // questions to shape plus hash.
-            let title = {
-                let redacted = policy::redact_credential_assignments_in_text(
-                    &policy::redact_urls_in_text(raw_title),
-                );
-                const LIMIT: usize = 256;
-                crate::prompting::truncate_with_digest(&redacted, LIMIT)
-            };
-            let options = validated_options;
+            let title =
+                crate::prompting::truncate_with_digest(&redact_text_for_journal(raw_title), 256);
             // The default form (no declared fields) is still a validated
             // form: an answer for it must satisfy the default field, never
             // pass through unchecked (E08).
@@ -1048,13 +981,12 @@ pub(crate) async fn execute_agent_tool(
                 })?;
                 return Ok(AgentToolOutcome::Result(json!({ "answer": answer })));
             }
-            let fields = effective_fields;
             Ok(AgentToolOutcome::NeedsUser(FormSpec {
                 id: question_id,
                 title,
                 mcp_urls: None,
                 title_i18n: Default::default(),
-                fields,
+                fields: effective_fields,
             }))
         }
         ToolDecl::WebSearch { .. } => execute_web_search(
@@ -1219,12 +1151,9 @@ pub(crate) fn validate_agent_tool_call_args(
     patch_hunks_limit: Option<usize>,
     operational_limits: &policy::OperationalLimits,
 ) -> Result<(), StepError> {
-    let tool = tools
-        .iter()
-        .find(|tool| tool.name() == call.name)
-        .ok_or_else(|| {
-            StepError::failed(&node.id, format!("tool `{}` is not declared", call.name))
-        })?;
+    let tool = declared_tool(tools, &call.name).ok_or_else(|| {
+        StepError::failed(&node.id, format!("tool `{}` is not declared", call.name))
+    })?;
     if matches!(tool, ToolDecl::Mcp { .. }) {
         mcp.validate_args(node, &call.name, &call.args)
     } else {
@@ -1236,6 +1165,24 @@ pub(crate) fn validate_agent_tool_call_args(
             operational_limits,
         )
     }
+}
+
+/// Finds a declared tool by name.
+fn declared_tool<'a>(tools: &'a [ToolDecl], name: &str) -> Option<&'a ToolDecl> {
+    tools.iter().find(|tool| tool.name() == name)
+}
+
+/// Reads a required string tool argument, naming the tool and field on
+/// failure so every tool reports the same shape.
+fn required_str_arg<'a>(
+    node: &NodeDef,
+    args: &'a Value,
+    tool: &str,
+    field: &str,
+) -> Result<&'a str, StepError> {
+    args.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| StepError::failed(&node.id, format!("{tool} tool requires {field}")))
 }
 
 fn ensure_path_within_prefix(
@@ -1297,9 +1244,7 @@ pub(crate) struct AgentToolFailureLimits {
 
 // Strip URL secrets and credential assignments before truncation (E09-2).
 fn redacted_agent_error(error: &StepError) -> String {
-    let text = policy::redact_urls_in_text(&error.to_string());
-    let redacted = policy::redact_credential_assignments_in_text(&text);
-    utf8_head(&redacted, 2_048).into()
+    utf8_head(&redact_text_for_journal(&error.to_string()), 2_048).into()
 }
 
 pub(crate) fn agent_error_result(
@@ -1416,7 +1361,7 @@ pub(crate) fn agent_tool_failure_resolution(
         max_tool_calls_total,
         on_failure,
         ..
-    } = tools.iter().find(|tool| tool.name() == name)?
+    } = declared_tool(tools, name)?
     else {
         return None;
     };

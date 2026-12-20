@@ -20,10 +20,7 @@ pub(super) async fn execute_http(
             format!("tool `{name}` method is not declared"),
         ));
     }
-    let url = args
-        .get("url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| StepError::failed(&node.id, "http tool requires url"))?;
+    let url = required_str_arg(node, args, "http", "url")?;
     let host_allowed = hosts.iter().any(|host| url_host_matches(url, host));
     if !host_allowed {
         return Err(StepError::failed(
