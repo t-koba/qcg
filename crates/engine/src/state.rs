@@ -34,6 +34,13 @@ pub enum TerminalState {
     Interrupted,
 }
 
+impl TerminalState {
+    /// A terminal outcome that closes the run; `Interrupted` stays resumable.
+    fn is_final(&self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Canceled)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Interaction {
@@ -398,11 +405,7 @@ fn same_mcp_continuation(previous: &Value, next: &Value) -> bool {
         })
         && ["tool", "alias"]
             .into_iter()
-            .all(|field| match (previous.get(field), next.get(field)) {
-                (None, None) => true,
-                (Some(previous), Some(next)) => previous == next,
-                _ => false,
-            })
+            .all(|field| previous.get(field) == next.get(field))
 }
 
 impl RunState {
@@ -418,21 +421,10 @@ impl RunState {
     /// deletion nor GC is cleanup; they must not erase evidence while the
     /// external outcome is unknown.
     pub fn ensure_no_inflight_operations(&self) -> Result<(), String> {
-        if let Some(name) = self.effects.keys().next() {
-            return Err(format!(
-                "container effect `{name}` is unresolved; qcg has not proved that the effect stopped; manually reconcile the external outcome before the run may be deleted"
-            ));
-        }
-        if let Some((id, _)) = self
-            .operation_records
-            .iter()
-            .find(|(_, record)| record.status == OperationStatus::Started)
-        {
-            return Err(format!(
-                "unresolved external operation `{id}` remains Started; preserve the run journal and reconcile the external outcome before recovery or deletion; qcg has not proved that the effect stopped"
-            ));
-        }
-        Ok(())
+        self.check_inflight_operations(
+            "manually reconcile the external outcome before the run may be deleted",
+            |_, record| record.status == OperationStatus::Started,
+        )
     }
 
     /// Re-entry and replay gate: refuses an open container effect even with
@@ -449,10 +441,7 @@ impl RunState {
     /// Same-run restart may continue a verified private MCP URL request or
     /// task, never repeat it. Replay/fork/deletion gates don't get this allowance.
     pub fn ensure_resumable_operations(&self, metadata: &Utf8Path) -> Result<(), String> {
-        if matches!(
-            self.terminal,
-            Some(TerminalState::Succeeded | TerminalState::Canceled | TerminalState::Failed)
-        ) {
+        if self.terminal.as_ref().is_some_and(TerminalState::is_final) {
             return self.ensure_no_fail_closed_inflight_operations();
         }
         let resumable = crate::mcp_url_pending::resumable_operations(metadata, self)?;
@@ -482,16 +471,33 @@ impl RunState {
     }
 
     fn check_reentry_operations(&self, can_resume: impl Fn(&str) -> bool) -> Result<(), String> {
+        self.check_inflight_operations(
+            "reconcile the external outcome before replay",
+            |id, record| {
+                record.status == OperationStatus::Started
+                    && record.on_indeterminate == contract::RetryOnIndeterminate::Fail
+                    && !can_resume(id)
+            },
+        )
+    }
+
+    /// Shared gate for open effects and unreconciled operations: the caller
+    /// supplies the effect action text and which Started operations block.
+    fn check_inflight_operations(
+        &self,
+        effect_action: &str,
+        mut blocks: impl FnMut(&str, &OperationRecord) -> bool,
+    ) -> Result<(), String> {
         if let Some(name) = self.effects.keys().next() {
             return Err(format!(
-                "container effect `{name}` is unresolved; qcg has not proved that the effect stopped; reconcile the external outcome before replay"
+                "container effect `{name}` is unresolved; qcg has not proved that the effect stopped; {effect_action}"
             ));
         }
-        if let Some((id, _)) = self.operation_records.iter().find(|(id, record)| {
-            record.status == OperationStatus::Started
-                && record.on_indeterminate == contract::RetryOnIndeterminate::Fail
-                && !can_resume(id)
-        }) {
+        if let Some((id, _)) = self
+            .operation_records
+            .iter()
+            .find(|(id, record)| blocks(id.as_str(), record))
+        {
             return Err(format!(
                 "unresolved external operation `{id}` remains Started; preserve the run journal and reconcile the external outcome before recovery or deletion; qcg has not proved that the effect stopped"
             ));
@@ -588,46 +594,40 @@ impl RunState {
         limits: JournalLimits,
         require_complete_overlay: bool,
     ) -> Result<(Self, crate::journal::JournalStats), crate::JournalError> {
-        let mut state = Self::default();
         let crate::journal::JournalScan { events, stats } =
             read_journal_values_through(path, through_seq, limits)?;
-        for event in &events {
-            let parsed = api::RunEvent::from_flat(event).map_err(|message| {
-                crate::JournalError::InvalidEvent(format!("invalid journal event: {message}"))
-            })?;
-            if through_seq.is_some_and(|limit| parsed.seq > limit) {
-                break;
-            }
-            state.apply(event)?;
-        }
-        if require_complete_overlay {
-            crate::journal::traces::overlay::complete(&state)?;
-        }
+        let mut state = Self::fold_events(&events, through_seq, require_complete_overlay)?;
         crate::journal::traces::TraceJournal::restore(&mut state, &events, path, limits);
         Ok((state, stats))
     }
 
     /// Folds already-read values with the same typed validation as [`Self::fold_journal`].
     pub fn fold_values(events: &[Value]) -> Result<Self, crate::JournalError> {
-        Self::fold_values_inner(events, true)
+        Self::fold_events(events, None, true)
     }
 
     /// Folds a pending service-admission snapshot so recovery can remove an
     /// incomplete child. It never authorizes execution or adoption.
     #[doc(hidden)]
     pub fn fold_admission_values(events: &[Value]) -> Result<Self, crate::JournalError> {
-        Self::fold_values_inner(events, false)
+        Self::fold_events(events, None, false)
     }
 
-    fn fold_values_inner(
+    /// Folds flat events in order into a fresh state, optionally stopping
+    /// after `through_seq`; journal and in-memory callers share this path.
+    fn fold_events(
         events: &[Value],
+        through_seq: Option<u64>,
         require_complete_overlay: bool,
     ) -> Result<Self, crate::JournalError> {
         let mut state = Self::default();
         for event in events {
-            api::RunEvent::from_flat(event).map_err(|message| {
+            let parsed = api::RunEvent::from_flat(event).map_err(|message| {
                 crate::JournalError::InvalidEvent(format!("invalid journal event: {message}"))
             })?;
+            if through_seq.is_some_and(|limit| parsed.seq > limit) {
+                break;
+            }
             state.apply(event)?;
         }
         if require_complete_overlay {
@@ -719,40 +719,29 @@ impl RunState {
                     ))
                 })
         };
-        self.budget.tokens_input = self
-            .budget
-            .tokens_input
-            .checked_add(counter("input")?)
-            .ok_or_else(|| {
-                crate::JournalError::InvalidEvent("input token count overflowed".into())
+        let add = |total: &mut u64, value: u64, label: &str| -> Result<(), crate::JournalError> {
+            *total = total.checked_add(value).ok_or_else(|| {
+                crate::JournalError::InvalidEvent(format!("{label} token count overflowed"))
             })?;
-        self.budget.tokens_output = self
-            .budget
-            .tokens_output
-            .checked_add(counter("output")?)
-            .ok_or_else(|| {
-                crate::JournalError::InvalidEvent("output token count overflowed".into())
-            })?;
-        self.budget.tokens_cached_input = self
-            .budget
-            .tokens_cached_input
-            .checked_add(counter("cached_input")?)
-            .ok_or_else(|| {
-                crate::JournalError::InvalidEvent("cached input token count overflowed".into())
-            })?;
-        self.budget.tokens_cache_creation_input = self
-            .budget
-            .tokens_cache_creation_input
-            .checked_add(if tokens.contains_key("cache_creation_input") {
-                counter("cache_creation_input")?
-            } else {
-                0
-            })
-            .ok_or_else(|| {
-                crate::JournalError::InvalidEvent(
-                    "cache creation input token count overflowed".into(),
-                )
-            })?;
+            Ok(())
+        };
+        add(&mut self.budget.tokens_input, counter("input")?, "input")?;
+        add(&mut self.budget.tokens_output, counter("output")?, "output")?;
+        add(
+            &mut self.budget.tokens_cached_input,
+            counter("cached_input")?,
+            "cached input",
+        )?;
+        let cache_creation = if tokens.contains_key("cache_creation_input") {
+            counter("cache_creation_input")?
+        } else {
+            0
+        };
+        add(
+            &mut self.budget.tokens_cache_creation_input,
+            cache_creation,
+            "cache creation input",
+        )?;
         Ok(())
     }
 
@@ -800,15 +789,16 @@ impl RunState {
         // except `effect_closed`: a late cleanup or recovery may still confirm an instance gone,
         // and `effect_unresolved`: a state-free diagnostic that reports an effect recovery could
         // not confirm stopped without changing the preserved terminal outcome.
-        if self.terminal.as_ref().is_some_and(|terminal| {
-            matches!(
-                terminal,
-                TerminalState::Succeeded | TerminalState::Failed | TerminalState::Canceled
+        if self.terminal.as_ref().is_some_and(TerminalState::is_final)
+            && !matches!(
+                kind,
+                "run_queued"
+                    | "run_started"
+                    | "run_resumed"
+                    | "effect_closed"
+                    | "effect_unresolved"
             )
-        }) && !matches!(
-            kind,
-            "run_queued" | "run_started" | "run_resumed" | "effect_closed" | "effect_unresolved"
-        ) {
+        {
             return Err(crate::JournalError::InvalidEvent(format!(
                 "final run cannot accept `{kind}`"
             )));
@@ -883,9 +873,7 @@ impl RunState {
             "effect_intent" => self.apply_effect_intent(event),
             "effect_closed" => self.apply_effect_closed(event),
             "effect_unresolved" => self.apply_effect_unresolved(),
-            kind if api::INTERNAL_RUN_EVENT_KINDS.contains(&kind) => {
-                // Internal diagnostics have no folded state unless an earlier arm consumes them.
-            }
+            // Known events without folded state, internal diagnostics included.
             _ => {}
         }
         if let Some(owner) = crate::journal::traces::trace_owner(event) {
@@ -897,7 +885,8 @@ impl RunState {
 
     /// Terminal reports retire only their owner's prompt, never a sibling's projection.
     fn retire_interaction(&mut self, path: &str) {
-        if let Some(retired) = self.pending_interactions.remove(&NodePath::root(path))
+        let owner = NodePath::root(path);
+        if let Some(retired) = self.pending_interactions.remove(&owner)
             && self
                 .pending
                 .as_ref()
@@ -905,7 +894,7 @@ impl RunState {
         {
             self.project_interaction();
         }
-        self.interaction_seqs.remove(&NodePath::root(path));
+        self.interaction_seqs.remove(&owner);
     }
 
     /// Requests and suspended reports install generations; observation only projects them.
@@ -967,6 +956,7 @@ impl RunState {
         let status = event.get("status").and_then(Value::as_str).ok_or_else(|| {
             crate::JournalError::InvalidEvent("step_finished status is required".into())
         })?;
+        let owner = NodePath::root(path);
         // Retain every revision for resume verification; absent lists default empty.
         let pins = |key: &str| -> Result<Vec<crate::FilePin>, crate::JournalError> {
             event
@@ -994,8 +984,8 @@ impl RunState {
         let suspended = matches!(status, "needs_user" | "needs_confirm");
         // A foreach suspension/failure does not settle its aborted iterations.
         // Only completion of the parent, or a later report by the exact owner, does.
-        self.unresolved_tasks.retain(|owner, fact| {
-            owner != path && !(succeeded && fact["node"].as_str() == Some(path))
+        self.unresolved_tasks.retain(|task_owner, fact| {
+            task_owner != path && !(succeeded && fact["node"].as_str() == Some(path))
         });
         if succeeded || suspended {
             self.apply_workspace_file_pins(&files);
@@ -1021,7 +1011,7 @@ impl RunState {
             }
             self.vars.set_step_outcome(path, "success", None);
             self.nodes
-                .insert(NodePath::root(path), NodeOutcome::Success { output, files });
+                .insert(owner.clone(), NodeOutcome::Success { output, files });
         } else if !suspended {
             self.budget.steps_failed =
                 self.budget.steps_failed.checked_add(1).ok_or_else(|| {
@@ -1032,10 +1022,10 @@ impl RunState {
             self.vars
                 .set_step_outcome(path, "failed", Some(serialized_reason));
             self.nodes
-                .insert(NodePath::root(path), NodeOutcome::Failed { reason });
+                .insert(owner.clone(), NodeOutcome::Failed { reason });
         }
         if !suspended {
-            self.checkpoints.remove(&NodePath::root(path));
+            self.checkpoints.remove(&owner);
             self.retire_interaction(path);
             self.record_node_execution(path)?;
         }
@@ -1094,10 +1084,12 @@ impl RunState {
     }
 }
 
+fn failure_detail_error(error: serde_json::Error) -> crate::JournalError {
+    crate::JournalError::InvalidEvent(format!("invalid structured failure detail: {error}"))
+}
+
 fn failure_value(reason: &FailureDetail) -> Result<Value, crate::JournalError> {
-    serde_json::to_value(reason).map_err(|error| {
-        crate::JournalError::InvalidEvent(format!("invalid structured failure detail: {error}"))
-    })
+    serde_json::to_value(reason).map_err(failure_detail_error)
 }
 
 fn failure_detail(
@@ -1108,9 +1100,7 @@ fn failure_detail(
     let Some(reason) = event.get("reason") else {
         return Ok(FailureDetail::new(default_code, default_message));
     };
-    serde_json::from_value(reason.clone()).map_err(|error| {
-        crate::JournalError::InvalidEvent(format!("invalid structured failure detail: {error}"))
-    })
+    serde_json::from_value(reason.clone()).map_err(failure_detail_error)
 }
 
 #[cfg(test)]
