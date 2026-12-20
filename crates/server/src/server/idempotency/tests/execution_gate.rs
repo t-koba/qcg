@@ -11,6 +11,8 @@ const KEY: &str = "execution-gate-test";
 // Bound hangs while allowing for process startup and recovery on loaded Windows runners.
 const CRASH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CHILD: &str = "server::idempotency::execution_gate_tests::gate_process";
+// Barrier and child-process waits: bound hangs without flaking on loaded runners.
+const PROCESS_WAIT: Duration = Duration::from_secs(20);
 
 struct Fixture(Utf8PathBuf);
 impl Drop for Fixture {
@@ -25,17 +27,26 @@ fn fixture_dir(prefix: &str) -> Fixture {
             .join(format!("{prefix}-{}", uuid::Uuid::now_v7())),
     )
 }
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PROCESS_WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct Process(Child);
 impl Process {
     fn success(&mut self) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                return status.success();
+        let mut status = None;
+        wait_until("child process", || match self.0.try_wait().unwrap() {
+            Some(exit) => {
+                status = Some(exit);
+                true
             }
-            assert!(Instant::now() < deadline, "child process timed out");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            None => false,
+        });
+        status.unwrap().success()
     }
 }
 impl Drop for Process {
@@ -55,15 +66,11 @@ fn spawn(runs: &Utf8PathBuf, mode: &str) -> Process {
     )
 }
 fn wait_file(runs: &Utf8PathBuf, name: &str) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !runs.join(name).exists() {
-        assert!(Instant::now() < deadline, "barrier timed out: {name}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_until(&format!("barrier: {name}"), || runs.join(name).exists());
 }
 async fn barrier(runs: &Utf8PathBuf, name: &str) {
     fs::write(runs.join(name), b"").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + PROCESS_WAIT;
     while !runs.join(format!("{name}-go")).exists() {
         assert!(Instant::now() < deadline, "child barrier timed out: {name}");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -101,14 +108,54 @@ async fn execution_lease(run_dir: &Utf8PathBuf) -> fs::File {
     }
 }
 
-fn pending_for(runs: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
+fn key_path(runs: &Utf8PathBuf, key: &str, suffix: &str) -> Utf8PathBuf {
     runs.join("idempotency").join(format!(
-        "{}.pending.json",
+        "{}{suffix}",
         hex::encode(Sha256::digest(key.as_bytes()))
     ))
 }
+fn pending_for(runs: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
+    key_path(runs, key, ".pending.json")
+}
 fn pending(runs: &Utf8PathBuf) -> Utf8PathBuf {
     pending_for(runs, KEY)
+}
+fn ready_for(runs: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
+    key_path(runs, key, ".json")
+}
+
+fn ready_record(runs: &Utf8PathBuf, key: &str) -> Option<durable::DurableIdempotencyRecord> {
+    durable::load_durable_ready_result(runs, key, policy::IDEMPOTENCY_TTL).unwrap()
+}
+
+fn durable_record(
+    key: &str,
+    digest: &str,
+    run_id: &str,
+    publication_id: &str,
+) -> durable::DurableIdempotencyRecord {
+    durable::DurableIdempotencyRecord {
+        binding: None,
+        key: key.into(),
+        digest: digest.into(),
+        run_id: run_id.into(),
+        generation: 1,
+        created_at_unix: durable::now_unix().unwrap(),
+        publication_id: publication_id.into(),
+    }
+}
+
+/// Take the metadata lock that guards Ready publication and expiry.
+fn idempotency_metadata_lock(runs: &Utf8PathBuf) -> fs::File {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(runs.join("idempotency/.idempotency.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
 }
 fn age_claim_for(runs: &Utf8PathBuf, key: &str) -> Vec<u8> {
     // Controlled clock seam, never a product mutation: only the timestamp changes.
@@ -157,6 +204,46 @@ fn shared_state(runs: &Utf8PathBuf) -> Arc<crate::server::config::AppState> {
     state_with(shared_service(runs), runs)
 }
 
+async fn wait_snapshot(
+    service: &service::LocalService,
+    id: &str,
+    timeout: Duration,
+    what: &str,
+    mut done: impl FnMut(&api::RunSnapshot) -> bool,
+) -> api::RunSnapshot {
+    let mut last = None;
+    tokio::time::timeout(timeout, async {
+        loop {
+            let snapshot = service.snapshot(id.to_owned()).await.unwrap();
+            if done(&snapshot) {
+                return snapshot;
+            }
+            last = Some((snapshot.state, snapshot.seq));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("run {id} did not reach {what}; last status: {last:?}"))
+}
+
+async fn wait_for_status(service: &service::LocalService, id: &str, status: api::RunStatus) {
+    wait_snapshot(
+        service,
+        id,
+        Duration::from_secs(10),
+        &format!("{status:?}"),
+        |snapshot| snapshot.state == status,
+    )
+    .await;
+}
+
+async fn wait_terminal(service: &service::LocalService, id: &str, timeout: Duration) {
+    wait_snapshot(service, id, timeout, "a terminal state", |snapshot| {
+        snapshot.state.is_terminal()
+    })
+    .await;
+}
+
 async fn start_run(service: &service::LocalService, generator_id: &str) -> String {
     service
         .start_run(api::StartRun {
@@ -165,6 +252,14 @@ async fn start_run(service: &service::LocalService, generator_id: &str) -> Strin
         })
         .await
         .unwrap()
+}
+
+fn generator_for(scope: &str) -> &'static str {
+    if scope == "answer" {
+        "ask-user"
+    } else {
+        "side-effect-confirm"
+    }
 }
 
 fn idempotency_headers(key: &str) -> HeaderMap {
@@ -213,6 +308,58 @@ fn interaction_body(scope: &str, interaction: &str, deny: bool) -> Vec<u8> {
         serde_json::to_vec(&confirm_decision(deny)).unwrap()
     });
     body
+}
+
+async fn accept_interaction(
+    service: &service::LocalService,
+    scope: &str,
+    id: &str,
+    interaction: &str,
+    denied: bool,
+) -> Result<(), api::ApiError> {
+    if scope == "answer" {
+        service
+            .answer(id.to_owned(), interaction.to_owned(), answer_payload())
+            .await
+    } else {
+        service
+            .confirm(
+                id.to_owned(),
+                interaction.to_owned(),
+                confirm_decision(denied),
+            )
+            .await
+    }
+}
+
+/// Wait until the run publishes the interaction a `scope` mutation targets.
+async fn wait_interaction(
+    service: &service::LocalService,
+    id: &str,
+    scope: &str,
+    timeout: Duration,
+) -> String {
+    let snapshot = wait_snapshot(
+        service,
+        id,
+        timeout,
+        &format!("the {scope} interaction"),
+        |snapshot| {
+            assert!(
+                !snapshot.state.is_terminal(),
+                "run {id} reached terminal state {:?} before the {scope} interaction",
+                snapshot.state
+            );
+            (scope == "answer" && snapshot.state == api::RunStatus::Waiting)
+                || (scope == "confirm" && snapshot.state == api::RunStatus::Confirming)
+        },
+    )
+    .await;
+    if scope == "answer" {
+        snapshot.question.unwrap().id
+    } else {
+        snapshot.confirm.unwrap().id
+    }
 }
 
 #[tokio::test]
@@ -370,12 +517,7 @@ async fn gate_process() {
                 let runs = &runs;
                 async move {
                     assert_eq!(context.reserved_run_id.as_ref(), Some(id));
-                    if scope == "answer" {
-                        state
-                            .service
-                            .answer(id.clone(), interaction, answer_payload())
-                            .await?;
-                    } else if let Some(prefix @ 0..=1) = denial_prefix {
+                    if let Some(prefix @ 0..=1) = denial_prefix {
                         // Materialize the exact durable service prefix at a
                         // deterministic crash boundary, inside a real Pending
                         // operation/gate. No timing race or power-loss claim.
@@ -415,14 +557,14 @@ async fn gate_process() {
                         )
                         .unwrap();
                     } else {
-                        state
-                            .service
-                            .confirm(
-                                id.clone(),
-                                interaction,
-                                confirm_decision(denial_prefix.is_some()),
-                            )
-                            .await?;
+                        accept_interaction(
+                            &state.service,
+                            scope,
+                            id,
+                            &interaction,
+                            denial_prefix.is_some(),
+                        )
+                        .await?;
                     }
                     // The journal append has completed, but Ready cannot be stored
                     // until this closure returns. The parent holds execution.lock.
@@ -630,9 +772,7 @@ fn expired_owner_is_fenced_before_and_after_service_acceptance() {
     }
     assert!(owner.success());
     assert!(retry.success());
-    let ready = durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-        .unwrap()
-        .unwrap();
+    let ready = ready_record(runs, KEY).unwrap();
     assert_eq!(
         ready.run_id,
         fs::read_to_string(runs.join("accepted-run")).unwrap()
@@ -736,24 +876,9 @@ async fn live_conflict_is_reported_without_waiting_for_the_gate() {
 async fn cancel_process_crash_before_ready_reuses_mailbox_identity() {
     let fixture = fixture_dir("qcg-cancel-crash");
     let runs = &fixture.0;
-    let generators =
-        Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
-    let owner = service::LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        policy::DEFAULT_MAX_TRACKED_RUNS,
-        service::RunStoreMode::SharedFilesystem,
-        service::ServiceDeploymentPolicy::default(),
-    )
-    .unwrap();
+    let owner = shared_service(runs);
     let id = start_run(&owner, "ask-user").await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while owner.snapshot(id.clone()).await.unwrap().state != api::RunStatus::Waiting {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_status(&owner, &id, api::RunStatus::Waiting).await;
     let run_dir = owner.run_dir_for(&id).await.unwrap();
     let lease = execution_lease(&run_dir).await;
     fs::write(runs.join("cancel-target"), &id).unwrap();
@@ -781,11 +906,7 @@ async fn cancel_process_crash_before_ready_reuses_mailbox_identity() {
         "successful settlement consumes the accepted mailbox"
     );
     assert!(!pending(runs).exists());
-    assert!(
-        durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .is_some()
-    );
+    assert!(ready_record(runs, KEY).is_some());
     owner
         .cancel_with_operation_id(id.clone(), operation.clone())
         .await
@@ -794,16 +915,15 @@ async fn cancel_process_crash_before_ready_reuses_mailbox_identity() {
         .cancel_with_operation_id(id.clone(), operation.clone())
         .await
         .unwrap();
-    let journal = fs::read_to_string(run_dir.join("meta/journal.jsonl")).unwrap();
-    let accepted: Vec<serde_json::Value> = journal
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .filter(|event: &serde_json::Value| event["t"] == "user_cancel_requested")
+    let events = journal_events(&run_dir.join("meta/journal.jsonl"));
+    let accepted: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|event| event["t"] == "user_cancel_requested")
         .collect();
     assert_eq!(
         accepted.len(),
         1,
-        "one logical cancel must journal once: {journal}"
+        "one logical cancel must journal once: {events:?}"
     );
     assert_eq!(accepted[0]["operation_id"], operation);
     assert!(
@@ -823,11 +943,7 @@ async fn direct_and_unkeyed_cancel_keep_fresh_operation_ids() {
     .unwrap();
     let state = state_with(service, &fixture.0);
     let id = start_run(&state.service, "ask-user").await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while state.service.snapshot(id.clone()).await.unwrap().state != api::RunStatus::Waiting {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_status(&state.service, &id, api::RunStatus::Waiting).await;
     let run_dir = state.service.run_dir_for(&id).await.unwrap();
     let lease = execution_lease(&run_dir).await;
     for _ in 0..2 {
@@ -879,44 +995,8 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
     let fixture = fixture_dir(&format!("qcg-{scope}-abort"));
     let runs = fixture.0.clone();
     let state = shared_state(&runs);
-    let id = state
-        .service
-        .start_run(api::StartRun {
-            generator_id: if scope == "answer" {
-                "ask-user"
-            } else {
-                "side-effect-confirm"
-            }
-            .into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let mut last_snapshot = None;
-    let interaction = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let snapshot = state.service.snapshot(id.clone()).await.unwrap();
-            let status = snapshot.state;
-            last_snapshot = Some((status, snapshot.seq));
-            if scope == "answer" && status == api::RunStatus::Waiting {
-                break snapshot.question.unwrap().id;
-            }
-            if scope == "confirm" && status == api::RunStatus::Confirming {
-                break snapshot.confirm.unwrap().id;
-            }
-            assert!(
-                !status.is_terminal(),
-                "run {id} reached terminal state {status:?} before the {scope} interaction"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "run {id} did not reach the {scope} interaction within 30 seconds; last status: {last_snapshot:?}"
-        )
-    });
+    let id = start_run(&state.service, generator_for(scope)).await;
+    let interaction = wait_interaction(&state.service, &id, scope, Duration::from_secs(30)).await;
     let key = format!("{scope}-abort-after-acceptance");
     let headers = idempotency_headers(&key);
     let body = interaction_body(scope, &interaction, scope == "confirm");
@@ -945,17 +1025,7 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
                 let scope = &owner_scope;
                 async move {
                     assert_eq!(context.reserved_run_id.as_ref(), Some(id));
-                    if scope == "answer" {
-                        state
-                            .service
-                            .answer(id.clone(), interaction.clone(), answer_payload())
-                            .await?;
-                    } else {
-                        state
-                            .service
-                            .confirm(id.clone(), interaction.clone(), confirm_decision(true))
-                            .await?;
-                    }
+                    accept_interaction(&state.service, scope, id, interaction, true).await?;
                     accepted.send(()).unwrap();
                     let _ = resume_rx.await;
                     Ok(id.clone())
@@ -968,9 +1038,7 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
     let pending_path = pending_for(&runs, &key);
     let original = fs::read(&pending_path).expect("accepted request should retain Pending");
     assert!(
-        durable::load_durable_ready_result(&runs, &key, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .is_none(),
+        ready_record(&runs, &key).is_none(),
         "the request is paused before Ready publication"
     );
     request.abort();
@@ -1006,17 +1074,7 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
             let interaction = &interaction;
             async move {
                 assert_eq!(context.reserved_run_id.as_ref(), Some(id));
-                if scope == "answer" {
-                    state
-                        .service
-                        .answer(id.clone(), interaction.clone(), answer_payload())
-                        .await?;
-                } else {
-                    state
-                        .service
-                        .confirm(id.clone(), interaction.clone(), confirm_decision(true))
-                        .await?;
-                }
+                accept_interaction(&state.service, scope, id, interaction, true).await?;
                 Ok(id.clone())
             }
         },
@@ -1024,9 +1082,7 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
     .await
     .unwrap();
     assert_eq!(retry.status(), axum::http::StatusCode::OK);
-    let ready = durable::load_durable_ready_result(&runs, &key, policy::IDEMPOTENCY_TTL)
-        .unwrap()
-        .unwrap();
+    let ready = ready_record(&runs, &key).unwrap();
     assert_eq!(ready.run_id, id);
     let journal = runs.join(&ready.run_id).join("meta/journal.jsonl");
     let events = journal_events(&journal);
@@ -1049,17 +1105,8 @@ async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes
     let runs = fixture.0.clone();
     let state = shared_state(&runs);
     let id = start_run(&state.service, "side-effect-confirm").await;
-    let interaction = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let snapshot = state.service.snapshot(id.clone()).await.unwrap();
-            if snapshot.state == api::RunStatus::Confirming {
-                break snapshot.confirm.unwrap().id;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let interaction =
+        wait_interaction(&state.service, &id, "confirm", Duration::from_secs(10)).await;
     let key = "denial-settlement-abort";
     let headers = idempotency_headers(key);
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -1093,17 +1140,9 @@ async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes
 
     let pending_path = pending_for(&runs, key);
     let pending = fs::read(&pending_path).expect("accepted denial must retain Pending");
-    assert!(
-        durable::load_durable_ready_result(&runs, key, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .is_none()
-    );
+    assert!(ready_record(&runs, key).is_none());
     let run_dir = state.service.run_dir_for(&id).await.unwrap();
-    let accepted = fs::read_to_string(run_dir.join("meta/journal.jsonl")).unwrap();
-    let events: Vec<serde_json::Value> = accepted
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = journal_events(&run_dir.join("meta/journal.jsonl"));
     assert_eq!(
         count_events(&events, |event| event["t"] == "user_confirmed"),
         1
@@ -1116,11 +1155,7 @@ async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     assert_eq!(fs::read(&pending_path).unwrap(), pending);
-    assert!(
-        durable::load_durable_ready_result(&runs, key, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .is_none()
-    );
+    assert!(ready_record(&runs, key).is_none());
     assert!(
         ExecutionGate::try_acquire(&runs, key).unwrap().is_none(),
         "the detached settlement writer must retain the keyed gate"
@@ -1152,18 +1187,8 @@ async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes
     .expect("same-key retry should settle promptly after the detached writer exits")
     .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
-    assert_eq!(
-        durable::load_durable_ready_result(&runs, key, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .unwrap()
-            .run_id,
-        id
-    );
-    let events: Vec<serde_json::Value> = fs::read_to_string(run_dir.join("meta/journal.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    assert_eq!(ready_record(&runs, key).unwrap().run_id, id);
+    let events = journal_events(&run_dir.join("meta/journal.jsonl"));
     assert_eq!(
         count_events(&events, |event| event["t"] == "user_confirmed"),
         1
@@ -1210,32 +1235,8 @@ async fn interaction_process_crash_with_lease(
     let fixture = fixture_dir(&format!("qcg-{scope}-crash"));
     let runs = &fixture.0;
     let owner = shared_service(runs);
-    let id = owner
-        .start_run(api::StartRun {
-            generator_id: if scope == "answer" {
-                "ask-user"
-            } else {
-                "side-effect-confirm"
-            }
-            .into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let interaction = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let snapshot = owner.snapshot(id.clone()).await.unwrap();
-            if scope == "answer" && snapshot.state == api::RunStatus::Waiting {
-                break snapshot.question.unwrap().id;
-            }
-            if scope == "confirm" && snapshot.state == api::RunStatus::Confirming {
-                break snapshot.confirm.unwrap().id;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let id = start_run(&owner, generator_for(scope)).await;
+    let interaction = wait_interaction(&owner, &id, scope, Duration::from_secs(10)).await;
     let run_dir = owner.run_dir_for(&id).await.unwrap();
     // Waiting/Confirming is published before the old engine task necessarily
     // drops its execution lease. Prove the handoff before the peer starts;
@@ -1255,18 +1256,14 @@ async fn interaction_process_crash_with_lease(
     )
     .unwrap();
     let accepted_events = || {
-        fs::read_to_string(run_dir.join("meta/journal.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|event| {
-                event["t"]
-                    == if scope == "answer" {
-                        "user_answered"
-                    } else {
-                        "user_confirmed"
-                    }
-            })
+        let accepted = if scope == "answer" {
+            "user_answered"
+        } else {
+            "user_confirmed"
+        };
+        journal_events(&run_dir.join("meta/journal.jsonl"))
+            .into_iter()
+            .filter(|event| event["t"] == accepted)
             .collect::<Vec<_>>()
     };
     let mode = denial_prefix.map_or_else(
@@ -1287,11 +1284,7 @@ async fn interaction_process_crash_with_lease(
             None
         )
     );
-    assert!(
-        durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .is_none()
-    );
+    assert!(ready_record(runs, KEY).is_none());
     let accepted = accepted_events();
     assert_eq!(accepted.len(), 1);
     if scope == "answer" {
@@ -1323,9 +1316,7 @@ async fn interaction_process_crash_with_lease(
         .await
         .expect("accepted operation must finish before the request process is killed");
         assert!(
-            durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-                .unwrap()
-                .is_none(),
+            ready_record(runs, KEY).is_none(),
             "terminal run must still have no Ready while the request is blocked"
         );
     }
@@ -1337,11 +1328,7 @@ async fn interaction_process_crash_with_lease(
         "process death must preserve Pending"
     );
     assert_eq!(accepted_events(), accepted);
-    assert!(
-        durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .is_none()
-    );
+    assert!(ready_record(runs, KEY).is_none());
     // Controlled lease-expiry seam from the stable-key claim tests: only
     // created_at changes, not the digest, target, owner or reserved run.
     age_claim(runs);
@@ -1379,11 +1366,7 @@ async fn interaction_process_crash_with_lease(
             aged_pending,
             "service recovery must retain Pending until Ready commits"
         );
-        assert!(
-            durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-                .unwrap()
-                .is_none()
-        );
+        assert!(ready_record(runs, KEY).is_none());
     }
     let headers = idempotency_headers(KEY);
     let response = tokio::time::timeout(CRASH_REQUEST_TIMEOUT, async {
@@ -1510,9 +1493,7 @@ async fn interaction_process_crash_with_lease(
         assert_eq!(fs::read(&journal).unwrap(), settled);
     }
     assert!(!pending(runs).exists());
-    let ready = durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-        .unwrap()
-        .unwrap();
+    let ready = ready_record(runs, KEY).unwrap();
     assert_eq!(ready.run_id, id);
     assert_eq!(ready.digest, claim["digest"].as_str().unwrap());
     assert_eq!(
@@ -1567,19 +1548,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
         )
     } else {
         let source = owner.start_run(request).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !owner
-                .snapshot(source.clone())
-                .await
-                .unwrap()
-                .state
-                .is_terminal()
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_terminal(&owner, &source, Duration::from_secs(10)).await;
         let journal = fs::read_to_string(
             owner
                 .run_dir_for(&source)
@@ -1636,11 +1605,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
     );
     assert_eq!(claim["digest"], digest);
     let admissions = || {
-        let journal = fs::read_to_string(runs.join(&reserved).join("meta/journal.jsonl")).unwrap();
-        let events: Vec<serde_json::Value> = journal
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let events = journal_events(&runs.join(&reserved).join("meta/journal.jsonl"));
         // A fork copies source history. Count only its own admission, after
         // the fork marker, not the source's queued/started events.
         let first = if scope == "fork_run" {
@@ -1675,11 +1640,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
             "reserved run is not admitted"
         );
     }
-    assert!(
-        durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .is_none()
-    );
+    assert!(ready_record(runs, KEY).is_none());
     // No retry or concurrent claim read runs during this timestamp-only seam.
     // Age is not authority to steal the still-busy execution gate.
     assert_eq!(age_claim(runs), original);
@@ -1706,11 +1667,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
     } else {
         assert!(!runs.join(&reserved).exists());
     }
-    assert!(
-        durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .is_none()
-    );
+    assert!(ready_record(runs, KEY).is_none());
     let state = shared_state(runs);
     let before = state.service.list_run_items().await.unwrap();
     if accepted {
@@ -1775,9 +1732,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
         .unwrap();
         assert_eq!(snapshot.run_id, reserved);
         // Check the committed Ready mapping before checking Pending retirement.
-        let ready = durable::load_durable_ready_result(runs, KEY, policy::IDEMPOTENCY_TTL)
-            .unwrap()
-            .unwrap();
+        let ready = ready_record(runs, KEY).unwrap();
         assert_eq!(ready.run_id, reserved);
         assert_eq!(ready.digest, digest);
         assert!(ready.generation > claim["generation"].as_u64().unwrap());
@@ -1857,24 +1812,8 @@ async fn initial_and_replay_snapshot_admission_survive_physical_ready_expiry() {
         let key = format!("{KEY}-{replay}");
         let headers = idempotency_headers(&key);
         let id = start_run(&state.service, "hello-template").await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !state
-                .service
-                .snapshot(id.clone())
-                .await
-                .unwrap()
-                .state
-                .is_terminal()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let ready = runs.join("idempotency").join(format!(
-            "{}.json",
-            hex::encode(Sha256::digest(key.as_bytes()))
-        ));
+        wait_terminal(&state.service, &id, Duration::from_secs(10)).await;
+        let ready = ready_for(runs, &key);
         if replay {
             drop(
                 crate::server::run_detail::cancel_run(
@@ -1910,12 +1849,7 @@ async fn initial_and_replay_snapshot_admission_survive_physical_ready_expiry() {
             "Ready must be committed before snapshot materialization"
         );
         // Controlled expiry-worker seam, under its actual metadata lock.
-        let metadata = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(runs.join("idempotency/.idempotency.lock"))
-            .unwrap();
-        metadata.lock().unwrap();
+        let metadata = idempotency_metadata_lock(runs);
         fs::remove_file(&ready).unwrap();
         metadata.unlock().unwrap();
         {
@@ -1953,15 +1887,8 @@ async fn stale_ready_is_revalidated_after_admission_wait() {
     let id = start_run(&state.service, "hello-template").await;
     let admission = state.service.lock_idempotency_snapshot(&id).await.unwrap();
     // No canonical Ready exists: a stale cached/observed identity cannot serve.
-    let record = durable::DurableIdempotencyRecord {
-        binding: None,
-        key: KEY.into(),
-        digest: "d".into(),
-        run_id: id,
-        generation: 1,
-        created_at_unix: durable::now_unix().unwrap(),
-        publication_id: uuid::Uuid::now_v7().to_string(),
-    };
+    let publication = uuid::Uuid::now_v7().to_string();
+    let record = durable_record(KEY, "d", &id, &publication);
     let request = {
         let state = state.clone();
         tokio::spawn(async move { replay_ready(&state, record, false, "d").await })
@@ -1990,14 +1917,7 @@ async fn mutation_claim_fails_fast_during_maintenance_and_rechecks_deleted_targe
     let gate = ExecutionGate::try_acquire(runs, KEY).unwrap().unwrap();
     let maintenance = service::try_lock_store_maintenance(runs).unwrap().unwrap();
     // Holding metadata too proves the busy path never waits on it under the shard.
-    let metadata = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(runs.join("idempotency/.idempotency.lock"))
-        .unwrap();
-    metadata.lock().unwrap();
+    let metadata = idempotency_metadata_lock(runs);
     let claim = || {
         durable::claim_durable_pending_for_target_gated(
             &gate,
@@ -2026,15 +1946,12 @@ async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
     let fixture = fixture_dir("qcg-ready-loss");
     let runs = &fixture.0;
     let state = shared_state(runs);
-    let record = durable::DurableIdempotencyRecord {
-        binding: None,
-        key: KEY.into(),
-        digest: request_digest("cancel_run", "target", b"", None),
-        run_id: "target".into(),
-        generation: 1,
-        created_at_unix: durable::now_unix().unwrap(),
-        publication_id: "publication".into(),
-    };
+    let record = durable_record(
+        KEY,
+        &request_digest("cancel_run", "target", b"", None),
+        "target",
+        "publication",
+    );
     let headers = idempotency_headers(KEY);
     state
         .idempotency
@@ -2070,10 +1987,7 @@ async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
             .unwrap()
             .is_none()
     );
-    let ready = runs.join("idempotency").join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(KEY.as_bytes()))
-    ));
+    let ready = ready_for(runs, KEY);
     fs::create_dir_all(ready.parent().unwrap()).unwrap();
     // An actually different canonical publication permits re-admission, even
     // when the replacement is already expired under this peer's frozen TTL.
