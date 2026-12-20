@@ -123,17 +123,16 @@ pub(crate) fn resolve_write_bounds(
     match std::fs::symlink_metadata(&identity_path) {
         Ok(_) => ReadStore::resolve_bounds(run_dir),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Without an identity sidecar only an absent or empty journal may
+            // derive bounds from the manifest; any other journal refuses.
             let journal_path = metadata_dir.join("journal.jsonl");
             match std::fs::symlink_metadata(&journal_path) {
-                Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 0 => Ok(
-                    engine::RunReadBounds::from_manifest_with_operational_limits(manifest, limits)?,
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(
-                    engine::RunReadBounds::from_manifest_with_operational_limits(manifest, limits)?,
-                ),
-                Ok(_) => Err(ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into())),
-                Err(error) => Err(ServiceError::Io(error)),
+                Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 0 => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err(ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into())),
+                Err(error) => return Err(ServiceError::Io(error)),
             }
+            Ok(engine::RunReadBounds::from_manifest_with_operational_limits(manifest, limits)?)
         }
         Err(error) => Err(ServiceError::Io(error)),
     }
@@ -278,12 +277,18 @@ pub(crate) fn is_direct_run(run_dir: &Utf8Path, state: &engine::RunState) -> boo
         })
 }
 
-pub(crate) fn is_regular_directory(path: &Utf8Path) -> Result<bool, ServiceError> {
+/// No-follow file-type probe shared by the regular directory/file
+/// predicates: a missing path is `None`; any other probe failure surfaces.
+fn plain_file_type(path: &Utf8Path) -> Result<Option<std::fs::FileType>, ServiceError> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.file_type().is_dir()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(ServiceError::Io(error)),
     }
+}
+
+pub(crate) fn is_regular_directory(path: &Utf8Path) -> Result<bool, ServiceError> {
+    Ok(plain_file_type(path)?.is_some_and(|file_type| file_type.is_dir()))
 }
 
 /// Refuses a symbolic link at `path`; a missing path passes only when `missing_ok`.
@@ -301,11 +306,7 @@ pub(crate) fn refuse_symlink(
 }
 
 pub(crate) fn is_regular_file(path: &Utf8Path) -> Result<bool, ServiceError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.file_type().is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(ServiceError::Io(error)),
-    }
+    Ok(plain_file_type(path)?.is_some_and(|file_type| file_type.is_file()))
 }
 
 fn remove_run_dir_all(run_dir: &Utf8Path) -> std::io::Result<()> {
@@ -413,7 +414,6 @@ pub(crate) fn journal_is_empty(path: &Utf8Path) -> std::io::Result<bool> {
 fn wipe_incomplete_run_dir(
     run_dir: &Utf8Path,
 ) -> Result<Vec<api::RunDiagnosticCause>, ServiceError> {
-    use crate::summaries::run_meta_dir;
     let binding = engine::host_cgroup::binding_path(&run_meta_dir(run_dir));
     match std::fs::symlink_metadata(&binding) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -573,22 +573,9 @@ pub(crate) fn try_remove_empty_dir(
     let site: &'static str = if is_meta { "meta" } else { "run" };
     #[cfg(test)]
     if let Some(kind) = tests::take_cleanup_remove_failure(run_dir, is_meta) {
-        if let Some(cause) = cleanup_remove_cause(is_meta, kind) {
-            let os_code: Option<i32> = None;
-            tracing::warn!(
-                diagnostic_code = cleanup_remove_diagnostic_code(cause),
-                operation = "admission_cleanup_remove_empty_dir",
-                site = site,
-                path = %policy::sanitize_diagnostic_value(path.as_str()),
-                run_dir = %policy::sanitize_diagnostic_value(run_dir.as_str()),
-                cause = "injected",
-                failure_kind = ?kind,
-                os_code = ?os_code,
-                "incomplete wipe left an empty directory"
-            );
-            return Some(cause);
-        }
-        return None;
+        let cause = cleanup_remove_cause(is_meta, kind)?;
+        warn_empty_dir_removal(cause, site, path, run_dir, "injected", kind, None);
+        return Some(cause);
     }
     match std::fs::remove_dir(path.as_std_path()) {
         Ok(()) => None,
@@ -596,24 +583,36 @@ pub(crate) fn try_remove_empty_dir(
         Err(error) => {
             let kind = error.kind();
             let os_code = error.raw_os_error();
-            if let Some(cause) = cleanup_remove_cause(is_meta, kind) {
-                tracing::warn!(
-                    diagnostic_code = cleanup_remove_diagnostic_code(cause),
-                    operation = "admission_cleanup_remove_empty_dir",
-                    site = site,
-                    path = %policy::sanitize_diagnostic_value(path.as_str()),
-                    run_dir = %policy::sanitize_diagnostic_value(run_dir.as_str()),
-                    cause = %error,
-                    failure_kind = ?kind,
-                    os_code = ?os_code,
-                    "incomplete wipe left an empty directory"
-                );
-                Some(cause)
-            } else {
-                None
-            }
+            let cause = cleanup_remove_cause(is_meta, kind)?;
+            warn_empty_dir_removal(cause, site, path, run_dir, &error, kind, os_code);
+            Some(cause)
         }
     }
+}
+
+/// One owner for the wipe-site warning shape: stable code, site, sanitized
+/// paths and typed OS cause are recorded identically for injected and real
+/// removal failures.
+fn warn_empty_dir_removal(
+    cause: api::RunDiagnosticCause,
+    site: &'static str,
+    path: &Utf8Path,
+    run_dir: &Utf8Path,
+    cause_detail: impl std::fmt::Display,
+    kind: std::io::ErrorKind,
+    os_code: Option<i32>,
+) {
+    tracing::warn!(
+        diagnostic_code = cleanup_remove_diagnostic_code(cause),
+        operation = "admission_cleanup_remove_empty_dir",
+        site = site,
+        path = %policy::sanitize_diagnostic_value(path.as_str()),
+        run_dir = %policy::sanitize_diagnostic_value(run_dir.as_str()),
+        cause = %cause_detail,
+        failure_kind = ?kind,
+        os_code = ?os_code,
+        "incomplete wipe left an empty directory"
+    );
 }
 
 /// Reusable admission snapshot: events, seed/queue inputs and one state fold.
@@ -886,13 +885,18 @@ pub(crate) fn lock_direct_run(metadata_dir: &Utf8Path) -> Result<RunExecutionLoc
     })
 }
 
-pub fn direct_run_meta_dir(workspace: &Utf8Path) -> Utf8PathBuf {
-    let run_id = direct_run_id(workspace);
+/// The run store a workspace writes beside itself; an empty parent resolves
+/// to the current directory.
+fn workspace_runs_dir(workspace: &Utf8Path) -> Utf8PathBuf {
     workspace
         .parent()
         .unwrap_or_else(|| Utf8Path::new("."))
         .join(".data/runs")
-        .join(&run_id)
+}
+
+pub fn direct_run_meta_dir(workspace: &Utf8Path) -> Utf8PathBuf {
+    workspace_runs_dir(workspace)
+        .join(direct_run_id(workspace))
         .join("meta")
 }
 
@@ -905,10 +909,7 @@ pub(crate) fn warn_if_shared_runs_dir_owned(
     workspace: &Utf8Path,
     service_runs_dir: &Utf8Path,
 ) -> bool {
-    let runs_dir = workspace
-        .parent()
-        .unwrap_or_else(|| Utf8Path::new("."))
-        .join(".data/runs");
+    let runs_dir = workspace_runs_dir(workspace);
     if same_existing_directory(&runs_dir, service_runs_dir) {
         return false;
     }

@@ -34,13 +34,18 @@ const CANCEL_TMP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 /// Pin the mailbox inode with O_DIRECTORY | O_NOFOLLOW; staging and Linux
 /// publication use directory-relative names to resist pathname swaps.
 #[cfg(unix)]
-pub(super) fn open_control_dir_pinned(dir: &Utf8Path) -> Result<File, ServiceError> {
-    create_directory_if_missing(dir)?;
+fn open_pinned_dir(dir: &Utf8Path) -> Result<File, ServiceError> {
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(dir)
         .map_err(ServiceError::Io)
+}
+
+#[cfg(unix)]
+pub(super) fn open_control_dir_pinned(dir: &Utf8Path) -> Result<File, ServiceError> {
+    create_directory_if_missing(dir)?;
+    open_pinned_dir(dir)
 }
 
 /// Create an owner-only, no-follow temp relative to the pin; EEXIST retries.
@@ -94,6 +99,66 @@ fn cancel_cleanup_cause(cleanup: &std::io::Error) -> String {
     }
 }
 
+/// One owner for the staging-temp cleanup warning shape shared by every
+/// publish path: the sanitized object, safe cause and typed failure
+/// kind/code are recorded identically; a site only names its code,
+/// operation, trigger and message.
+fn warn_temp_cleanup_failed(
+    temporary: &Utf8Path,
+    cleanup: &std::io::Error,
+    diagnostic_code: &'static str,
+    operation: &'static str,
+    trigger: &'static str,
+    message: &'static str,
+) {
+    let cause = cancel_cleanup_cause(cleanup);
+    let failure_kind = cleanup.kind();
+    let os_code = cleanup.raw_os_error();
+    tracing::warn!(
+        diagnostic_code,
+        operation,
+        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+        cause = %cause,
+        trigger,
+        failure_kind = ?failure_kind,
+        os_code = ?os_code,
+        "{}",
+        message
+    );
+}
+
+/// One owner for the unpublished-temp cleanup warning shared by the Unix and
+/// portable removal primitives.
+fn warn_unpublished_temp_cleanup(temporary: &Utf8Path, cleanup: &std::io::Error) {
+    let failure_kind = cleanup.kind();
+    let os_code = cleanup.raw_os_error();
+    tracing::warn!(
+        diagnostic_code = "cancel_control_temp_cleanup_failed",
+        operation = "cancel_cleanup_unpublished_temp",
+        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
+        cause = %cleanup,
+        failure_kind = ?failure_kind,
+        os_code = ?os_code,
+        "failed to clean unpublished cancel temp"
+    );
+}
+
+/// Reclaims a staging temp after a refused publication; cleanup failure warns
+/// without replacing the typed collision.
+#[cfg(not(target_os = "linux"))]
+fn remove_staging_after_refusal(temporary: &Utf8Path) {
+    if let Err(cleanup) = std::fs::remove_file(temporary) {
+        warn_temp_cleanup_failed(
+            temporary,
+            &cleanup,
+            "cancel_control_staging_cleanup_failed",
+            "cancel_publish_staging_cleanup",
+            "overwrite_refused",
+            "failed to clean cancel staging after overwrite refusal",
+        );
+    }
+}
+
 /// Best-effort staging-temp reclaim for the Linux `publish_cancel_control`:
 /// unlinks `tmp_name` relative to the pinned directory. An `ENOENT` (already
 /// reclaimed, e.g. by the concurrent reaper) is silent success, matching
@@ -113,18 +178,13 @@ fn cleanup_cancel_staging_at(
     if let Err(cleanup) = remove_cancel_temp_at(dir_fd, tmp_name)
         && cleanup.kind() != std::io::ErrorKind::NotFound
     {
-        let cause = cancel_cleanup_cause(&cleanup);
-        let failure_kind = cleanup.kind();
-        let os_code = cleanup.raw_os_error();
-        tracing::warn!(
-            diagnostic_code = "cancel_control_staging_cleanup_failed",
-            operation = "cancel_publish_staging_cleanup",
-            object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-            cause = %cause,
-            trigger = trigger,
-            failure_kind = ?failure_kind,
-            os_code = ?os_code,
-            "failed to clean cancel staging temp"
+        warn_temp_cleanup_failed(
+            temporary,
+            &cleanup,
+            "cancel_control_staging_cleanup_failed",
+            "cancel_publish_staging_cleanup",
+            trigger,
+            "failed to clean cancel staging temp",
         );
     }
 }
@@ -138,18 +198,13 @@ fn cleanup_cancel_staging(temporary: &Utf8Path, trigger: &'static str) {
     if let Err(cleanup) = std::fs::remove_file(temporary)
         && cleanup.kind() != std::io::ErrorKind::NotFound
     {
-        let cause = cancel_cleanup_cause(&cleanup);
-        let failure_kind = cleanup.kind();
-        let os_code = cleanup.raw_os_error();
-        tracing::warn!(
-            diagnostic_code = "cancel_control_staging_cleanup_failed",
-            operation = "cancel_publish_staging_cleanup",
-            object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-            cause = %cause,
-            trigger = trigger,
-            failure_kind = ?failure_kind,
-            os_code = ?os_code,
-            "failed to clean cancel staging temp"
+        warn_temp_cleanup_failed(
+            temporary,
+            &cleanup,
+            "cancel_control_staging_cleanup_failed",
+            "cancel_publish_staging_cleanup",
+            trigger,
+            "failed to clean cancel staging temp",
         );
     }
 }
@@ -294,33 +349,13 @@ pub(crate) fn request_remote_cancel_with_id(
                 && let Err(cleanup) = remove_cancel_temp_at(&control_fd, name)
                 && cleanup.kind() != std::io::ErrorKind::NotFound
             {
-                let failure_kind = cleanup.kind();
-                let os_code = cleanup.raw_os_error();
-                tracing::warn!(
-                    diagnostic_code = "cancel_control_temp_cleanup_failed",
-                    operation = "cancel_cleanup_unpublished_temp",
-                    object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                    cause = %cleanup,
-                    failure_kind = ?failure_kind,
-                    os_code = ?os_code,
-                    "failed to clean unpublished cancel temp"
-                );
+                warn_unpublished_temp_cleanup(temporary, &cleanup);
             }
         }
         #[cfg(not(unix))]
         {
             if let Err(cleanup) = std::fs::remove_file(temporary) {
-                let failure_kind = cleanup.kind();
-                let os_code = cleanup.raw_os_error();
-                tracing::warn!(
-                    diagnostic_code = "cancel_control_temp_cleanup_failed",
-                    operation = "cancel_cleanup_unpublished_temp",
-                    object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                    cause = %cleanup,
-                    failure_kind = ?failure_kind,
-                    os_code = ?os_code,
-                    "failed to clean unpublished cancel temp"
-                );
+                warn_unpublished_temp_cleanup(temporary, &cleanup);
             }
         }
     };
@@ -558,17 +593,19 @@ pub(super) fn publish_cancel_control(
         };
         if rc != 0 {
             let error = std::io::Error::last_os_error();
-            let cause = if error.kind() == std::io::ErrorKind::AlreadyExists
-                || error.raw_os_error() == Some(libc::EEXIST)
-            {
-                "overwrite_refused"
-            } else {
-                "rename_failed"
-            };
-            cleanup_cancel_staging_at(dir_fd, temporary, tmp_name, cause);
-            if error.kind() == std::io::ErrorKind::AlreadyExists
-                || error.raw_os_error() == Some(libc::EEXIST)
-            {
+            let overwrite_refused = error.kind() == std::io::ErrorKind::AlreadyExists
+                || error.raw_os_error() == Some(libc::EEXIST);
+            cleanup_cancel_staging_at(
+                dir_fd,
+                temporary,
+                tmp_name,
+                if overwrite_refused {
+                    "overwrite_refused"
+                } else {
+                    "rename_failed"
+                },
+            );
+            if overwrite_refused {
                 return Err(ServiceError::Io(std::io::ErrorKind::AlreadyExists.into()));
             }
             return Err(ServiceError::Io(error));
@@ -601,38 +638,19 @@ pub(super) fn publish_cancel_control(
         // Probe for diagnostics; the no-overwrite link remains authoritative.
         match std::fs::symlink_metadata(path) {
             Ok(_) => {
-                if let Err(cleanup) = std::fs::remove_file(temporary) {
-                    let cause = cancel_cleanup_cause(&cleanup);
-                    let failure_kind = cleanup.kind();
-                    let os_code = cleanup.raw_os_error();
-                    tracing::warn!(
-                        diagnostic_code = "cancel_control_staging_cleanup_failed",
-                        operation = "cancel_publish_staging_cleanup",
-                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = %cause,
-                        trigger = "overwrite_refused",
-                        failure_kind = ?failure_kind,
-                        os_code = ?os_code,
-                        "failed to clean cancel staging after overwrite refusal"
-                    );
-                }
+                remove_staging_after_refusal(temporary);
                 return Err(ServiceError::Io(std::io::ErrorKind::AlreadyExists.into()));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 if let Err(cleanup) = std::fs::remove_file(temporary) {
-                    let cause = cancel_cleanup_cause(&cleanup);
-                    let failure_kind = cleanup.kind();
-                    let os_code = cleanup.raw_os_error();
-                    tracing::warn!(
-                        diagnostic_code = "cancel_control_staging_cleanup_failed",
-                        operation = "cancel_publish_staging_cleanup",
-                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = %cause,
-                        trigger = "probe_failed",
-                        failure_kind = ?failure_kind,
-                        os_code = ?os_code,
-                        "failed to clean cancel staging after probe failure"
+                    warn_temp_cleanup_failed(
+                        temporary,
+                        &cleanup,
+                        "cancel_control_staging_cleanup_failed",
+                        "cancel_publish_staging_cleanup",
+                        "probe_failed",
+                        "failed to clean cancel staging after probe failure",
                     );
                 }
                 return Err(ServiceError::Io(error));
@@ -642,54 +660,30 @@ pub(super) fn publish_cancel_control(
             Ok(()) => {
                 // Already published: failed staging cleanup must not refuse it.
                 if let Err(cleanup) = std::fs::remove_file(temporary) {
-                    let cause = cancel_cleanup_cause(&cleanup);
-                    let failure_kind = cleanup.kind();
-                    let os_code = cleanup.raw_os_error();
-                    tracing::warn!(
-                        diagnostic_code = "cancel_control_stage_unlink_failed",
-                        operation = "cancel_publish_stage_unlink",
-                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = %cause,
-                        trigger = "published",
-                        failure_kind = ?failure_kind,
-                        os_code = ?os_code,
-                        "published cancel control but failed to unlink staging temp"
+                    warn_temp_cleanup_failed(
+                        temporary,
+                        &cleanup,
+                        "cancel_control_stage_unlink_failed",
+                        "cancel_publish_stage_unlink",
+                        "published",
+                        "published cancel control but failed to unlink staging temp",
                     );
                 }
                 Ok(())
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Err(cleanup) = std::fs::remove_file(temporary) {
-                    let cause = cancel_cleanup_cause(&cleanup);
-                    let failure_kind = cleanup.kind();
-                    let os_code = cleanup.raw_os_error();
-                    tracing::warn!(
-                        diagnostic_code = "cancel_control_staging_cleanup_failed",
-                        operation = "cancel_publish_staging_cleanup",
-                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = %cause,
-                        trigger = "overwrite_refused",
-                        failure_kind = ?failure_kind,
-                        os_code = ?os_code,
-                        "failed to clean cancel staging after overwrite refusal"
-                    );
-                }
+                remove_staging_after_refusal(temporary);
                 Err(ServiceError::Io(std::io::ErrorKind::AlreadyExists.into()))
             }
             Err(error) => {
                 if let Err(cleanup) = std::fs::remove_file(temporary) {
-                    let cause = cancel_cleanup_cause(&cleanup);
-                    let failure_kind = cleanup.kind();
-                    let os_code = cleanup.raw_os_error();
-                    tracing::warn!(
-                        diagnostic_code = "cancel_control_temp_cleanup_failed",
-                        operation = "cancel_publish_temp_cleanup",
-                        object = %policy::sanitize_diagnostic_value(temporary.as_str()),
-                        cause = %cause,
-                        trigger = "link_failed",
-                        failure_kind = ?failure_kind,
-                        os_code = ?os_code,
-                        "failed to clean unpublished cancel temp after link failure"
+                    warn_temp_cleanup_failed(
+                        temporary,
+                        &cleanup,
+                        "cancel_control_temp_cleanup_failed",
+                        "cancel_publish_temp_cleanup",
+                        "link_failed",
+                        "failed to clean unpublished cancel temp after link failure",
                     );
                 }
                 Err(ServiceError::Io(error))
@@ -812,16 +806,11 @@ fn reap_cancel_temp_entry(path: &std::path::Path, meta: &std::fs::Metadata) {
     let object = policy::sanitize_diagnostic_value(&path.to_string_lossy());
     if meta.file_type().is_symlink() {
         if let Err(error) = std::fs::remove_file(path) {
-            let failure_kind = error.kind();
-            let os_code = error.raw_os_error();
-            tracing::warn!(
-                diagnostic_code = "cancel_temp_reap_failed",
-                operation = "cancel_temp_reap",
-                object = %object,
-                cause = "symlink",
-                failure_kind = ?failure_kind,
-                os_code = ?os_code,
-                "failed to reap symlinked cancel temp"
+            warn_temp_reap_failed(
+                &object,
+                "symlink",
+                &error,
+                "failed to reap symlinked cancel temp",
             );
         }
         return;
@@ -869,20 +858,32 @@ fn reap_cancel_temp_entry(path: &std::path::Path, meta: &std::fs::Metadata) {
         CancelTempLiveness::Live | CancelTempLiveness::Unknown => {}
         CancelTempLiveness::Reapable => {
             if let Err(error) = std::fs::remove_file(path) {
-                let failure_kind = error.kind();
-                let os_code = error.raw_os_error();
-                tracing::warn!(
-                    diagnostic_code = "cancel_temp_reap_failed",
-                    operation = "cancel_temp_reap",
-                    object = %object,
-                    cause = "stale",
-                    failure_kind = ?failure_kind,
-                    os_code = ?os_code,
-                    "failed to reap stale cancel temp"
-                );
+                warn_temp_reap_failed(&object, "stale", &error, "failed to reap stale cancel temp");
             }
         }
     }
+}
+
+/// One owner for the temp-reap warning shape: the sanitized object and typed
+/// OS cause are recorded identically for every reap failure.
+fn warn_temp_reap_failed(
+    object: &str,
+    cause: &'static str,
+    error: &std::io::Error,
+    message: &'static str,
+) {
+    let failure_kind = error.kind();
+    let os_code = error.raw_os_error();
+    tracing::warn!(
+        diagnostic_code = "cancel_temp_reap_failed",
+        operation = "cancel_temp_reap",
+        object = %object,
+        cause = cause,
+        failure_kind = ?failure_kind,
+        os_code = ?os_code,
+        "{}",
+        message
+    );
 }
 
 /// Shared symlink-safe removal for foreign (non-temp) controls: the same
@@ -951,6 +952,42 @@ pub(crate) fn list_pending_cancel_controls_quiet(
     scan_pending_cancel_controls(run_dir, false)
 }
 
+/// One owner for the mailbox scan I/O diagnostic: stable code, operation,
+/// sanitized directory and typed OS cause are recorded identically.
+fn warn_scan_io_failed(operation: &'static str, dir: &Utf8Path, error: &std::io::Error) {
+    let failure_kind = error.kind();
+    let os_code = error.raw_os_error();
+    tracing::warn!(
+        diagnostic_code = "cancel_control_scan_failed",
+        operation,
+        object = %policy::sanitize_diagnostic_value(dir.as_str()),
+        cause = %error,
+        failure_kind = ?failure_kind,
+        os_code = ?os_code,
+        "cancel control scan failed"
+    );
+}
+
+/// One owner for the unreadable-control diagnostic, shared by the scan and
+/// open sites; the object stays the sanitized probed path.
+fn warn_control_unreadable(
+    operation: &'static str,
+    path: &std::path::Path,
+    error: &std::io::Error,
+) {
+    let failure_kind = error.kind();
+    let os_code = error.raw_os_error();
+    tracing::warn!(
+        diagnostic_code = "cancel_control_unreadable",
+        operation,
+        object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
+        cause = %error,
+        failure_kind = ?failure_kind,
+        os_code = ?os_code,
+        "cancel control unreadable; failing scan"
+    );
+}
+
 fn scan_pending_cancel_controls(
     run_dir: &Utf8Path,
     report_scan_failure: bool,
@@ -977,34 +1014,14 @@ fn scan_pending_cancel_controls(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             if report_scan_failure {
-                let failure_kind = error.kind();
-                let os_code = error.raw_os_error();
-                tracing::warn!(
-                    diagnostic_code = "cancel_control_scan_failed",
-                    operation = "cancel_scan_directory",
-                    object = %policy::sanitize_diagnostic_value(dir.as_str()),
-                    cause = %error,
-                    failure_kind = ?failure_kind,
-                    os_code = ?os_code,
-                    "cancel control scan failed"
-                );
+                warn_scan_io_failed("cancel_scan_directory", &dir, &error);
             }
             return Err(cancel_scan_io("cancel_scan_directory", &dir, error));
         }
     }
     let unreadable = |path: &std::path::Path, error: std::io::Error| {
         if report_scan_failure {
-            let failure_kind = error.kind();
-            let os_code = error.raw_os_error();
-            tracing::warn!(
-                diagnostic_code = "cancel_control_unreadable",
-                operation = "cancel_scan_control",
-                object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
-                cause = %error,
-                failure_kind = ?failure_kind,
-                os_code = ?os_code,
-                "cancel control unreadable; failing scan"
-            );
+            warn_control_unreadable("cancel_scan_control", path, &error);
         }
         cancel_scan_io("cancel_scan_control", &cancel_scan_path(path, &dir), error)
     };
@@ -1021,17 +1038,7 @@ fn scan_pending_cancel_controls(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(pending),
         Err(error) => {
             if report_scan_failure {
-                let failure_kind = error.kind();
-                let os_code = error.raw_os_error();
-                tracing::warn!(
-                    diagnostic_code = "cancel_control_scan_failed",
-                    operation = "cancel_scan_directory",
-                    object = %policy::sanitize_diagnostic_value(dir.as_str()),
-                    cause = %error,
-                    failure_kind = ?failure_kind,
-                    os_code = ?os_code,
-                    "cancel control scan failed"
-                );
+                warn_scan_io_failed("cancel_scan_directory", &dir, &error);
             }
             return Err(cancel_scan_io("cancel_scan_directory", &dir, error));
         }
@@ -1043,17 +1050,7 @@ fn scan_pending_cancel_controls(
                 // A directory iteration error hides entries; fail the scan
                 // so the caller retries instead of draining a partial view.
                 if report_scan_failure {
-                    let failure_kind = error.kind();
-                    let os_code = error.raw_os_error();
-                    tracing::warn!(
-                        diagnostic_code = "cancel_control_scan_failed",
-                        operation = "cancel_scan_entries",
-                        object = %policy::sanitize_diagnostic_value(dir.as_str()),
-                        cause = %error,
-                        failure_kind = ?failure_kind,
-                        os_code = ?os_code,
-                        "cancel control scan failed"
-                    );
+                    warn_scan_io_failed("cancel_scan_entries", &dir, &error);
                 }
                 return Err(cancel_scan_io("cancel_scan_entries", &dir, error));
             }
@@ -1151,17 +1148,7 @@ fn scan_pending_cancel_controls(
                         }
                         Err(error) => {
                             if report_scan_failure {
-                                let failure_kind = error.kind();
-                                let os_code = error.raw_os_error();
-                                tracing::warn!(
-                                    diagnostic_code = "cancel_control_unreadable",
-                                    operation = "cancel_open_control",
-                                    object = %policy::sanitize_diagnostic_value(&path.to_string_lossy()),
-                                    cause = %error,
-                                    failure_kind = ?failure_kind,
-                                    os_code = ?os_code,
-                                    "cancel control unreadable; failing scan"
-                                );
+                                warn_control_unreadable("cancel_open_control", &path, &error);
                             }
                             return Err(cancel_scan_io(
                                 "cancel_open_control",
@@ -1265,10 +1252,7 @@ pub(crate) fn consume_cancel_control(run_dir: &Utf8Path, operation_id: &str) -> 
     let dir = control_dir(run_dir);
     let result = (|| -> Result<(), ServiceError> {
         #[cfg(unix)]
-        let control_fd = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&dir)?;
+        let control_fd = open_pinned_dir(&dir)?;
         #[cfg(not(unix))]
         if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
             return Err(ServiceError::Invalid(

@@ -355,18 +355,22 @@ impl Drop for MembershipLock {
 pub(super) const MEMBERSHIP_LOCK: &str = ".membership.lock";
 pub(super) const MEMBERSHIP_GENERATION: &str = ".membership.generation";
 
+/// Plain-file probe for membership coordination: absent is allowed, but a
+/// present non-file entry fails closed.
+fn membership_path_is_plain(path: &Utf8Path) -> Result<bool, ServiceError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(ServiceError::invalid(format!(
+            "`{path}` is not a plain file"
+        ))),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn open_membership_file(runs_dir: &Utf8Path, name: &str) -> Result<File, ServiceError> {
     let path = runs_dir.join(name);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(ServiceError::invalid(format!(
-                "`{path}` is not a plain file"
-            )));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    membership_path_is_plain(&path)?;
     open_lock_file(&path)
 }
 
@@ -461,19 +465,12 @@ pub(crate) fn change_run_membership(
         runs_dir
     };
     let lock_path = runs_dir.join(MEMBERSHIP_LOCK);
-    match std::fs::symlink_metadata(&lock_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Ok(meta) if !meta.is_file() => {
-            return Err(ServiceError::invalid(format!(
-                "`{lock_path}` is not a plain file"
-            )));
-        }
-        Ok(_) => {}
-        Err(error) => return Err(error.into()),
+    if !membership_path_is_plain(&lock_path)? {
+        return Ok(None);
     }
     let file = open_membership_file(runs_dir, MEMBERSHIP_LOCK)?;
     file.lock()?;
-    let lease = MembershipLock(file, lock_path.clone());
+    let lease = MembershipLock(file, lock_path);
     advance_membership_generation(runs_dir)?;
     Ok(Some(lease))
 }

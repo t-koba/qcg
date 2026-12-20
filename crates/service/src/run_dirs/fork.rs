@@ -13,7 +13,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use engine::RunState;
 use policy::is_safe_relative_path;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -308,17 +308,11 @@ fn populate_checkpoint_fork(
         // satisfy a historical pin without the blob store proof the replay
         // side requires (E06).
         let source_blob = source_meta.join("checkpoint-blobs").join(&digest);
-        if !regular_file_exists(&source_blob)? {
-            return Err(ServiceError::Invalid(format!(
-                "checkpoint blob `{digest}` for `{path}` is missing; refusing the fork"
-            )));
-        }
+        require_blob(&source_blob, &digest, &path)?;
         // O_NOFOLLOW open plus handle-based hashing: the source workspace
         // and blob store are attacker-influenced, so path-based
         // symlink_metadata-then-open would TOCTOU through a swapped symlink
-        // (E06).
-        verified_source(&source_blob, &digest, &path)?;
-        // Atomic copy via temp + rename with post-copy verification. The
+        // (E06). Atomic copy via temp + rename with post-copy verification. The
         // bytes come from the verified handle, never a second path open.
         // The repeated hashes below (tmp, destination, blob store) are
         // deliberate defense, not deduplicatable work: each verifies a
@@ -328,11 +322,7 @@ fn populate_checkpoint_fork(
         // several handles by design (source handle, tmp, destination), so
         // the replay-side single-handle claim does not extend here — every
         // handle here is independently verified instead (E06).
-        let tmp = destination.with_file_name(format!(
-            ".{}.part-{}",
-            destination.file_name().unwrap_or("blob"),
-            uuid::Uuid::now_v7().as_simple()
-        ));
+        let tmp = staging_path(&destination);
         copy_source_handle_to_tmp(&source_blob, &tmp, &digest, &path)?;
         if files::hash_file_sha256(&tmp, None).map(|(hex, _)| hex)? != digest {
             let _ = std::fs::remove_file(&tmp);
@@ -368,12 +358,7 @@ fn populate_checkpoint_fork(
             continue;
         }
         let source_blob = source_meta.join("checkpoint-blobs").join(digest);
-        if !regular_file_exists(&source_blob)? {
-            return Err(ServiceError::Invalid(format!(
-                "checkpoint blob `{digest}` for `{path}` is missing; refusing the fork"
-            )));
-        }
-        verified_source(&source_blob, digest, path)?;
+        require_blob(&source_blob, digest, path)?;
         copy_verified_blob(&source_blob, &target_blob, path, digest)?;
     }
 
@@ -553,6 +538,17 @@ fn regular_file_exists(path: &Utf8Path) -> Result<bool, ServiceError> {
     }
 }
 
+/// A pinned blob must exist as a plain file before it is read; absence
+/// refuses the fork rather than falling back to mutable input.
+fn require_blob(blob: &Utf8Path, digest: &str, path: &Utf8Path) -> Result<(), ServiceError> {
+    if regular_file_exists(blob)? {
+        return Ok(());
+    }
+    Err(ServiceError::Invalid(format!(
+        "checkpoint blob `{digest}` for `{path}` is missing; refusing the fork"
+    )))
+}
+
 /// No-follow checkpoint source; validate the opened handle as well as the path.
 /// Non-Unix retains a pre-open symlink probe, not a race-safe guarantee.
 fn open_regular_file_nofollow(path: &Utf8Path) -> Result<std::fs::File, ServiceError> {
@@ -589,18 +585,13 @@ fn open_regular_file_nofollow(path: &Utf8Path) -> Result<std::fs::File, ServiceE
 /// Hashes an already-open handle without reopening by path, so a symlink
 /// swap between validation and hashing cannot redirect the bytes (E06).
 fn hash_opened_file(file: &mut std::fs::File) -> Result<String, ServiceError> {
-    use std::io::{Read as _, Seek as _};
+    use std::io::Seek as _;
     file.rewind().map_err(ServiceError::Io)?;
-    let mut hasher = Sha256::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut chunk).map_err(ServiceError::Io)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&chunk[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    files::hash_opened_file_sha256(file, None, |limit| {
+        std::io::Error::other(format!("checkpoint exceeds {limit} bytes"))
+    })
+    .map(|(digest, _)| digest)
+    .map_err(ServiceError::Io)
 }
 
 /// Verifies a checkpoint source digest through its O_NOFOLLOW handle. The
@@ -619,6 +610,15 @@ fn verified_source(
         )));
     }
     Ok(handle)
+}
+
+/// Unique staging sibling for an atomic destination write.
+fn staging_path(destination: &Utf8Path) -> Utf8PathBuf {
+    destination.with_file_name(format!(
+        ".{}.part-{}",
+        destination.file_name().unwrap_or("blob"),
+        uuid::Uuid::now_v7().as_simple()
+    ))
 }
 
 /// Copy from a verified no-follow handle into an exclusive, synced temp file.
@@ -653,11 +653,7 @@ fn copy_verified_blob(
     path_label: &Utf8Path,
     expected_digest: &str,
 ) -> Result<(), ServiceError> {
-    let tmp = destination.with_file_name(format!(
-        ".{}.part-{}",
-        destination.file_name().unwrap_or("blob"),
-        uuid::Uuid::now_v7().as_simple()
-    ));
+    let tmp = staging_path(destination);
     copy_source_handle_to_tmp(verified_source, &tmp, expected_digest, path_label)?;
     let copied_digest = match files::hash_file_sha256(&tmp, None) {
         Ok((digest, _)) => digest,
@@ -687,14 +683,79 @@ fn copy_verified_blob(
     Ok(())
 }
 
+/// Walk `relative` under `canonical_root` one component at a time, refusing
+/// symlinked, non-directory and escaping parents. With `create`, missing
+/// parents are created and the walk continues; without it the walk stops at
+/// the first missing parent and returns `false`. `noun`/`label` name the
+/// target in diagnostics so both checkpoint path helpers keep their exact
+/// messages.
+fn walk_under_root(
+    canonical_root: &std::path::Path,
+    relative: &Utf8Path,
+    noun: &'static str,
+    label: &Utf8Path,
+    create: bool,
+) -> Result<bool, ServiceError> {
+    let mut current = canonical_root.to_path_buf();
+    for part in relative
+        .components()
+        .filter_map(|component| match component {
+            camino::Utf8Component::Normal(part) => Some(part),
+            _ => None,
+        })
+    {
+        let next = camino::Utf8PathBuf::from_path_buf(current.join(part)).map_err(|_| {
+            ServiceError::Invalid(format!("checkpoint {noun} `{label}` is not UTF-8"))
+        })?;
+        match std::fs::symlink_metadata(&next) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(ServiceError::Invalid(format!(
+                    "checkpoint parent `{next}` is a symlink"
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                let canonical = dunce::canonicalize(&next)?;
+                if !canonical.starts_with(canonical_root) {
+                    return Err(ServiceError::Invalid(format!(
+                        "checkpoint {noun} `{label}` escapes the workspace"
+                    )));
+                }
+                current = canonical;
+            }
+            Ok(_) => {
+                return Err(ServiceError::Invalid(format!(
+                    "checkpoint parent `{next}` is not a directory"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => {
+                return Ok(false);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&next)?;
+                let canonical = dunce::canonicalize(&next)?;
+                if !canonical.starts_with(canonical_root) {
+                    let _ = std::fs::remove_dir(&canonical);
+                    return Err(ServiceError::Invalid(format!(
+                        "checkpoint {noun} `{label}` escapes the workspace"
+                    )));
+                }
+                current = canonical;
+            }
+            Err(error) => return Err(ServiceError::Io(error)),
+        }
+    }
+    Ok(true)
+}
+
 /// Rejects absolute paths, parent traversal, and terminal symlinks while
 /// resolving `relative` under an already-canonicalized `root`.
 fn safe_join_under_root(
     workspace: &Utf8Path,
-    canonical_root: &std::path::PathBuf,
+    canonical_root: &std::path::Path,
     relative: &Utf8PathBuf,
 ) -> Result<Utf8PathBuf, ServiceError> {
-    if relative.is_absolute()
+    if relative.as_str().is_empty()
+        || relative.is_absolute()
         || relative
             .components()
             .any(|component| !matches!(component, camino::Utf8Component::Normal(_)))
@@ -704,49 +765,9 @@ fn safe_join_under_root(
         )));
     }
     let joined = workspace.join(relative);
-    // Walk parents level by level, refusing symlinks and escapes.
-    let mut current = canonical_root.clone();
-    let parts: Vec<String> = relative
-        .components()
-        .filter_map(|component| match component {
-            camino::Utf8Component::Normal(part) => Some(part.to_string()),
-            _ => None,
-        })
-        .collect();
-    let Some((_, parents)) = parts.split_last() else {
-        return Err(ServiceError::Invalid(format!(
-            "checkpoint file path `{relative}` is unsafe"
-        )));
-    };
-    for part in parents {
-        let next = camino::Utf8PathBuf::from_path_buf(current.join(part)).map_err(|_| {
-            ServiceError::Invalid(format!("checkpoint path `{relative}` is not UTF-8"))
-        })?;
-        match std::fs::symlink_metadata(&next) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(ServiceError::Invalid(format!(
-                    "checkpoint parent `{next}` is a symlink"
-                )));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(ServiceError::Invalid(format!(
-                    "checkpoint parent `{next}` is not a directory"
-                )));
-            }
-            Ok(_) => {
-                let canonical = dunce::canonicalize(&next)?;
-                if !canonical.starts_with(canonical_root) {
-                    return Err(ServiceError::Invalid(format!(
-                        "checkpoint path `{relative}` escapes the workspace"
-                    )));
-                }
-                current = canonical;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(joined);
-            }
-            Err(error) => return Err(ServiceError::Io(error)),
-        }
+    let parents = relative.parent().unwrap_or(Utf8Path::new(""));
+    if !walk_under_root(canonical_root, parents, "path", relative, false)? {
+        return Ok(joined);
     }
     // A missing leaf is a fresh output path and stays admissible; any
     // other probe failure (permissions, I/O) fails closed instead of
@@ -759,7 +780,7 @@ fn safe_join_under_root(
 
 fn ensure_dir_under_root(
     workspace: &Utf8Path,
-    canonical_root: &std::path::PathBuf,
+    canonical_root: &std::path::Path,
     dir: &Utf8Path,
 ) -> Result<(), ServiceError> {
     let relative = dir.strip_prefix(workspace).map_err(|_| {
@@ -771,50 +792,6 @@ fn ensure_dir_under_root(
         std::fs::create_dir_all(dir)?;
         return Ok(());
     }
-    let mut current = canonical_root.clone();
-    for part in relative
-        .components()
-        .filter_map(|component| match component {
-            camino::Utf8Component::Normal(part) => Some(part.to_string()),
-            _ => None,
-        })
-    {
-        let next = camino::Utf8PathBuf::from_path_buf(current.join(&part)).map_err(|_| {
-            ServiceError::Invalid(format!("checkpoint directory `{dir}` is not UTF-8"))
-        })?;
-        match std::fs::symlink_metadata(&next) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(ServiceError::Invalid(format!(
-                    "checkpoint parent `{next}` is a symlink"
-                )));
-            }
-            Ok(metadata) if metadata.is_dir() => {
-                let canonical = dunce::canonicalize(&next)?;
-                if !canonical.starts_with(canonical_root) {
-                    return Err(ServiceError::Invalid(format!(
-                        "checkpoint directory `{dir}` escapes the workspace"
-                    )));
-                }
-                current = canonical;
-            }
-            Ok(_) => {
-                return Err(ServiceError::Invalid(format!(
-                    "checkpoint parent `{next}` is not a directory"
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&next)?;
-                let canonical = dunce::canonicalize(&next)?;
-                if !canonical.starts_with(canonical_root) {
-                    let _ = std::fs::remove_dir(&canonical);
-                    return Err(ServiceError::Invalid(format!(
-                        "checkpoint directory `{dir}` escapes the workspace"
-                    )));
-                }
-                current = canonical;
-            }
-            Err(error) => return Err(ServiceError::Io(error)),
-        }
-    }
+    walk_under_root(canonical_root, relative, "directory", dir, true)?;
     Ok(())
 }

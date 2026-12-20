@@ -9,6 +9,14 @@ use super::{control_dir, list_pending_cancel_controls_quiet};
 
 pub(super) const UNRESOLVED_EFFECT_DETAIL: &str = "qcg has not proved that the effect stopped; unresolved external state remains journaled for manual reconciliation";
 
+/// The run identity and journal path every settlement writes through.
+fn journal_target(run_dir: &Utf8Path) -> Result<(&str, Utf8PathBuf), ServiceError> {
+    let run_id = run_dir
+        .file_name()
+        .ok_or_else(|| ServiceError::invalid("run directory has no file name"))?;
+    Ok((run_id, run_meta_dir(run_dir).join("journal.jsonl")))
+}
+
 /// Record a permanent fail-closed refusal for an unresolved container effect.
 /// The caller holds the execution lease. A nonterminal run is settled with the
 /// state-free `effect_unresolved` diagnostic first, then a failed `run_finished`,
@@ -17,10 +25,7 @@ pub(super) const UNRESOLVED_EFFECT_DETAIL: &str = "qcg has not proved that the e
 /// The batch is selected under the journal lock so a terminal event is never
 /// overwritten or duplicated. Only a static detail is written to the journal.
 pub(crate) fn settle_unresolved_effect(run_dir: &Utf8Path) -> Result<(), ServiceError> {
-    let run_id = run_dir
-        .file_name()
-        .ok_or_else(|| ServiceError::invalid("run directory has no file name"))?;
-    let journal = run_meta_dir(run_dir).join("journal.jsonl");
+    let (run_id, journal) = journal_target(run_dir)?;
     let bounds = ReadStore::resolve_bounds(run_dir)?;
     JournalWriter::append_events_with(&journal, run_id, bounds, None, |state| {
         Ok(if state.terminal.is_none() {
@@ -156,10 +161,7 @@ pub(crate) fn settle_confirmed_denial(
     bounds: impl Into<engine::RunReadBounds>,
     event_sender: Option<tokio::sync::broadcast::Sender<api::RunEvent>>,
 ) -> Result<(), ServiceError> {
-    let run_id = run_dir
-        .file_name()
-        .ok_or_else(|| ServiceError::Invalid("run directory has no file name".into()))?;
-    let path = run_meta_dir(run_dir).join("journal.jsonl");
+    let (run_id, path) = journal_target(run_dir)?;
     let bounds = bounds.into();
     JournalWriter::append_events_with(&path, run_id, bounds, event_sender, |state| {
         let ambiguous = || {
