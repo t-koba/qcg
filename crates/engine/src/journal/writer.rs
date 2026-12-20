@@ -1335,7 +1335,25 @@ mod tests {
     use crate::JournalLimits;
     use serde_json::json;
 
-    fn marker_fail_dir(case: &str) -> (std::path::PathBuf, camino::Utf8PathBuf) {
+    /// Temporary directory removed on drop, so a failed assertion cannot
+    /// leave journal fixtures behind.
+    struct TestDir(std::path::PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn marker_fail_dir(case: &str) -> (TestDir, camino::Utf8PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "journal-marker-fail-{case}-{}-{}",
             std::process::id(),
@@ -1344,7 +1362,37 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("test dir should be created");
         let path = camino::Utf8PathBuf::from_path_buf(dir.join("journal.jsonl"))
             .expect("temporary path must be UTF-8");
-        (dir, path)
+        (TestDir(dir), path)
+    }
+
+    fn last_event(path: &camino::Utf8Path) -> serde_json::Value {
+        let journal = std::fs::read_to_string(path).expect("journal should read");
+        serde_json::from_str(
+            journal
+                .lines()
+                .last()
+                .expect("journal should hold an event"),
+        )
+        .expect("journal event should parse")
+    }
+
+    fn start_run(journal: &JournalWriter) {
+        journal
+            .event(
+                "run_started",
+                json!({
+                    "generator": "marker-fail@1.0.0",
+                    "generator_path": "marker-fail",
+                    "contract_sha256": "abc",
+                    "inputs": {},
+                    "resource_hashes": [],
+
+                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
+                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                    "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+                }),
+            )
+            .expect("run_started should append");
     }
 
     #[test]
@@ -1379,8 +1427,6 @@ mod tests {
         let reopened = JournalWriter::create(&path, "test", false, None).unwrap();
         reopened.event("run_started", started("third")).unwrap();
         assert_eq!(std::fs::read(&record).unwrap(), original);
-        drop(reopened);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn persisted_state_with_schema_version(
@@ -1404,7 +1450,7 @@ mod tests {
 
     #[test]
     fn reset_cache_cannot_replace_a_missing_durable_overlay() {
-        let (dir, path) = marker_fail_dir("reset-cache");
+        let (_dir, path) = marker_fail_dir("reset-cache");
         let events = [
             json!({"t": "step_finished", "seq": 1, "ts": "2026-01-01T00:00:00Z",
             "run_id": "child", "trace_id": "trace", "span_id": "span",
@@ -1433,11 +1479,10 @@ mod tests {
         assert!(
             super::resync_durable_state(&path, &state_path, JournalLimits::default(), 2).is_err()
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn a_persisted_state_from_another_schema_is_not_adopted() {
+    fn state_schema_version_gates_cache_adoption_and_open() {
         // The persisted state is a cache of the journal fold, so its
         // schema version decides how it is read: a state that declares
         // another schema version is never adopted, an older one is
@@ -1447,22 +1492,7 @@ mod tests {
         {
             let journal = JournalWriter::create(&path, "schema-run", false, None)
                 .expect("journal should open");
-            journal
-                .event(
-                    "run_started",
-                    json!({
-                        "generator": "schema-run@1.0.0",
-                        "generator_path": "schema-run",
-                        "contract_sha256": "abc",
-                        "inputs": {},
-                        "resource_hashes": [],
-
-                        "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                        "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                        "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-                    }),
-                )
-                .expect("run_started should append");
+            start_run(&journal);
         }
         let current = persisted_state_with_schema_version(&dir, crate::RUN_STATE_SCHEMA_VERSION);
         let (current_fold, _) =
@@ -1488,15 +1518,54 @@ mod tests {
                 if message.contains("unsupported state schema_version")),
             "the refusal must name the version: {error}"
         );
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+
+        // Opening the journal applies the same gate before replacing the
+        // cache, for a newer version and for one too large to be a u64.
+        for out_of_range in [false, true] {
+            let state_path =
+                persisted_state_with_schema_version(&dir, crate::RUN_STATE_SCHEMA_VERSION + 1);
+            if out_of_range {
+                let original =
+                    std::fs::read_to_string(&state_path).expect("state should be readable");
+                let old_version =
+                    format!("\"schema_version\":{}", crate::RUN_STATE_SCHEMA_VERSION + 1);
+                let oversized =
+                    original.replacen(&old_version, "\"schema_version\":18446744073709551616", 1);
+                assert_ne!(
+                    oversized, original,
+                    "the state fixture must contain its schema version"
+                );
+                std::fs::write(&state_path, oversized.as_bytes())
+                    .expect("oversized state should be written");
+            }
+            let original_state = std::fs::read(&state_path).expect("state should be readable");
+            let error = match JournalWriter::create(&path, "schema-run", false, None) {
+                Ok(_) => panic!("opening must refuse a state from a newer runtime"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(&error, crate::JournalError::InvalidEvent(message)
+                    if message.contains("unsupported state schema_version")),
+                "the refusal must name the unsupported version: {error}"
+            );
+            assert_eq!(
+                std::fs::read(&state_path).expect("state must remain readable"),
+                original_state,
+                "open must refuse before replacing state.json with a recomputed cache"
+            );
+        }
     }
 
     #[test]
-    fn oversized_state_cache_reads_fail_closed_without_replacing_cache() {
-        let (dir, path) = marker_fail_dir("oversized-state-cache");
+    fn state_cache_byte_limit_fails_closed_and_accepts_the_maximum() {
+        let (_dir, path) = marker_fail_dir("state-cache-limit");
+        let maximum = JournalLimits {
+            max_state_bytes: Some(usize::MAX),
+            ..JournalLimits::default()
+        };
         drop(
-            JournalWriter::create(&path, "state-cache-run", false, None)
-                .expect("journal should open"),
+            JournalWriter::create_with_limits(&path, "state-cache-run", false, None, maximum)
+                .expect("a missing cache is valid at the maximum state limit"),
         );
         let state_path = path.with_file_name("state.json");
         let mut original = br#"{"schema_version":1,"last_seq":0}"#.to_vec();
@@ -1507,172 +1576,36 @@ mod tests {
             ..JournalLimits::default()
         };
 
-        let error = match JournalWriter::create_with_limits(
-            &path,
-            "state-cache-run",
-            false,
-            None,
-            limits,
-        ) {
-            Ok(_) => panic!("writer open must reject an oversized state cache"),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error,
-            crate::JournalError::LimitExceeded {
-                resource: "state",
-                actual: 65,
-                limit: 64,
-            }
-        ));
-        assert_eq!(std::fs::read(&state_path).unwrap(), original);
+        for error in [
+            JournalWriter::create_with_limits(&path, "state-cache-run", false, None, limits)
+                .err()
+                .expect("writer open must reject an oversized state cache"),
+            super::resync_durable_state(&path, &state_path, limits, 0)
+                .expect_err("state resync must reject an oversized cache"),
+            super::read_last_seq_from_tail(&path, limits)
+                .expect_err("tail sequence lookup must reject an oversized cache"),
+        ] {
+            assert!(matches!(
+                error,
+                crate::JournalError::LimitExceeded {
+                    resource: "state",
+                    actual: 65,
+                    limit: 64,
+                }
+            ));
+            assert_eq!(std::fs::read(&state_path).unwrap(), original);
+        }
 
-        let error = super::resync_durable_state(&path, &state_path, limits, 0)
-            .expect_err("state resync must reject an oversized cache");
-        assert!(matches!(
-            error,
-            crate::JournalError::LimitExceeded {
-                resource: "state",
-                actual: 65,
-                limit: 64,
-            }
-        ));
-        assert_eq!(std::fs::read(&state_path).unwrap(), original);
-
-        let error = super::read_last_seq_from_tail(&path, limits)
-            .expect_err("tail sequence lookup must reject an oversized cache");
-        assert!(matches!(
-            error,
-            crate::JournalError::LimitExceeded {
-                resource: "state",
-                actual: 65,
-                limit: 64,
-            }
-        ));
-        assert_eq!(std::fs::read(&state_path).unwrap(), original);
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
-    }
-
-    #[test]
-    fn maximum_state_limit_accepts_missing_and_existing_cache() {
-        let (dir, path) = marker_fail_dir("maximum-state-limit");
-        let limits = JournalLimits {
-            max_state_bytes: Some(usize::MAX),
-            ..JournalLimits::default()
-        };
         drop(
-            JournalWriter::create_with_limits(&path, "maximum-limit-run", false, None, limits)
-                .expect("a missing cache is valid at the maximum state limit"),
-        );
-        drop(
-            JournalWriter::create_with_limits(&path, "maximum-limit-run", false, None, limits)
+            JournalWriter::create_with_limits(&path, "state-cache-run", false, None, maximum)
                 .expect("an existing cache is valid at the maximum state limit"),
         );
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
     }
 
     #[test]
-    fn opening_journal_refuses_newer_state_without_overwriting_it() {
-        let (dir, path) = marker_fail_dir("open-newer-state-schema");
-        drop(JournalWriter::create(&path, "schema-run", false, None).expect("journal should open"));
-        let state_path =
-            persisted_state_with_schema_version(&dir, crate::RUN_STATE_SCHEMA_VERSION + 1);
-        let original_state =
-            std::fs::read(&state_path).expect("newer state file should be readable");
-
-        let error = match JournalWriter::create(&path, "schema-run", false, None) {
-            Ok(_) => panic!("opening must refuse a state from a newer runtime"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(&error, crate::JournalError::InvalidEvent(message)
-                if message.contains("unsupported state schema_version")),
-            "the refusal must name the unsupported version: {error}"
-        );
-        assert_eq!(
-            std::fs::read(&state_path).expect("newer state must remain readable"),
-            original_state,
-            "open must refuse before replacing state.json with a recomputed cache"
-        );
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
-    }
-
-    #[test]
-    fn opening_journal_refuses_out_of_range_state_schema_without_overwriting_it() {
-        let (dir, path) = marker_fail_dir("open-out-of-range-state-schema");
-        drop(JournalWriter::create(&path, "schema-run", false, None).expect("journal should open"));
-        let state_path =
-            persisted_state_with_schema_version(&dir, crate::RUN_STATE_SCHEMA_VERSION + 1);
-        let original = std::fs::read_to_string(&state_path).expect("state should be readable");
-        let old_version = format!("\"schema_version\":{}", crate::RUN_STATE_SCHEMA_VERSION + 1);
-        let oversized =
-            original.replacen(&old_version, "\"schema_version\":18446744073709551616", 1);
-        assert_ne!(
-            oversized, original,
-            "the state fixture must contain its schema version"
-        );
-        std::fs::write(&state_path, oversized.as_bytes())
-            .expect("oversized state should be written");
-        let original_state =
-            std::fs::read(&state_path).expect("oversized state should be readable");
-
-        let error = match JournalWriter::create(&path, "schema-run", false, None) {
-            Ok(_) => panic!("opening must refuse an out-of-range newer schema"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(&error, crate::JournalError::InvalidEvent(message)
-                if message.contains("unsupported state schema_version")),
-            "the refusal must identify the unsupported version: {error}"
-        );
-        assert_eq!(
-            std::fs::read(&state_path).expect("state must remain readable"),
-            original_state,
-            "open must refuse before replacing state.json with a recomputed cache"
-        );
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
-    }
-
-    fn start_run(journal: &JournalWriter) {
-        journal
-            .event(
-                "run_started",
-                json!({
-                    "generator": "marker-fail@1.0.0",
-                    "generator_path": "marker-fail",
-                    "contract_sha256": "abc",
-                    "inputs": {},
-                    "resource_hashes": [],
-
-                    "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                    "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-                }),
-            )
-            .expect("run_started should append");
-    }
-
-    #[test]
-    fn terminal_metrics_include_peer_charges() {
-        let (dir, path) = marker_fail_dir("peer-charge");
-        let writer = JournalWriter::create(&path, "run", false, None).unwrap();
-        start_run(&writer);
-        let peer = JournalWriter::create(&path, "run", false, None).unwrap();
-        peer.event("budget_charged", json!({"node":"a", "amount":1}))
-            .unwrap();
-        writer
-            .event("run_finished", json!({"status":"success"}))
-            .unwrap();
-        let journal = std::fs::read_to_string(&path).unwrap();
-        let terminal: serde_json::Value =
-            serde_json::from_str(journal.lines().last().unwrap()).unwrap();
-        assert_eq!(terminal["metrics"]["budget_charged"], 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn terminal_metrics_omit_caller_values_without_start_time() {
-        let (dir, path) = marker_fail_dir("missing-start");
+    fn terminal_metrics_require_a_start_and_fold_locked_charges() {
+        // No start yet: caller-supplied metrics are dropped, not trusted.
+        let (_dir, path) = marker_fail_dir("missing-start");
         let writer = JournalWriter::create(&path, "run", false, None).unwrap();
         writer
             .event(
@@ -1680,16 +1613,12 @@ mod tests {
                 json!({"error":"early failure", "metrics":{"budget_charged":42}}),
             )
             .unwrap();
-        let terminal: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(terminal.get("metrics").is_none());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
+        assert!(last_event(&path).get("metrics").is_none());
 
-    #[test]
-    fn control_terminal_metrics_require_a_start_and_use_locked_charges() {
+        // The single-append path applies the same rule, and once a start and
+        // a locked charge exist they win over the caller's values.
         for started in [false, true] {
-            let (dir, path) = marker_fail_dir("control-metrics");
+            let (_dir, path) = marker_fail_dir("control-metrics");
             let writer = JournalWriter::create(&path, "run", false, None).unwrap();
             if started {
                 start_run(&writer);
@@ -1706,16 +1635,26 @@ mod tests {
                 None,
             )
             .unwrap();
-            let journal = std::fs::read_to_string(&path).unwrap();
-            let terminal: serde_json::Value =
-                serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+            let terminal = last_event(&path);
             if started {
                 assert_eq!(terminal["metrics"]["budget_charged"], 3);
             } else {
                 assert!(terminal.get("metrics").is_none());
             }
-            std::fs::remove_dir_all(dir).unwrap();
         }
+
+        // A peer writer's charge is part of the locked budget the terminal
+        // event folds.
+        let (_dir, path) = marker_fail_dir("peer-charge");
+        let writer = JournalWriter::create(&path, "run", false, None).unwrap();
+        start_run(&writer);
+        let peer = JournalWriter::create(&path, "run", false, None).unwrap();
+        peer.event("budget_charged", json!({"node":"a", "amount":1}))
+            .unwrap();
+        writer
+            .event("run_finished", json!({"status":"success"}))
+            .unwrap();
+        assert_eq!(last_event(&path)["metrics"]["budget_charged"], 1);
     }
 
     #[test]
@@ -1724,7 +1663,7 @@ mod tests {
         // operation fails instead of warn-only. A directory planted at the
         // marker path makes the marker write fail on any platform with real
         // filesystem semantics (no mocks).
-        let (dir, path) = marker_fail_dir("event");
+        let (_dir, path) = marker_fail_dir("marker-event");
         let journal = JournalWriter::create(&path, "marker-fail-run", false, None)
             .expect("journal should open");
         start_run(&journal);
@@ -1739,14 +1678,40 @@ mod tests {
         );
         std::fs::remove_dir(clean_shutdown_marker_path(&path))
             .expect("marker-path directory should be removable");
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+
+        // Q2: the batch append path carries the same bar: a sealing batch
+        // whose marker write fails reports the failure instead of sealing
+        // silently without its shutdown claim.
+        let (_dir, path) = marker_fail_dir("marker-batch");
+        let journal = JournalWriter::create(&path, "marker-fail-batch", false, None)
+            .expect("journal should open");
+        start_run(&journal);
+        drop(journal);
+        std::fs::create_dir(clean_shutdown_marker_path(&path))
+            .expect("marker-path directory should be created");
+        let error = JournalWriter::append_single_event(
+            &path,
+            "marker-fail-batch",
+            "run_finished",
+            json!({ "status": "success", "metrics": {} }),
+            JournalLimits::default(),
+            None,
+        )
+        .expect_err("a failed batch terminal marker must fail the operation");
+        let crate::JournalError::Io(io) = error else {
+            panic!("expected marker I/O failure: {error}");
+        };
+        let context = super::JournalIo::context(&io).unwrap();
+        assert_eq!(context.operation, "write_shutdown_marker");
+        assert_eq!(context.path, clean_shutdown_marker_path(&path));
+        assert_eq!(io.to_string(), context.source.to_string());
     }
 
     fn audit_test_journal(
         case: &str,
         policy: policy::AuditPolicy,
         limits: policy::AuditLimits,
-    ) -> (std::path::PathBuf, camino::Utf8PathBuf, JournalWriter) {
+    ) -> (TestDir, camino::Utf8PathBuf, JournalWriter) {
         let (dir, path) = marker_fail_dir(case);
         let journal = JournalWriter::create_with_policies(
             &path,
@@ -1762,168 +1727,131 @@ mod tests {
     }
 
     #[test]
-    fn audit_policy_off_keeps_observation_records_out_of_both_streams() {
-        let (dir, path, journal) = audit_test_journal(
-            "off",
-            policy::AuditPolicy {
-                default_mode: policy::AuditMode::Off,
-                classes: std::collections::BTreeMap::new(),
-            },
-            policy::AuditLimits::from_config(&policy::AuditConfig::default()),
-        );
-        journal
-            .event(
-                "llm_delta",
-                json!({ "provider": "p", "model": "m", "index": 0, "text": "observation" }),
-            )
-            .expect("filtered observation record must not fail the run");
-        journal
-            .event(
-                "run_finished",
-                json!({ "status": "success", "metrics": {} }),
-            )
-            .expect("durable record must append");
-        let durable = std::fs::read_to_string(&path).expect("journal should read");
-        assert!(!durable.contains("llm_delta"));
-        assert!(durable.contains("run_finished"));
-        assert!(
-            !super::audit_path_for(&path).exists(),
-            "a policy that persists no observation record must not create the stream"
-        );
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
-    }
-
-    #[test]
-    fn audit_digest_replaces_the_payload_with_its_digest() {
-        let (dir, path, journal) = audit_test_journal(
-            "digest",
-            policy::AuditPolicy {
-                default_mode: policy::AuditMode::Digest,
-                classes: std::collections::BTreeMap::new(),
-            },
-            policy::AuditLimits::from_config(&policy::AuditConfig::default()),
-        );
-        journal
-            .event(
-                "llm_delta",
-                json!({ "provider": "p", "model": "m", "index": 0, "text": "super-secret" }),
-            )
-            .expect("digest record should append");
-        journal
-            .event(
-                "run_finished",
-                json!({ "status": "success", "metrics": {} }),
-            )
-            .expect("durable record must append");
-        let audit = std::fs::read_to_string(super::audit_path_for(&path))
-            .expect("audit stream should exist");
-        assert!(audit.contains("llm_delta"));
-        assert!(
-            !audit.contains("super-secret"),
-            "digest must not retain content"
-        );
-        assert!(audit.contains("sha256"));
-        let durable = std::fs::read_to_string(&path).expect("journal should read");
-        assert!(!durable.contains("llm_delta"));
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
-    }
-
-    #[test]
-    fn queued_admission_sync_failure_propagates_from_append() {
-        assert!(super::event_requires_journal_sync("run_queued"));
-        assert!(super::event_requires_journal_sync("run_finished"));
-        assert!(super::event_requires_journal_sync("operation_started"));
-        assert!(!super::event_requires_journal_sync("run_started"));
-        assert!(!super::event_requires_journal_sync("step_started"));
-
-        let (dir, path) = marker_fail_dir("queued-sync");
-        JournalWriter::create(&path, "queued-sync", false, None).expect("journal should open");
-        JournalWriter::append_single_event(
-            &path,
-            "queued-sync",
-            "run_started",
-            json!({
-                "generator": "sync-test@0.1.0",
-                "generator_path": "sync-test",
-                "contract_sha256": "abc",
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            }),
-            JournalLimits::default(),
-            None,
-        )
-        .expect("run_started should append");
-
-        super::fail_next_journal_sync_for_test();
-        let error = JournalWriter::append_single_event(
-            &path,
-            "queued-sync",
-            "run_queued",
-            json!({
-                "generator": "sync-test@0.1.0",
-                "generator_path": "sync-test",
-                "contract_sha256": "abc",
-                "inputs": {},
-                "resource_hashes": [],
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-                "priority": 0,
-                "parent_run_id": "parent",
-            }),
-            JournalLimits::default(),
-            None,
-        )
-        .expect_err("a failed admission sync must reach the append caller");
-        assert!(
-            matches!(error, super::JournalError::Io(_)),
-            "the injected sync failure must propagate: {error}"
-        );
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
-    }
-
-    #[test]
-    fn unresolved_llm_liability_sync_failure_propagates_from_append() {
-        assert!(super::event_requires_journal_sync("llm_cost_unresolved"));
-
-        let (dir, path) = marker_fail_dir("llm-liability-sync");
-        JournalWriter::create(&path, "llm-liability-sync", false, None)
-            .expect("journal should open");
-        super::fail_next_journal_sync_for_test();
-        let error = JournalWriter::append_single_event(
-            &path,
-            "llm-liability-sync",
-            "llm_cost_unresolved",
-            json!({
-                "node": "llm",
-                "provider": "test",
-                "model": "test",
-                "tokens": {
-                    "input": 1,
-                    "output": 0,
-                    "cached_input": 0,
-                    "cache_creation_input": 0,
+    fn audit_modes_project_observation_records() {
+        for (case, mode, audit_projection) in [
+            ("off", policy::AuditMode::Off, None),
+            ("digest", policy::AuditMode::Digest, Some("sha256")),
+        ] {
+            let (_dir, path, journal) = audit_test_journal(
+                case,
+                policy::AuditPolicy {
+                    default_mode: mode,
+                    classes: std::collections::BTreeMap::new(),
                 },
-                "liability": "actual_cost_unrepresentable",
-            }),
-            JournalLimits::default(),
-            None,
-        )
-        .expect_err("liability sync failure must reach the append caller");
-        assert!(
-            matches!(error, super::JournalError::Io(_)),
-            "the injected sync failure must propagate: {error}"
-        );
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
+                policy::AuditLimits::from_config(&policy::AuditConfig::default()),
+            );
+            journal
+                .event(
+                    "llm_delta",
+                    json!({ "provider": "p", "model": "m", "index": 0, "text": "super-secret" }),
+                )
+                .expect("an observation record must not fail the run");
+            journal
+                .event(
+                    "run_finished",
+                    json!({ "status": "success", "metrics": {} }),
+                )
+                .expect("durable record must append");
+            let durable = std::fs::read_to_string(&path).expect("journal should read");
+            assert!(!durable.contains("llm_delta"));
+            assert!(durable.contains("run_finished"));
+            match audit_projection {
+                None => assert!(
+                    !super::audit_path_for(&path).exists(),
+                    "a policy that persists no observation record must not create the stream"
+                ),
+                Some(projection) => {
+                    let audit = std::fs::read_to_string(super::audit_path_for(&path))
+                        .expect("audit stream should exist");
+                    assert!(audit.contains("llm_delta"));
+                    assert!(
+                        !audit.contains("super-secret"),
+                        "digest must not retain content"
+                    );
+                    assert!(audit.contains(projection));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn event_sync_failure_propagates_from_append() {
+        for kind in [
+            "run_queued",
+            "run_finished",
+            "operation_started",
+            "llm_cost_unresolved",
+        ] {
+            assert!(super::event_requires_journal_sync(kind));
+        }
+        for kind in ["run_started", "step_started"] {
+            assert!(!super::event_requires_journal_sync(kind));
+        }
+
+        for (kind, started, payload, failure) in [
+            (
+                "run_queued",
+                true,
+                json!({
+                    "generator": "sync-test@0.1.0",
+                    "generator_path": "sync-test",
+                    "contract_sha256": "abc",
+                    "inputs": {},
+                    "resource_hashes": [],
+                    "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                    "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+                    "priority": 0,
+                    "parent_run_id": "parent",
+                }),
+                "a failed admission sync must reach the append caller",
+            ),
+            (
+                "llm_cost_unresolved",
+                false,
+                json!({
+                    "node": "llm",
+                    "provider": "test",
+                    "model": "test",
+                    "tokens": {
+                        "input": 1,
+                        "output": 0,
+                        "cached_input": 0,
+                        "cache_creation_input": 0,
+                    },
+                    "liability": "actual_cost_unrepresentable",
+                }),
+                "liability sync failure must reach the append caller",
+            ),
+        ] {
+            let (_dir, path) = marker_fail_dir(kind);
+            let journal =
+                JournalWriter::create(&path, "sync-run", false, None).expect("journal should open");
+            if started {
+                start_run(&journal);
+            }
+            drop(journal);
+            super::fail_next_journal_sync_for_test();
+            let error = JournalWriter::append_single_event(
+                &path,
+                "sync-run",
+                kind,
+                payload,
+                JournalLimits::default(),
+                None,
+            )
+            .expect_err(failure);
+            assert!(
+                matches!(error, super::JournalError::Io(_)),
+                "the injected sync failure must propagate: {error}"
+            );
+        }
     }
 
     #[test]
     fn audit_limit_breach_degrades_without_failing_the_run() {
         let mut limits = policy::AuditLimits::from_config(&policy::AuditConfig::default());
         limits.max_event_count = Some(1);
-        let (dir, path, journal) =
+        let (_dir, path, journal) =
             audit_test_journal("degrade", policy::AuditPolicy::default(), limits);
         journal
             .event(
@@ -1950,12 +1878,11 @@ mod tests {
             .expect("audit stream should exist");
         assert!(audit.contains("first"));
         assert!(!audit.contains("second"));
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
     }
 
     #[test]
     fn observation_repair_uses_audit_bounds_and_never_blocks_continuation() {
-        let (dir, path) = marker_fail_dir("repair-boundary");
+        let (_dir, path) = marker_fail_dir("repair-boundary");
         let durable_limits = JournalLimits {
             scan_window_bytes: Some(4 * 1024),
             ..JournalLimits::default()
@@ -2029,8 +1956,6 @@ mod tests {
         assert!(durable.contains("audit_degraded"));
         assert!(durable.contains("run_resumed"));
         assert!(!durable.contains("dropped"));
-        drop(reopened);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Unix-only: the fault needs a dangling audit symlink (privilege-free
@@ -2048,7 +1973,7 @@ mod tests {
         // synthetic sentinel proves the fixture really carries the secret,
         // then asserts redaction at the emission boundary.
         let sentinel = format!("SENTINEL_{}", uuid::Uuid::now_v7().simple());
-        let (dir, path, journal) = audit_test_journal(
+        let (_dir, path, journal) = audit_test_journal(
             "redact",
             policy::AuditPolicy {
                 default_mode: policy::AuditMode::Full,
@@ -2150,7 +2075,6 @@ mod tests {
             !logs.contains(&sentinel),
             "planted secret value must never reach the log: {logs}"
         );
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
     }
 
     #[test]
@@ -2181,7 +2105,7 @@ mod tests {
             "metrics-slots",
             "metrics-signal",
         ] {
-            let (dir, standalone) = marker_fail_dir(case);
+            let (_dir, standalone) = marker_fail_dir(case);
             let root = standalone.parent().unwrap();
             let path = root.join("run/meta/journal.jsonl");
             start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
@@ -2223,7 +2147,6 @@ mod tests {
                     matches!(Lease::acquire(root), Err(message) if message.starts_with("cannot open OTLP metrics store lock"))
                 );
             }
-            fs::remove_dir_all(dir).unwrap();
         }
 
         // Unreadable marker content no longer blocks the terminal append.
@@ -2231,7 +2154,7 @@ mod tests {
         // metrics reader keeps fail-closing on it instead of silently
         // omitting the event from cumulative totals.
         {
-            let (dir, standalone) = marker_fail_dir("metrics-invalid");
+            let (_dir, standalone) = marker_fail_dir("metrics-invalid");
             let root = standalone.parent().unwrap();
             let path = root.join("run/meta/journal.jsonl");
             start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
@@ -2259,13 +2182,12 @@ mod tests {
             );
             fs::remove_file(&pending).unwrap();
             drop(lease);
-            fs::remove_dir_all(dir).unwrap();
         }
 
         // A broken staging slot leaves the old range truthful, and a later
         // success unions over the missed seq: no lost seq in the range.
         {
-            let (dir, standalone) = marker_fail_dir("metrics-staged");
+            let (_dir, standalone) = marker_fail_dir("metrics-staged");
             let root = standalone.parent().unwrap();
             let path = root.join("run/meta/journal.jsonl");
             start_run(&JournalWriter::create(&path, "run", false, None).unwrap());
@@ -2317,57 +2239,6 @@ mod tests {
                 "the repaired update must re-cover the missed seq"
             );
             drop(lease);
-            fs::remove_dir_all(dir).unwrap();
         }
-    }
-
-    #[test]
-    fn failed_terminal_marker_fails_the_batch_operation() {
-        // Q2: the batch append path carries the same bar: a sealing batch
-        // whose marker write fails reports the failure instead of sealing
-        // silently without its shutdown claim.
-        let (dir, path) = marker_fail_dir("batch");
-        JournalWriter::create(&path, "marker-fail-batch", false, None)
-            .expect("journal should open");
-        JournalWriter::append_single_event(
-            &path,
-            "marker-fail-batch",
-            "run_started",
-            json!({
-                "generator": "marker-fail@1.0.0",
-                "generator_path": "marker-fail",
-                "contract_sha256": "abc",
-                "inputs": {},
-                "resource_hashes": [],
-
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            }),
-            JournalLimits::default(),
-            None,
-        )
-        .expect("run_started should append");
-        std::fs::create_dir(clean_shutdown_marker_path(&path))
-            .expect("marker-path directory should be created");
-        let error = JournalWriter::append_single_event(
-            &path,
-            "marker-fail-batch",
-            "run_finished",
-            json!({ "status": "success", "metrics": {} }),
-            JournalLimits::default(),
-            None,
-        )
-        .expect_err("a failed batch terminal marker must fail the operation");
-        let crate::JournalError::Io(io) = error else {
-            panic!("expected marker I/O failure: {error}");
-        };
-        let context = super::JournalIo::context(&io).unwrap();
-        assert_eq!(context.operation, "write_shutdown_marker");
-        assert_eq!(context.path, clean_shutdown_marker_path(&path));
-        assert_eq!(io.to_string(), context.source.to_string());
-        std::fs::remove_dir(clean_shutdown_marker_path(&path))
-            .expect("marker-path directory should be removable");
-        std::fs::remove_dir_all(&dir).expect("test dir should be removed");
     }
 }
