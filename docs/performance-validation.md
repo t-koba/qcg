@@ -152,7 +152,7 @@ carries the journal's revision stamp (file identity, length, plus modification t
 stamp-checks journals on every directory enumeration and, on the complete
 shared fast path, re-enumerates plus stamp-checks before concluding a
 generator-filtered result
-(`shared_new_generator_first_finds_replaced_journal`). Facts whose revision stamp moved
+(`replaced_journal_found_by_new_generator_first_with_changed_or_unchanged_stamp`). Facts whose revision stamp moved
 — or was never known — are dropped and re-read, while unchanged runs cost
 only metadata stats and map filtering, never journal reads
 (`shared_absent_generator_returns_empty_without_journal_reads`). The background shared rescan stamp-validates the cached facts (stats
@@ -160,12 +160,11 @@ only) and invalidates the
 index when a stamp moved, so a replacement into a generator that already has
 a bucket is reflected after the next successful shared rescan (default sleep 5s between successful passes; longer after failures) and is found by the next filtered page through the census instead of
 hiding behind the populated bucket
-(`populated_bucket_replacement_found_without_state_filter`,
-`populated_bucket_limit_one_first_page_finds_newer_replacement`), as is a
-replacement that changes state while another run still matches the stale
-probe (`populated_bucket_replacement_found_with_state_filter`), or a
-replacement newer than the since bound while the bucket's older rows are
-skipped (`populated_bucket_replacement_found_with_since_filter`).
+(`populated_bucket_replacement_found_without_state_filter`, which also
+walks the limit-1 continuation past a multi-row bucket), as is a
+replacement that changes state or lands newer than the since bound while
+the bucket's older rows are skipped
+(`populated_bucket_replacement_found_across_filters`).
 Fresh per-row validation discovers replacements only on
 rows the page actually examines (`a_replaced_journal_reorders_the_page_it_is_listed_on`)
 and reorders through the census repair path. Boundary: until the next rescan,
