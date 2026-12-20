@@ -83,22 +83,6 @@ pub fn read_output_manifest_with_limits(
     )
 }
 
-/// Default-policy convenience for tests and standalone fixture exports.
-#[cfg(any(test, feature = "test-support"))]
-pub fn read_output_manifest_file(
-    file: std::fs::File,
-    max_bytes: Option<u64>,
-) -> io::Result<OutputManifest> {
-    read_output_manifest_file_with_bounds(
-        file,
-        OutputLimits::from_runtime_with_limits(
-            &RuntimeLimits::default(),
-            &policy::OperationalLimits::default(),
-        )?,
-        max_bytes,
-    )
-}
-
 pub fn read_output_manifest_with_bounds(
     workspace: &Utf8Path,
     limits: OutputLimits,

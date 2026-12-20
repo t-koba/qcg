@@ -43,10 +43,6 @@ pub fn deterministic_registry() -> StepRegistry {
     )
 }
 
-pub fn deterministic_registry_with_mcp(mcp: Arc<McpRuntime>) -> StepRegistry {
-    deterministic_registry_with_mcp_and_operational_limits(mcp, OperationalLimits::default())
-}
-
 pub fn deterministic_registry_with_mcp_and_operational_limits(
     mcp: Arc<McpRuntime>,
     operational_limits: OperationalLimits,

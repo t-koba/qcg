@@ -1002,14 +1002,6 @@ pub fn load_llm_runtime_with_container_timeouts(
     Ok(Arc::new(runtime))
 }
 
-/// Assembles the full application step registry, resolving the LLM runtime
-/// from an explicit providers path or the standard search locations.
-pub fn app_registry_with_providers(
-    providers_path: Option<&Utf8Path>,
-) -> Result<engine::StepRegistry, ServiceError> {
-    Ok(app_registry(load_llm_runtime(providers_path)?))
-}
-
 pub fn built_in_step_param_schemas() -> BTreeMap<String, Value> {
     let mut registry = deterministic_registry();
     llm_steps::register_fake_llm_steps(&mut registry);

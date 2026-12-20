@@ -389,10 +389,6 @@ impl SearchRuntime {
         profile.configuration_error().map_or(Ok(profile), Err)
     }
 
-    pub fn default_provider(&self) -> Option<&str> {
-        self.default_provider.as_deref()
-    }
-
     pub fn provider_ids(&self) -> Vec<&str> {
         self.profiles.keys().map(String::as_str).collect()
     }

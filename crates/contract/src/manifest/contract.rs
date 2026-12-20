@@ -111,16 +111,6 @@ impl Contract {
         policy::resolve_effective_audit(&mut self.manifest.audit, raise, floor);
     }
 
-    /// Load a contract with the default operational limits, enforcing an
-    /// explicit manifest size limit only when set. `None` means no mechanistic
-    /// limit; the caller sets a max only when desired.
-    pub fn load_with_limit(
-        root: impl AsRef<Utf8Path>,
-        max_bytes: Option<usize>,
-    ) -> Result<Self, ContractError> {
-        Self::load_classified(root, max_bytes).map_err(|(error, _)| error)
-    }
-
     /// The static rule identifies the failing check without exposing source text.
     /// Convenience entry point using `OperationalLimits::default()`. Production
     /// callers with a runtime policy use
@@ -143,14 +133,6 @@ impl Contract {
         limits: &policy::OperationalLimits,
     ) -> Result<Self, (ContractError, LoadRule)> {
         Self::load_checked(root, max_bytes, limits, true)
-    }
-
-    /// Only for verified run packages whose output bounds were fixed at
-    /// admission. Convenience entry point using `OperationalLimits::default()`;
-    /// production callers with a runtime policy use
-    /// [`Self::load_pinned_with_operational_limits`].
-    pub fn load_pinned(root: impl AsRef<Utf8Path>) -> Result<Self, ContractError> {
-        Self::load_pinned_with_operational_limits(root, &policy::OperationalLimits::default())
     }
 
     /// Only for verified run packages whose output bounds were fixed at admission.

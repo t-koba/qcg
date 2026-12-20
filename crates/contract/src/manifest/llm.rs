@@ -460,20 +460,6 @@ impl RuntimeLimits {
         self.collection_limits_with_outputs(limits, true)
     }
 
-    /// Default-policy convenience for tests. Production callers pass the
-    /// active contract's operational limits explicitly.
-    #[cfg(test)]
-    pub fn resolved_file_count_limit(&self) -> Result<Option<usize>, ContractError> {
-        self.resolved_file_count_limit_with(&policy::OperationalLimits::default())
-    }
-
-    /// Default-policy convenience for tests. Production callers pass the
-    /// active contract's operational limits explicitly.
-    #[cfg(test)]
-    pub fn collection_limits(&self) -> Result<CollectionLimits, ContractError> {
-        self.collection_limits_with(&policy::OperationalLimits::default())
-    }
-
     pub(super) fn collection_limits_with_outputs(
         &self,
         limits: &policy::OperationalLimits,
