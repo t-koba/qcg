@@ -23,6 +23,30 @@ fn write_generator(generator: &camino::Utf8Path, manifest: &str) {
         .expect("generator manifest should be written");
 }
 
+/// Writes `manifest` (and an optional agent `prompt`) as `root/generator`,
+/// starts the `generator` run with `inputs`, and returns the service and run id.
+async fn start_manifest_run(
+    root: &camino::Utf8Path,
+    inputs: BTreeMap<String, Value>,
+    manifest: &str,
+    prompt: Option<&str>,
+) -> (LocalService, String) {
+    write_generator(&root.join("generator"), manifest);
+    if let Some(prompt) = prompt {
+        std::fs::write(root.join("generator/prompts/agent.j2"), prompt).expect("prompt");
+    }
+    let service = test_service(vec![root.to_owned()], root.join("runs"));
+    let id = service
+        .start_run(StartRun {
+            generator_id: "generator".into(),
+            inputs,
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    (service, id)
+}
+
 /// Root of the checked-in generator fixtures.
 fn fixture_generators() -> Utf8PathBuf {
     Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")
@@ -183,60 +207,13 @@ async fn cancel_accepted_interaction<T>(
     );
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn resume_after_confirmation_replays_prior_steps_and_runs_side_effect_once() {
-    let (_runs, service, id, confirm) = confirming_run("confirmation-resume").await;
-    let confirmation_events: Vec<Value> = read_merged_journal_events(&service, id.clone())
-        .await
-        .into_iter()
-        .filter(|event| event["t"] == "confirm_request")
-        .collect();
-    assert_eq!(
-        confirmation_events.len(),
-        1,
-        "the engine's file-bearing confirmation event must not be duplicated by lifecycle settlement"
-    );
-    assert!(
-        confirmation_events[0]
-            .get("files")
-            .and_then(Value::as_array)
-            .is_some()
-    );
-    service
-        .confirm(
-            id.clone(),
-            confirm.id.clone(),
-            ConfirmDecision {
-                decision: ConfirmationDecision::Approve,
-            },
-        )
-        .await
-        .expect("confirmation should resume run");
-    let snapshot = wait_for_terminal_snapshot(&service, &id).await;
-    assert_eq!(snapshot.state, RunStatus::Succeeded);
-    let journal = read_journal_string(&service, id).await;
-    let approved_effects = journal
-        .lines()
-        .filter(|line| {
-            line.contains("\"t\":\"side_effect\"")
-                && line.contains("\"node\":\"effect\"")
-                && line.contains("\"decision\":\"approved_by_user\"")
-        })
-        .count();
-    assert_eq!(
-        approved_effects, 1,
-        "confirmed side effect must execute once"
-    );
-    assert!(!confirm.id.is_empty());
-}
-
 #[tokio::test]
 async fn foreach_items_accepts_expressions() {
     let root = fresh_root("foreach-expression");
     let runs = root.join("runs");
-    write_generator(
-        &root.join("generator"),
+    let (service, id) = start_manifest_run(
+        &root,
+        BTreeMap::from([("sites".into(), json!(["a", "b"]))]),
         r#"
 [generator]
 id = "generator"
@@ -280,16 +257,9 @@ fs_write = ["workspace"]
 
 [permissions.containers]
 enabled = false"#,
-    );
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::from([("sites".into(), json!(["a", "b"]))]),
-            ..Default::default()
-        })
-        .await
-        .expect("expression foreach should start");
+        None,
+    )
+    .await;
     let snapshot = wait_for_terminal_snapshot(&service, &id).await;
     assert_eq!(snapshot.state, RunStatus::Succeeded);
     for path in ["emit_sites[0]/write_site", "emit_sites[1]/write_site"] {
@@ -653,10 +623,7 @@ name = "ask_ok"
 async fn an_agent_command_removes_an_earlier_steps_pin_and_resumes_after_an_answer() {
     // This file was already pinned by another node, not written by this agent.
     let root = fresh_root("earlier-step-removed-file-resume");
-    let runs = root.join("runs");
-    write_generator(
-        &root.join("generator"),
-        r#"
+    let (service, id) = start_manifest_run(&root, BTreeMap::new(), r#"
 [generator]
 id = "generator"
 name = "Generator"
@@ -709,27 +676,12 @@ side_effects_scope = "invocation"
 fs_write = ["workspace"]
 
 [permissions.containers]
-enabled = false"#,
-    );
-    std::fs::write(
-        root.join("generator/prompts/agent.j2"),
-        r#"Remove the earlier output, then ask me before finishing.
+enabled = false"#, Some(r#"Remove the earlier output, then ask me before finishing.
 
 FAKE_TOOL_SEQUENCE: [{"name":"remove_note","args":{},"id":"call-1"},{"name":"ask_ok","args":{"question":"Continue?","options":["yes"]},"id":"call-2"}]
 FAKE_AGENT_FINAL:
 done
-"#,
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
+"#)).await;
     let waiting = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     let question = waiting.question.expect("the agent must ask the user");
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
@@ -794,10 +746,7 @@ done
 #[tokio::test]
 async fn removal_fact_survives_tool_output_guardrail_failure_before_checkpoint() {
     let root = fresh_root("agent-removal-before-checkpoint");
-    let runs = root.join("runs");
-    write_generator(
-        &root.join("generator"),
-        r#"
+    let (service, id) = start_manifest_run(&root, BTreeMap::new(), r#"
 [generator]
 id = "generator"
 name = "Generator"
@@ -841,27 +790,12 @@ side_effects_scope = "invocation"
 fs_write = ["workspace"]
 
 [permissions.containers]
-enabled = false"#,
-    );
-    std::fs::write(
-        root.join("generator/prompts/agent.j2"),
-        r#"Write the note and remove it.
+enabled = false"#, Some(r#"Write the note and remove it.
 
 FAKE_TOOL_SEQUENCE: [{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"}},{"name":"remove_note","args":{}}]
 FAKE_AGENT_FINAL:
 done
-"#,
-    )
-    .expect("prompt");
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("agent run should start");
+"#)).await;
     let terminal = wait_for_terminal_snapshot(&service, &id).await;
     assert_eq!(
         terminal.state,
@@ -927,10 +861,10 @@ async fn resume_does_not_restore_updated_file_inputs() {
     // E06: a completed step may legitimately update a file input; the
     // resume must not overwrite it with the original upload bytes.
     let root = fresh_root("resume-file-input");
-    let runs = root.join("runs");
-    write_generator(
-        &root.join("generator"),
-        r#"
+    let (service, id) = start_manifest_run(&root, BTreeMap::from([(
+                "note".into(),
+                json!({ "name": "note.txt", "text": "original" }),
+            )]), r#"
 [generator]
 id = "generator"
 name = "Generator"
@@ -970,20 +904,7 @@ id = "basic"
 [[inputs.stages.fields]]
 id = "note"
 required = true
-type = "file""#,
-    );
-    let service = test_service(vec![root.clone()], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::from([(
-                "note".into(),
-                json!({ "name": "note.txt", "text": "original" }),
-            )]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
+type = "file""#, None).await;
     let waiting = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     let question = waiting.question.expect("question");
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
@@ -1012,47 +933,6 @@ type = "file""#,
     );
     drop(service);
     let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn agent_unanswered_question_id_survives_restart() {
-    // E08: restarting while an agent AskUser question is pending must
-    // re-issue the stored call with the same question identity, without
-    // depending on the model regenerating an identical call.
-    let root = TempGuard(temp_run_dir("agent-ask-restart"));
-    let (service, id) = start_ask_agent(
-        &root.0,
-        3,
-        r#"[{"name":"ask_mode","args":{"question":"Choose mode","options":["brief","detailed"]}}]"#,
-    )
-    .await;
-    let first = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
-    let question_id = first.question.expect("pending question").id;
-    drop(service);
-    // Rehydrate the same store; the pending call is re-issued verbatim.
-    let restored = restart_service(vec![root.0.clone()], root.0.join("runs")).await;
-    let second = wait_for_snapshot(&restored, &id, RunStatus::Waiting).await;
-    assert_eq!(
-        second
-            .question
-            .as_ref()
-            .map(|question| question.id.as_str()),
-        Some(question_id.as_str()),
-        "the restarted run must present the same question identity"
-    );
-    restored
-        .answer(
-            id.clone(),
-            question_id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("brief"))]),
-            },
-        )
-        .await
-        .expect("answer after restart");
-    let terminal = wait_for_terminal_snapshot(&restored, &id).await;
-    assert_eq!(terminal.state, RunStatus::Succeeded);
-    drop(restored);
 }
 
 #[cfg(unix)]
@@ -1423,8 +1303,19 @@ async fn run_bundle_archive(
 }
 
 #[tokio::test]
-async fn run_bundle_contains_snapshot_journal_and_artifacts() {
-    let (runs, service, id, _) = answered_fixture_run("run-bundle").await;
+async fn answered_fixture_run_completes_and_bundles_snapshot_journal_and_artifacts() {
+    // Admission-time answers keyed by bare node id are never honored
+    // (question ids bind the full resolved content, E08f), so this
+    // covers the interactive path: the run waits, the returned prompt
+    // id is answered, and the run completes with the answered artifact.
+    let (runs, service, id, snapshot) = answered_fixture_run("run-bundle").await;
+    assert!(snapshot.question.is_none());
+    let workspace = run_workspace_dir(&runs.join(&id));
+    assert!(
+        std::fs::read_to_string(workspace.join("answer.txt"))
+            .expect("answer artifact should exist")
+            .contains("mode=brief")
+    );
     let mut archive = run_bundle_archive(&service, &id).await;
     let mut names = archive
         .file_names()
@@ -1464,27 +1355,24 @@ async fn run_bundle_contains_snapshot_journal_and_artifacts() {
 }
 
 #[tokio::test]
-async fn api_answers_complete_run_without_interaction() {
-    // Admission-time answers keyed by bare node id are never honored
-    // (question ids bind the full resolved content, E08f), so this
-    // covers the interactive path: the run waits, the returned prompt
-    // id is answered, and the run completes with the answered artifact.
-    let (runs, _service, id, snapshot) = answered_fixture_run("preprovisioned-answers").await;
-    assert!(snapshot.question.is_none());
-    let workspace = run_workspace_dir(&runs.join(&id));
-    assert!(
-        std::fs::read_to_string(workspace.join("answer.txt"))
-            .expect("answer artifact should exist")
-            .contains("mode=brief")
+async fn approved_confirmation_is_digest_bound_and_executes_the_side_effect_once() {
+    let (_runs, service, id, confirm) = confirming_run("confirmation-resume").await;
+    let confirmation_events: Vec<Value> = read_merged_journal_events(&service, id.clone())
+        .await
+        .into_iter()
+        .filter(|event| event["t"] == "confirm_request")
+        .collect();
+    assert_eq!(
+        confirmation_events.len(),
+        1,
+        "the engine's file-bearing confirmation event must not be duplicated by lifecycle settlement"
     );
-    let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
-async fn digest_bound_confirmation_authorizes_the_exact_operation() {
-    let (_runs, service, id, confirm) = confirming_run("digest-bound-confirmation").await;
-    // Only the digest-bound confirmation journaled for this exact
-    // operation authorizes it.
+    assert!(
+        confirmation_events[0]
+            .get("files")
+            .and_then(Value::as_array)
+            .is_some()
+    );
     assert!(
         confirm.id.starts_with("effect:command:"),
         "confirmation must bind the operation digest"
@@ -1503,14 +1391,22 @@ async fn digest_bound_confirmation_authorizes_the_exact_operation() {
     assert_eq!(snapshot.state, RunStatus::Succeeded);
     assert!(snapshot.confirm.is_none());
     let journal = read_journal_string(&service, id).await;
-    assert!(
-        journal
-            .lines()
-            .any(|line| line.contains("\"t\":\"side_effect\"")
+    let approved_effects: Vec<&str> = journal
+        .lines()
+        .filter(|line| {
+            line.contains("\"t\":\"side_effect\"")
                 && line.contains("\"node\":\"effect\"")
                 && line.contains("\"decision\":\"approved_by_user\"")
-                && !line.contains("approved_by_bulk")),
-        "approved side effect must execute"
+        })
+        .collect();
+    assert_eq!(
+        approved_effects.len(),
+        1,
+        "confirmed side effect must execute once"
+    );
+    assert!(
+        !approved_effects[0].contains("approved_by_bulk"),
+        "the user's approval must not be recorded as a bulk approval"
     );
 }
 
@@ -1684,8 +1580,12 @@ enabled = false"#,
 async fn nested_foreach_restores_parent_item_and_addresses_every_iteration() {
     let root = fresh_root("nested-foreach");
     let runs = root.join("runs");
-    write_generator(
-        &root.join("generator"),
+    let (service, id) = start_manifest_run(
+        &root,
+        BTreeMap::from([
+            ("outer".into(), json!(["a", "b"])),
+            ("inner".into(), json!(["x", "y"])),
+        ]),
         r#"
 [generator]
 id = "nested-foreach"
@@ -1755,19 +1655,9 @@ type = "write"
 [blocks.inner_body.params]
 output_file = "inner-{{ item }}.txt"
 content = "{{ item }}""#,
-    );
-    let service = test_service(vec![root], runs.clone());
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::from([
-                ("outer".into(), json!(["a", "b"])),
-                ("inner".into(), json!(["x", "y"])),
-            ]),
-            ..Default::default()
-        })
-        .await
-        .expect("nested foreach run should start");
+        None,
+    )
+    .await;
     let snapshot = wait_for_snapshot(&service, &id, RunStatus::Succeeded).await;
     assert_eq!(snapshot.state, RunStatus::Succeeded);
     let workspace = run_workspace_dir(&runs.join(&id));
@@ -1870,38 +1760,6 @@ async fn rehydrate_restores_accepted_answers_from_journal() {
 
 /// Journals one pending MCP interaction with a public waiting event and
 /// returns the run record, the private pending sidecar and the elicitation.
-fn synthetic_mcp_interaction(
-    root: &camino::Utf8Path,
-    id: &str,
-    binding: &str,
-    pending_key: &str,
-    request: &Value,
-    request_state: &str,
-) -> (RunRecord, Utf8PathBuf, engine::McpElicitation) {
-    let record = synthetic_hitl_record(root, id);
-    let meta = run_meta_dir(&record.run_dir);
-    let private = meta.join("mcp-url/pending.json");
-    let binding = binding.to_string();
-    let elicitation = engine::McpElicitation::new("server/tool", &[(&binding, request)]).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .mcp_input_pending(
-            json!({"pending_key":pending_key,"node":"ask"}),
-            &elicitation,
-            Some(request_state.into()),
-        )
-        .unwrap();
-    journal
-        .event(
-            "run_waiting",
-            json!({"node":"ask", "question_id":elicitation.question.id,
-                "question":engine::journal_question(&elicitation.question)}),
-        )
-        .unwrap();
-    (record, private, elicitation)
-}
-
 /// Asserts no bundle entry carries a `private` string or the private
 /// interaction directory, and that the snapshot names the question.
 async fn assert_bundle_excludes_private(
@@ -1931,19 +1789,46 @@ async fn assert_bundle_excludes_private(
 /// Runs one private MCP interaction through its public lifecycle: the
 /// snapshot exposes the question, the public files and bundle exclude
 /// `private`, and cancellation clears the private sidecar.
+/// Runs one private MCP interaction carrying `requests` through its public
+/// lifecycle: the snapshot exposes the question, the public files and bundle
+/// exclude every `private` string, and cancellation clears the private sidecar.
 async fn mcp_private_interaction(
     name: &str,
-    request: &Value,
-    binding: &str,
+    requests: &[(&str, Value)],
     pending_key: &str,
     request_state: &str,
     private: &[&str],
 ) -> api::FormSpec {
     let root = temp_run_dir(name);
     let id = uuid::Uuid::now_v7().to_string();
-    let (record, private_path, elicitation) =
-        synthetic_mcp_interaction(&root, &id, binding, pending_key, request, request_state);
+    let record = synthetic_hitl_record(&root, &id);
     let meta = run_meta_dir(&record.run_dir);
+    let private_path = meta.join("mcp-url/pending.json");
+    let bindings: Vec<(String, Value)> = requests
+        .iter()
+        .map(|(binding, request)| (binding.to_string(), request.clone()))
+        .collect();
+    let request_refs: Vec<(&String, &Value)> = bindings
+        .iter()
+        .map(|(binding, request)| (binding, request))
+        .collect();
+    let elicitation = engine::McpElicitation::new("server/tool", &request_refs).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), &id, false, None).unwrap();
+    journal
+        .mcp_input_pending(
+            json!({"pending_key":pending_key,"node":"ask"}),
+            &elicitation,
+            Some(request_state.into()),
+        )
+        .unwrap();
+    journal
+        .event(
+            "run_waiting",
+            json!({"node":"ask", "question_id":elicitation.question.id,
+                "question":engine::journal_question(&elicitation.question)}),
+        )
+        .unwrap();
     for public in ["journal.jsonl", "state.json"] {
         let bytes = std::fs::read_to_string(meta.join(public)).unwrap();
         for secret in private {
@@ -1974,14 +1859,25 @@ async fn mcp_private_interaction(
 }
 
 #[tokio::test]
-async fn mcp_url_bundle_excludes_live_private_question_and_state() {
+async fn mcp_bundle_excludes_private_url_and_form_question_state() {
     let question = mcp_private_interaction(
-        "mcp-url-bundle",
-        &json!({"method":"elicitation/create","params":{
-            "mode":"url", "message":"synthetic-bundle-message",
-            "url":"https://example.test/?token=synthetic-bundle-url",
-        }}),
-        "synthetic-bundle-binding",
+        "mcp-private-bundle",
+        &[
+            (
+                "synthetic-bundle-binding",
+                json!({"method":"elicitation/create","params":{
+                    "mode":"url", "message":"synthetic-bundle-message",
+                    "url":"https://example.test/?token=synthetic-bundle-url",
+                }}),
+            ),
+            (
+                "private-form-binding",
+                json!({"method":"elicitation/create","params":{
+                    "message":"synthetic-private-form-prompt",
+                    "requestedSchema":{"type":"object","description":"synthetic-private-form-schema"},
+                }}),
+            ),
+        ],
         "test-pending",
         "synthetic-bundle-state",
         &[
@@ -1989,6 +1885,9 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
             "synthetic-bundle-url",
             "synthetic-bundle-state",
             "synthetic-bundle-binding",
+            "synthetic-private-form-prompt",
+            "synthetic-private-form-schema",
+            "private-form-binding",
         ],
     )
     .await;
@@ -1997,26 +1896,6 @@ async fn mcp_url_bundle_excludes_live_private_question_and_state() {
             .url
             .contains("synthetic-bundle-url")
     );
-}
-
-#[tokio::test]
-async fn mcp_form_bundle_excludes_private_prompt_and_schema() {
-    let question = mcp_private_interaction(
-        "mcp-form-private-bundle",
-        &json!({"method":"elicitation/create","params":{
-            "message":"synthetic-private-form-prompt",
-            "requestedSchema":{"type":"object","description":"synthetic-private-form-schema"},
-        }}),
-        "private-form-binding",
-        "private-form-pending",
-        "synthetic-private-form-state",
-        &[
-            "synthetic-private-form-prompt",
-            "synthetic-private-form-schema",
-            "synthetic-private-form-state",
-        ],
-    )
-    .await;
     assert_eq!(
         question.fields[0].label.as_deref(),
         Some("synthetic-private-form-prompt")
@@ -2281,6 +2160,16 @@ async fn e08_6_two_questions_restart_and_late_refusal_end_to_end() {
     .await;
     let first = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     let question1 = first.question.expect("first question");
+    drop(service);
+    // Rehydrate the same store while the first question is pending; the
+    // stored call is re-issued verbatim rather than regenerated by the model.
+    let service = restart_service(vec![root.0.clone()], root.0.join("runs")).await;
+    let again = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
+    assert_eq!(
+        again.question.as_ref().map(|question| question.id.as_str()),
+        Some(question1.id.as_str()),
+        "the restarted run must present the same question identity"
+    );
     service
         .answer(
             id.clone(),
@@ -2652,9 +2541,9 @@ async fn accepted_approval_is_cancelable_before_side_effect_execution() {
 #[tokio::test]
 async fn accepted_answer_is_cancelable_before_following_step_runs() {
     let root = fresh_root("accepted-answer-cancel");
-    let runs = root.join("runs");
-    write_generator(
-        &root.join("generator"),
+    let (service, id) = start_manifest_run(
+        &root,
+        BTreeMap::new(),
         r#"
 [generator]
 id = "answer-cancel-order"
@@ -2685,16 +2574,9 @@ fs_write = ["workspace"]
 
 [permissions.containers]
 enabled = false"#,
-    );
-    let service = test_service(vec![root.clone()], runs);
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
+        None,
+    )
+    .await;
     let question = wait_for_snapshot(&service, &id, RunStatus::Waiting)
         .await
         .question
