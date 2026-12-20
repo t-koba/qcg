@@ -5,7 +5,7 @@ use contract::{Contract, Graph};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read as _};
+use std::io::{ErrorKind, Read};
 use uuid::Uuid;
 
 use super::install::{path_exists, verify_package_bytes};
@@ -14,29 +14,25 @@ use super::plan::ensure_safe_install_id;
 
 pub(crate) struct StagedInstall {
     pub(crate) path: Utf8PathBuf,
-    // Parsed once at stage time from the staged bytes; threaded through
-    // commit without re-opening or re-parsing the manifest (E14-1).
+    // Parsed once at stage time; commit threads it without re-opening (E14-1).
     pub(crate) contract: Contract,
     pub(crate) _cleanup: CleanupPaths,
 }
 
-/// Visiting stack key stores (id, requirement) for diagnostics, but cycle
-/// detection compares ids only: the install target directory is keyed by id
-/// alone, so a self-dependency with a different version still collides on
-/// the same target dir and must fail closed (E14-3).
+/// Visiting stack keys store (id, version) for diagnostics, but cycle
+/// detection compares ids only: install targets are keyed by id alone, so a
+/// self-dependency with a different version still collides (E14-3).
 pub(crate) type Visiting = BTreeSet<(String, String)>;
 
-pub(crate) fn visiting_contains(visiting: &Visiting, id: &str) -> bool {
+fn visiting_contains(visiting: &Visiting, id: &str) -> bool {
     visiting.iter().any(|(member, _)| member == id)
 }
 
-// Closure-wide selected versions keyed by install id, distinct from the
-// recursion-stack cycle detection (`Visiting`): at most one staged version
-// per id per plan. A repeated id reuses its selection when the new
-// requirement matches and fails closed on conflict before any commit, so
-// diamonds stage once instead of once per branch. Preserve each selected
-// dependency set too: same-version replacement must not introduce unwalked
-// edges or cycles between staging and publication.
+// Closure-wide selection keyed by install id, distinct from `Visiting`:
+// one staged version per id per plan. A repeated id reuses a matching
+// selection and refuses conflicts before commit, so diamonds stage once;
+// dependency sets are kept so same-version replacement cannot add unwalked
+// edges (E14).
 pub(crate) type Selected = BTreeMap<String, SelectedPackage>;
 
 pub(crate) struct SelectedPackage {
@@ -56,7 +52,7 @@ impl SelectedPackage {
 /// Reuse check for one closure dependency: no selection yet means stage
 /// normally; a matching selection means skip (already staged); a mismatch
 /// is a plan conflict that must refuse pre-commit, even with `--force`.
-pub(crate) fn selected_compatible(
+fn selected_compatible(
     selected: &Selected,
     id: &str,
     requirement: &semver::VersionReq,
@@ -72,7 +68,7 @@ pub(crate) fn selected_compatible(
 }
 
 #[derive(Debug)]
-pub(crate) struct CycleError {
+struct CycleError {
     message: String,
 }
 
@@ -88,21 +84,26 @@ pub(crate) fn is_cycle_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<CycleError>())
 }
 
-pub(crate) fn cycle_error(message: String) -> anyhow::Error {
+fn cycle_error(message: String) -> anyhow::Error {
     anyhow::Error::new(CycleError { message })
 }
 
 /// Opens a file without following a terminal symlink on Unix (O_NOFOLLOW at
-/// use time). Non-Unix pre-checks for a symlink.
-pub(crate) fn open_manifest_nofollow(path: &Utf8Path) -> Result<std::fs::File> {
+/// use time); non-Unix pre-checks for one. Lazy contexts keep exact messages.
+fn open_nofollow(
+    path: &Utf8Path,
+    open_context: impl FnOnce() -> String,
+    inspect_context: impl FnOnce() -> String,
+) -> Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = inspect_context;
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
-            .with_context(|| format!("failed to open manifest `{path}`"))
+            .with_context(open_context)
     }
     #[cfg(not(unix))]
     {
@@ -110,44 +111,59 @@ pub(crate) fn open_manifest_nofollow(path: &Utf8Path) -> Result<std::fs::File> {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 anyhow::bail!("refusing to open symbolic link `{path}`")
             }
-            Ok(_) => std::fs::File::open(path)
-                .with_context(|| format!("failed to open manifest `{path}`")),
-            Err(error) => {
-                Err(error).with_context(|| format!("failed to inspect manifest `{path}`"))
-            }
+            Ok(_) => std::fs::File::open(path).with_context(open_context),
+            Err(error) => Err(error).with_context(inspect_context),
         }
     }
 }
 
-/// Reads the manifest bytes ONCE from the opened handle (`read_to_end` from
-/// the `File`) and parses the manifest from those exact bytes. No second
-/// open happens between verification and use (E14-1).
-pub(crate) fn read_manifest_bytes_pinned(
+fn open_manifest_nofollow(path: &Utf8Path) -> Result<std::fs::File> {
+    open_nofollow(
+        path,
+        || format!("failed to open manifest `{path}`"),
+        || format!("failed to inspect manifest `{path}`"),
+    )
+}
+
+/// Reads an opened handle to the end, taking at most one byte past `limit`
+/// so a caller can detect overflow without reading the whole input.
+fn read_capped(reader: &mut impl Read, limit: Option<usize>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    match limit {
+        Some(limit) => {
+            reader
+                .take(limit.saturating_add(1) as u64)
+                .read_to_end(&mut bytes)?;
+        }
+        None => {
+            reader.read_to_end(&mut bytes)?;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Reads the manifest bytes ONCE from the opened handle and parses those
+/// exact bytes: no second open between verification and use (E14-1).
+fn read_manifest_bytes_pinned(
     manifest_path: &Utf8Path,
     limits: &service::PackageLimits,
 ) -> Result<String> {
     let mut file = open_manifest_nofollow(manifest_path)?;
-    let mut bytes = Vec::new();
-    if let Some(limit) = limits.max_metadata_bytes {
-        file.take(limit.saturating_add(1) as u64)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("failed to read manifest `{manifest_path}`"))?;
-        if bytes.len() > limit {
-            anyhow::bail!("manifest `{manifest_path}` exceeds {limit} bytes");
-        }
-    } else {
-        file.read_to_end(&mut bytes)
-            .with_context(|| format!("failed to read manifest `{manifest_path}`"))?;
+    let bytes = read_capped(&mut file, limits.max_metadata_bytes)
+        .with_context(|| format!("failed to read manifest `{manifest_path}`"))?;
+    if let Some(limit) = limits.max_metadata_bytes
+        && bytes.len() > limit
+    {
+        anyhow::bail!("manifest `{manifest_path}` exceeds {limit} bytes");
     }
     String::from_utf8(bytes)
         .with_context(|| format!("manifest `{manifest_path}` is not valid UTF-8"))
 }
 
-/// Builds a `Contract` from already-pinned manifest bytes without
-/// re-opening the file. Runs the public manifest validation under the
-/// caller-resolved operational limits so behavior matches `Contract::load`
-/// for the fields installers rely on.
-pub(crate) fn contract_from_pinned_bytes(
+/// Builds a `Contract` from pinned manifest bytes without re-opening,
+/// validating under the caller-resolved operational limits (like
+/// `Contract::load`).
+fn contract_from_pinned_bytes(
     root: &Utf8Path,
     source: &str,
     operational_limits: &policy::OperationalLimits,
@@ -170,9 +186,8 @@ pub(crate) fn contract_from_pinned_bytes(
 }
 
 /// Verified contract load for installed or staged packages: verifies the
-/// SBOM inventory first, then loads pinned bytes and cross-checks the pinned
-/// manifest hash against the SBOM so a swap between verify and use fails
-/// closed (E14-1).
+/// SBOM inventory, loads pinned bytes, then cross-checks their hash against
+/// the SBOM so a swap between verify and use fails closed (E14-1).
 pub(crate) fn load_verified_contract(
     root: &Utf8Path,
     limits: &service::PackageLimits,
@@ -184,8 +199,7 @@ pub(crate) fn load_verified_contract(
     let manifest_path = root.join(contract::MANIFEST_FILE);
     let source = read_manifest_bytes_pinned(&manifest_path, limits)?;
     let contract = contract_from_pinned_bytes(root, &source, operational_limits)?;
-    // Cross-check: the pinned bytes must hash to the SBOM-listed digest for
-    // qcg.toml, proving the bytes we parsed are the bytes that verified.
+    // The pinned bytes must hash to the SBOM-listed qcg.toml digest.
     let sbom_path = root.join("SBOM.spdx.json");
     let sbom_bytes = files::read_bounded(&sbom_path, limits.max_metadata_bytes)
         .with_context(|| format!("package is missing SBOM.spdx.json in `{root}`"))?;
@@ -196,14 +210,9 @@ pub(crate) fn load_verified_contract(
         .and_then(|files| files.as_array())
         .and_then(|files| {
             files.iter().find_map(|file| {
-                if file.get("fileName").and_then(|name| name.as_str())
-                    == Some(contract::MANIFEST_FILE)
-                {
-                    file.pointer("/checksums/0/checksumValue")
-                        .and_then(|digest| digest.as_str())
-                } else {
-                    None
-                }
+                (file.get("fileName")?.as_str()? == contract::MANIFEST_FILE)
+                    .then(|| file.pointer("/checksums/0/checksumValue")?.as_str())
+                    .flatten()
             })
         })
         .with_context(|| format!("package SBOM in `{root}` lists no qcg.toml digest"))?;
@@ -216,13 +225,11 @@ pub(crate) fn load_verified_contract(
     Ok(contract)
 }
 
-/// Loads the staged manifest: SBOM is REQUIRED (fail-closed, E14). The
-/// raw-directory pinned-only compat is removed: a staged package without
-/// supply-chain metadata fails instead of verifying by hash alone, so an
-/// SBOM-stripped package cannot downgrade to hash-only verification.
-/// Direct directory sources must carry an SBOM (produce one via `package
-/// package`, which always emits it) or the install fails closed.
-pub(crate) fn load_staged_manifest(
+/// Loads the staged manifest; the SBOM is REQUIRED (fail-closed, E14), so a
+/// package without supply-chain metadata cannot downgrade to hash-only
+/// verification. Direct directory sources must carry one too (`package
+/// package` emits it).
+fn load_staged_manifest(
     staged: &Utf8Path,
     limits: &service::PackageLimits,
     operational_limits: &policy::OperationalLimits,
@@ -235,10 +242,9 @@ pub(crate) fn load_staged_manifest(
     load_verified_contract(staged, limits, operational_limits)
 }
 
-/// Loads the installed manifest: SBOM is REQUIRED (fail-closed, E14).
-/// Installed packages without supply-chain metadata fail inventory
-/// verification instead of falling back to pinned-only loads.
-pub(crate) fn load_installed_manifest(
+/// Loads the installed manifest; the SBOM is REQUIRED (fail-closed, E14)
+/// instead of falling back to pinned-only loads.
+fn load_installed_manifest(
     root: &Utf8Path,
     limits: &service::PackageLimits,
     operational_limits: &policy::OperationalLimits,
@@ -251,8 +257,7 @@ pub(crate) fn load_installed_manifest(
     Ok(load_verified_contract(root, limits, operational_limits)?.manifest)
 }
 
-/// Shared install options so the recursive install chain does not need
-/// seven-argument signatures.
+/// Shared install options for the recursive install chain.
 #[derive(Clone, Copy)]
 pub(crate) struct InstallConfig<'a> {
     pub(crate) runtime: &'a std::sync::Arc<service::LlmRuntime>,
@@ -271,65 +276,34 @@ pub(crate) fn install_registry_package<'a>(
     selected: &'a mut Selected,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(async move {
-        let InstallConfig {
-            generators_dir,
-            force,
-            limits,
-            runtime,
-            ..
-        } = config;
         ensure_safe_install_id(id)?;
         if visiting_contains(visiting, id) {
             return Err(cycle_error(format!(
                 "dependency cycle detected at generator `{id}`"
             )));
         }
-        // Direct self-dependency fires here too: the parent id is already on
-        // the stack when its own dependency list is walked.
-        // E14-1 single verified load: version and manifest come from the
-        // SAME pinned bytes, never two opens (no TOCTOU between
-        // version-check and use).
+        // Direct self-dependency fires here too: the parent id is already
+        // on the stack. Version and manifest come from the SAME pinned
+        // bytes, never two opens (E14-1).
         if let Some((installed, manifest)) = load_installed_version_and_manifest(
-            generators_dir,
+            config.generators_dir,
             id,
-            limits,
-            &runtime.operational_limits,
-        )? {
-            if requirement.matches(&installed) {
-                println!("generator `{id}@{installed}` already satisfies `{requirement}`");
-                // A satisfied version is not a trustworthy install: the
-                // single verified load above already proved inventory, and
-                // the manifest below is from those same bytes (no second
-                // open between verify and use, E14-1). Cycle detection stays
-                // active for the walk with a version-qualified key (E14-3).
-                // E14 satisfied-parent single-commit: the FULL closure is
-                // staged before ANY commit (same stage-full-then-commit-once
-                // as the fresh path below). A failed dependency refuses
-                // pre-commit instead of leaving a committed parent behind
-                // with a rerun demand; a satisfied parent is never removed
-                // here — not even on cycle errors — since it pre-existed
-                // this run (user data).
-                selected.insert(id.to_string(), SelectedPackage::from_manifest(&manifest)?);
-                let key = (id.to_string(), installed.to_string());
-                visiting.insert(key.clone());
-                let staged_closure =
-                    match stage_closure_for_manifest(config, &manifest, visiting, selected).await {
-                        Ok(staged) => staged,
-                        Err(error) => {
-                            visiting.remove(&key);
-                            return Err(error);
-                        }
-                    };
-                let result = finish_closure(config, staged_closure, selected);
-                visiting.remove(&key);
-                result.with_context(|| format!("dependency closure cannot be satisfied for generator `{id}`; refusing to commit parent"))?;
-                return Ok(id.to_string());
-            }
-            if !force {
-                anyhow::bail!(
-                    "generator `{id}@{installed}` is installed but does not satisfy `{requirement}`; pass --force to replace it"
-                );
-            }
+            config.limits,
+            &config.runtime.operational_limits,
+        )? && installed_matches_or_forced(id, &installed, requirement, config.force)?
+        {
+            println!("generator `{id}@{installed}` already satisfies `{requirement}`");
+            // The verified load above proved inventory and produced
+            // this manifest from the same bytes (E14-1). Stage the FULL
+            // closure before ANY commit, as the fresh path does; a
+            // failed dependency refuses pre-commit. A satisfied parent
+            // is never removed here, even on cycle errors, since it
+            // pre-existed this run (user data).
+            let staged_closure =
+                stage_reused_closure(config, id, &installed, &manifest, visiting, selected).await?;
+            finish_closure(config, staged_closure, selected)
+                    .with_context(|| format!("dependency closure cannot be satisfied for generator `{id}`; refusing to commit parent"))?;
+            return Ok(id.to_string());
         }
         // Fresh installs resolve first; the version-qualified key is pushed
         // by the inner step once the exact version is known.
@@ -337,23 +311,30 @@ pub(crate) fn install_registry_package<'a>(
     })
 }
 
-pub(crate) async fn install_registry_package_inner<'a>(
-    config: InstallConfig<'a>,
-    id: &'a str,
-    requirement: &'a semver::VersionReq,
-    visiting: &'a mut Visiting,
-    selected: &'a mut Selected,
-) -> Result<String> {
-    let limits = config.limits;
+/// Resolves `id` against the configured registries and loads the trusted
+/// keys used to verify it.
+async fn resolve_registry_package(
+    id: &str,
+    requirement: &semver::VersionReq,
+) -> Result<(
+    crate::registry::ResolvedPackage,
+    Vec<crate::registry::TrustedKey>,
+)> {
     let home = crate::registry::home_dir()?;
     let registries = crate::registry::load_registries(&home)?;
     let keys = crate::registry::load_trusted_keys(&home)?;
     let resolved = crate::registry::resolve(&registries, id, requirement).await?;
-    println!(
-        "resolved `{}` to version {} from registry `{}`",
-        id, resolved.entry.version, resolved.registry
-    );
-    crate::registry::verify_package(&resolved.entry, &keys)?;
+    Ok((resolved, keys))
+}
+
+/// Verifies, stages and identity-checks one resolved registry package.
+async fn stage_resolved_package(
+    config: InstallConfig<'_>,
+    id: &str,
+    resolved: &crate::registry::ResolvedPackage,
+    keys: &[crate::registry::TrustedKey],
+) -> Result<StagedInstall> {
+    crate::registry::verify_package(&resolved.entry, keys)?;
     let public_key = resolved.entry.key_id.as_ref().and_then(|key_id| {
         keys.iter()
             .find(|key| &key.id == key_id)
@@ -367,7 +348,7 @@ pub(crate) async fn install_registry_package_inner<'a>(
             .signature
             .as_deref()
             .zip(public_key.as_deref()),
-        limits,
+        config.limits,
         &config.runtime.operational_limits,
     )
     .await?;
@@ -387,19 +368,32 @@ pub(crate) async fn install_registry_package_inner<'a>(
             staged.contract.manifest.generator.version
         );
     }
+    Ok(staged)
+}
+
+async fn install_registry_package_inner<'a>(
+    config: InstallConfig<'a>,
+    id: &'a str,
+    requirement: &'a semver::VersionReq,
+    visiting: &'a mut Visiting,
+    selected: &'a mut Selected,
+) -> Result<String> {
+    let (resolved, keys) = resolve_registry_package(id, requirement).await?;
+    println!(
+        "resolved `{}` to version {} from registry `{}`",
+        id, resolved.entry.version, resolved.registry
+    );
+    let staged = stage_resolved_package(config, id, &resolved, &keys).await?;
     let resolved_version = resolved.entry.version.clone();
     if visiting_contains(visiting, id) {
         return Err(cycle_error(format!(
             "dependency cycle detected at generator `{id}`"
         )));
     }
-    let key = (id.to_string(), resolved_version.clone());
+    let key = (id.to_string(), resolved_version);
     visiting.insert(key.clone());
-    // Resolve and stage the FULL closure (parent plus transitive
-    // dependencies) before any commit. A failed dependency refuses the
-    // parent pre-commit instead of leaving a committed parent behind with
-    // a rerun demand. The documented intent (no silent incomplete closure)
-    // is kept, but the order is inverted: stage all, then commit once.
+    // Stage the FULL closure before any commit: a failed dependency refuses
+    // the parent pre-commit instead of leaving it behind with a rerun demand.
     let staged_closure = match stage_closure_for_manifest(
         config,
         &staged.contract.manifest,
@@ -433,17 +427,72 @@ pub(crate) async fn install_registry_package_inner<'a>(
     Ok(id.to_string())
 }
 
-/// Stages the full dependency closure of `manifest` without committing
-/// anything: every missing transitive dependency is resolved and staged
-/// into private staging, already-installed satisfying packages are verified
-/// and their own closures walked. The returned stages are in commit order
-/// (leaf dependencies first). A failure here happens before any parent
-/// commit, so a failed dependency never leaves a committed parent behind.
-/// Pre-validates ALL dependencies (safe ids + requirement parsing + cycle
-/// check) before staging ANY of them, so a validation failure leaves no
-/// partial staging residue (E14). Cycle detection uses `visiting` (id-based
-/// for diagnostics, with version-qualified keys for the install-dir
-/// collision).
+/// Validates every dependency of `manifest` before any staging: safe id,
+/// parseable requirement, and no id already on the visiting stack. Parsed
+/// requirements are returned so staging never parses twice.
+fn validated_dependencies<'a>(
+    manifest: &'a contract::Manifest,
+    visiting: &Visiting,
+) -> Result<Vec<(&'a String, semver::VersionReq)>> {
+    let mut validated = Vec::with_capacity(manifest.dependencies.len());
+    for (dependency, requirement) in &manifest.dependencies {
+        ensure_safe_install_id(dependency)?;
+        let parsed = semver::VersionReq::parse(requirement)
+            .with_context(|| format!("dependency `{dependency}` version requirement is invalid"))?;
+        if visiting_contains(visiting, dependency) {
+            return Err(cycle_error(format!(
+                "dependency cycle detected at generator `{dependency}`"
+            )));
+        }
+        validated.push((dependency, parsed));
+    }
+    Ok(validated)
+}
+
+/// Returns whether `installed` satisfies `requirement`; otherwise errors
+/// unless `force` allows replacing it.
+fn installed_matches_or_forced(
+    id: &str,
+    installed: &semver::Version,
+    requirement: &semver::VersionReq,
+    force: bool,
+) -> Result<bool> {
+    if requirement.matches(installed) {
+        return Ok(true);
+    }
+    if !force {
+        anyhow::bail!(
+            "generator `{id}@{installed}` is installed but does not satisfy `{requirement}`; pass --force to replace it"
+        );
+    }
+    Ok(false)
+}
+
+/// Walks the closure of an already-installed satisfying package without
+/// staging the node itself, recording its selection and keeping cycle
+/// detection active with a version-qualified key (E14-3).
+async fn stage_reused_closure(
+    config: InstallConfig<'_>,
+    id: &str,
+    installed: &semver::Version,
+    manifest: &contract::Manifest,
+    visiting: &mut Visiting,
+    selected: &mut Selected,
+) -> Result<Vec<StagedInstall>> {
+    selected.insert(id.to_string(), SelectedPackage::from_manifest(manifest)?);
+    let key = (id.to_string(), installed.to_string());
+    visiting.insert(key.clone());
+    let transitive = stage_closure_for_manifest(config, manifest, visiting, selected).await;
+    visiting.remove(&key);
+    transitive
+}
+
+/// Stages the full dependency closure of `manifest` without committing:
+/// missing transitive dependencies are resolved and staged privately, and
+/// already-installed satisfying packages are verified and their closures
+/// walked. Stages come back in commit order (leaf dependencies first).
+/// Every dependency is validated (safe id, requirement, cycle) before any
+/// staging, so validation failure leaves no partial residue (E14).
 pub(crate) fn stage_closure_for_manifest<'a>(
     config: InstallConfig<'a>,
     manifest: &'a contract::Manifest,
@@ -451,65 +500,42 @@ pub(crate) fn stage_closure_for_manifest<'a>(
     selected: &'a mut Selected,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<StagedInstall>>> + Send + 'a>> {
     Box::pin(async move {
-        // Single validation pass (E14): parse every requirement once and
-        // reuse the parsed form below, so validation and staging never
-        // parse twice. ALL deps validate before ANY staging begins (no
-        // partial residue on validation failure).
-        let mut validated: Vec<(&String, semver::VersionReq)> =
-            Vec::with_capacity(manifest.dependencies.len());
-        for (dependency, requirement) in &manifest.dependencies {
-            ensure_safe_install_id(dependency)?;
-            let parsed = semver::VersionReq::parse(requirement).with_context(|| {
-                format!("dependency `{dependency}` version requirement is invalid")
-            })?;
-            if visiting_contains(visiting, dependency) {
-                return Err(cycle_error(format!(
-                    "dependency cycle detected at generator `{dependency}`"
-                )));
-            }
-            validated.push((dependency, parsed));
-        }
+        // ALL deps validate before ANY staging begins (no partial residue
+        // on validation failure); parsed requirements are reused below.
+        let validated = validated_dependencies(manifest, visiting)?;
         let mut staged = Vec::new();
         for (dependency, requirement) in validated {
-            // Closure-wide single selection (distinct from cycle
-            // detection): an already-selected id is reused without
-            // re-staging when it satisfies the new requirement, and
-            // refuses pre-commit on conflict even with `--force`.
+            // Closure-wide selection: reuse an already-selected id when it
+            // satisfies the requirement; conflicts refuse even with --force.
             if selected_compatible(selected, dependency, &requirement)?.is_some() {
                 continue;
             }
-            // E14-1 single verified load: version + manifest from the SAME
-            // pinned bytes, never two opens.
+            // Single verified load: version + manifest from the SAME bytes.
             if let Some((installed, installed_manifest)) = load_installed_version_and_manifest(
                 config.generators_dir,
                 dependency,
                 config.limits,
                 &config.runtime.operational_limits,
+            )? && installed_matches_or_forced(
+                dependency,
+                &installed,
+                &requirement,
+                config.force,
             )? {
-                if requirement.matches(&installed) {
-                    // Verified reuse, then walk its own closure for transitive
-                    // missing sets without staging the already-installed node.
-                    // The reuse is recorded so a later forced replacement of
-                    // the same id within this plan conflicts instead of
-                    // invalidating this verified reuse.
-                    selected.insert(
-                        dependency.clone(),
-                        SelectedPackage::from_manifest(&installed_manifest)?,
-                    );
-                    let key = (dependency.clone(), installed.to_string());
-                    visiting.insert(key.clone());
-                    let transitive =
-                        stage_closure_for_manifest(config, &installed_manifest, visiting, selected)
-                            .await;
-                    visiting.remove(&key);
-                    staged.extend(transitive?);
-                    continue;
-                }
-                if !config.force {
-                    anyhow::bail!(
-                        "generator `{dependency}@{installed}` is installed but does not satisfy `{requirement}`; pass --force to replace it"
-                    );
-                }
+                // Verified reuse: walk its own closure without staging the
+                // installed node, recording the selection for later conflicts.
+                staged.extend(
+                    stage_reused_closure(
+                        config,
+                        dependency,
+                        &installed,
+                        &installed_manifest,
+                        visiting,
+                        selected,
+                    )
+                    .await?,
+                );
+                continue;
             }
             let dep_staged =
                 stage_single_with_closure(config, dependency, &requirement, visiting, selected)
@@ -523,7 +549,7 @@ pub(crate) fn stage_closure_for_manifest<'a>(
 /// Resolves, verifies, and stages a single missing registry package plus
 /// its own transitive closure, returning stages in commit order (deps
 /// first, the package itself last). No commit happens here.
-pub(crate) fn stage_single_with_closure<'a>(
+fn stage_single_with_closure<'a>(
     config: InstallConfig<'a>,
     id: &'a str,
     requirement: &'a semver::VersionReq,
@@ -532,43 +558,8 @@ pub(crate) fn stage_single_with_closure<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<StagedInstall>>> + Send + 'a>> {
     Box::pin(async move {
         ensure_safe_install_id(id)?;
-        let home = crate::registry::home_dir()?;
-        let registries = crate::registry::load_registries(&home)?;
-        let keys = crate::registry::load_trusted_keys(&home)?;
-        let resolved = crate::registry::resolve(&registries, id, requirement).await?;
-        crate::registry::verify_package(&resolved.entry, &keys)?;
-        let public_key = resolved.entry.key_id.as_ref().and_then(|key_id| {
-            keys.iter()
-                .find(|key| &key.id == key_id)
-                .map(|key| hex::encode(&key.public_key))
-        });
-        let staged = stage_install_source(
-            &resolved.entry.url,
-            Some(&resolved.entry.sha256),
-            resolved
-                .entry
-                .signature
-                .as_deref()
-                .zip(public_key.as_deref()),
-            config.limits,
-            &config.runtime.operational_limits,
-        )
-        .await?;
-        // The staged contract was parsed once at stage time; verify it claims
-        // the resolved identity before staging its own closure.
-        if staged.contract.manifest.generator.id != id {
-            anyhow::bail!(
-                "registry package id mismatch: requested `{id}` but archive contains `{}`",
-                staged.contract.manifest.generator.id
-            );
-        }
-        if staged.contract.manifest.generator.version != resolved.entry.version {
-            anyhow::bail!(
-                "registry package version mismatch for `{id}`: resolved `{}` but archive contains `{}`",
-                resolved.entry.version,
-                staged.contract.manifest.generator.version
-            );
-        }
+        let (resolved, keys) = resolve_registry_package(id, requirement).await?;
+        let staged = stage_resolved_package(config, id, &resolved, &keys).await?;
         if visiting_contains(visiting, id) {
             return Err(cycle_error(format!(
                 "dependency cycle detected at generator `{id}`"
@@ -595,27 +586,57 @@ pub(crate) fn stage_single_with_closure<'a>(
 }
 
 /// Single verified load returning the installed version and manifest from
-/// the SAME pinned bytes (E14-1 TOCTOU fix): the manifest is read once,
-/// verified (SBOM inventory + pinned hash cross-check), and parsed from
-/// those exact bytes. The version is compared from the same bytes, never
-/// from a second open between verification and use. Returns `None` when no
-/// manifest exists.
-pub(crate) fn load_installed_version_and_manifest(
+/// the SAME pinned bytes (E14-1), or `None` when no manifest exists.
+fn load_installed_version_and_manifest(
     generators_dir: &Utf8Path,
     id: &str,
     limits: &service::PackageLimits,
     operational_limits: &policy::OperationalLimits,
 ) -> Result<Option<(semver::Version, contract::Manifest)>> {
-    let manifest_path = generators_dir.join(id).join(contract::MANIFEST_FILE);
-    if !path_exists(&manifest_path)? {
+    let package_dir = generators_dir.join(id);
+    if !path_exists(&package_dir.join(contract::MANIFEST_FILE))? {
         return Ok(None);
     }
-    // Verified load (SBOM required, see `load_installed_manifest`): the
-    // version gate must not trust unverified bytes (E14).
-    let manifest = load_installed_manifest(&generators_dir.join(id), limits, operational_limits)?;
+    // The version gate must not trust unverified bytes (E14).
+    let manifest = load_installed_manifest(&package_dir, limits, operational_limits)?;
     let version = semver::Version::parse(&manifest.generator.version)
         .with_context(|| format!("installed generator `{id}` has an invalid version"))?;
     Ok(Some((version, manifest)))
+}
+
+fn is_remote_source(source: &str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://")
+}
+
+/// Reads and verifies a local archive with a single pinned handle, then
+/// stages the verified bytes privately and returns their path.
+fn stage_local_archive(
+    source: &Utf8Path,
+    private_dir: &Utf8Path,
+    expected_sha256: Option<&str>,
+    signature: Option<(&str, &str)>,
+    limits: &service::PackageLimits,
+) -> Result<Utf8PathBuf> {
+    let archive_limit = limits
+        .max_archive_bytes
+        .map(|limit| {
+            usize::try_from(limit)
+                .map_err(|_| std::io::Error::other("package archive limit is not representable"))
+        })
+        .transpose()?;
+    // Pin with one handle: open O_NOFOLLOW, read, verify and stage these
+    // bytes (E14-1).
+    let mut handle = open_archive_nofollow(source)?;
+    let bytes = read_capped(&mut handle, archive_limit)?;
+    if let Some(limit) = archive_limit
+        && bytes.len() > limit
+    {
+        anyhow::bail!("package archive exceeds {limit} bytes");
+    }
+    verify_package_bytes(&bytes, expected_sha256, signature)?;
+    // Unpack from a private copy of the verified bytes, never by
+    // re-opening the source path (E14).
+    write_archive_bytes_private(private_dir, &bytes)
 }
 
 pub(crate) async fn stage_install_source(
@@ -626,8 +647,7 @@ pub(crate) async fn stage_install_source(
     operational_limits: &policy::OperationalLimits,
 ) -> Result<StagedInstall> {
     let mut cleanup = CleanupPaths::default();
-    // All archive bytes stage inside a private per-process subdir (0700),
-    // never directly in the shared tmp (E14-6).
+    // Stage inside a private per-process subdir (0700), not the shared tmp.
     let private_dir = private_stage_dir()?;
     cleanup.push(private_dir.clone());
     let mut source_path = if let Some(path) = source.strip_prefix("file://") {
@@ -636,81 +656,48 @@ pub(crate) async fn stage_install_source(
             anyhow::bail!("package file `{path}` was not found");
         }
         path
-    } else if source.starts_with("http://") || source.starts_with("https://") {
+    } else if is_remote_source(source) {
         let bytes = crate::http::get(source, limits.max_archive_bytes).await?;
         verify_package_bytes(&bytes, expected_sha256, signature)?;
-        // Single create_new open holds the verified bytes; no re-open
-        // window between create and write (E14-6).
+        // One create_new open holds the verified bytes (E14-6).
         write_archive_bytes_private(&private_dir, &bytes)?
     } else {
         Utf8PathBuf::from(source)
     };
-    if path_exists(&source_path)?
+    let is_directory = path_exists(&source_path)?
         && std::fs::symlink_metadata(&source_path)?
             .file_type()
-            .is_dir()
-    {
+            .is_dir();
+    if is_directory {
         if expected_sha256.is_some() || signature.is_some() {
             anyhow::bail!("checksum and signature verification require a package archive");
         }
-        // Verify directory source names/contents before staging, with the
-        // same name validation as other sources (E14-7). The manifest id
+        // Validate names/contents before staging (E14-7): the manifest id
         // and every dependency name must be safe install ids, and the tree
-        // must contain no symlinks or unsafe paths; malicious dep names
-        // cannot reach the registry.
+        // must contain no symlinks or unsafe paths.
         validate_direct_source_dir(&source_path, limits, operational_limits)?;
-        // Never return the live directory: copy the verified tree into
-        // private staging and return the staged copy, so a mutation of the
-        // live source between validation and commit cannot redirect the
-        // install (E14). The manifest is parsed once from the staged copy.
-        let stage = unique_stage_dir_in(&private_dir)?;
-        cleanup.push(stage.clone());
-        service::package::copy_dir_all(&source_path, &stage, limits)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let contract = load_staged_manifest(&stage, limits, operational_limits)?;
-        return Ok(StagedInstall {
-            path: stage,
-            contract,
-            _cleanup: cleanup,
-        });
-    }
-    if !source.starts_with("http://") && !source.starts_with("https://") {
+    } else if !is_remote_source(source) {
         // file:// or plain path to an archive file.
-        let archive_limit = limits
-            .max_archive_bytes
-            .map(|limit| {
-                usize::try_from(limit).map_err(|_| {
-                    std::io::Error::other("package archive limit is not representable")
-                })
-            })
-            .transpose()?;
-        // Pin with a single handle: open O_NOFOLLOW, read_to_end from the
-        // File, verify those bytes, and stage the same bytes (E14-1).
-        let mut handle = open_archive_nofollow(&source_path)?;
-        let mut bytes = Vec::new();
-        if let Some(limit) = archive_limit {
-            handle
-                .take(limit.saturating_add(1) as u64)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > limit {
-                anyhow::bail!("package archive exceeds {limit} bytes");
-            }
-        } else {
-            handle.read_to_end(&mut bytes)?;
-        }
-        verify_package_bytes(&bytes, expected_sha256, signature)?;
-        // Unpack from a private copy of the verified bytes, not by
-        // re-opening the source path: the source file could be swapped
-        // between verification and unpacking (E14).
-        let archive = write_archive_bytes_private(&private_dir, &bytes)?;
-        source_path = archive;
+        source_path = stage_local_archive(
+            &source_path,
+            &private_dir,
+            expected_sha256,
+            signature,
+            limits,
+        )?;
     }
     let stage = unique_stage_dir_in(&private_dir)?;
     cleanup.push(stage.clone());
-    service::package::unpack_package(&source_path, &stage, limits)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    // Parse the staged manifest once here; callers thread `contract`
-    // through commit without re-opening or re-parsing (E14-1).
+    if is_directory {
+        // Never return the live directory: copy the verified tree into
+        // private staging so later mutation cannot redirect the install (E14).
+        service::package::copy_dir_all(&source_path, &stage, limits)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    } else {
+        service::package::unpack_package(&source_path, &stage, limits)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    }
+    // Parse once here; commit threads the contract without re-opening.
     let contract = load_staged_manifest(&stage, limits, operational_limits)?;
     Ok(StagedInstall {
         path: stage,
@@ -719,19 +706,14 @@ pub(crate) async fn stage_install_source(
     })
 }
 
-/// Validates a direct directory source before it is staged (E14-7).
-/// SBOM is REQUIRED (fail-closed, E14): the source must carry
-/// supply-chain metadata, verified here via the same verified load the
-/// staging uses. The manifest id and every dependency name must be safe
-/// install ids, and the tree must contain no symlinks or unsafe paths;
-/// malicious dep names cannot reach the registry.
-pub(crate) fn validate_direct_source_dir(
+/// Validates a direct directory source before staging (E14-7): SBOM
+/// required, safe manifest/dependency ids, no symlinks or unsafe paths.
+fn validate_direct_source_dir(
     source: &Utf8Path,
     limits: &service::PackageLimits,
     operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
-    // Verified load (SBOM required): a directory source without an SBOM
-    // fails closed here, never staging via pinned-only compat.
+    // A directory source without an SBOM fails closed here (E14).
     let contract = load_verified_contract(source, limits, operational_limits).map_err(|error| {
         anyhow::anyhow!(
             "direct directory source in `{source}` failed supply-chain verification: {error}"
@@ -762,33 +744,17 @@ pub(crate) fn validate_direct_source_dir(
 }
 
 /// Opens an archive file O_NOFOLLOW at use time.
-pub(crate) fn open_archive_nofollow(path: &Utf8Path) -> Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .with_context(|| format!("failed to open package archive `{path}`"))
-    }
-    #[cfg(not(unix))]
-    {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                anyhow::bail!("refusing to open symbolic link `{path}`")
-            }
-            Ok(_) => std::fs::File::open(path)
-                .with_context(|| format!("failed to open package archive `{path}`")),
-            Err(error) => Err(error).with_context(|| format!("failed to inspect `{path}`")),
-        }
-    }
+fn open_archive_nofollow(path: &Utf8Path) -> Result<std::fs::File> {
+    open_nofollow(
+        path,
+        || format!("failed to open package archive `{path}`"),
+        || format!("failed to inspect `{path}`"),
+    )
 }
 
 /// Creates a private per-process staging subdir (0700) under the OS temp
-/// dir. Archives and unpacked stages live here instead of the shared tmp so
-/// a world-writable parent never hosts them (E14-6).
-pub(crate) fn private_stage_dir() -> Result<Utf8PathBuf> {
+/// dir so a world-writable parent never hosts archives or stages (E14-6).
+fn private_stage_dir() -> Result<Utf8PathBuf> {
     let parent = Utf8PathBuf::from_path_buf(std::env::temp_dir()).map_err(|path| {
         anyhow::anyhow!(
             "temporary directory path is not valid UTF-8: {}",
@@ -798,56 +764,38 @@ pub(crate) fn private_stage_dir() -> Result<Utf8PathBuf> {
     let pid = std::process::id();
     loop {
         let path = parent.join(format!(".install-private-{pid}-{}", Uuid::now_v7()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            let mut builder = std::fs::DirBuilder::new();
-            builder.mode(0o700);
-            match builder.create(&path) {
-                Ok(()) => return Ok(path),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to create private staging `{path}`"));
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            // No owner-only directory mode exists here; uniqueness plus the
-            // shared-temp warning in the module docs is the boundary (E14).
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(path),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to create private staging `{path}`"));
-                }
+        match create_private_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to create private staging `{path}`"));
             }
         }
     }
 }
 
-/// Writes verified archive bytes into the private dir with a single
-/// create_new open (no re-open window, E14-6). Unix creates the file with
-/// mode `0600` atomically so no umask window exposes the bytes between
-/// creation and a later chmod.
-pub(crate) fn write_archive_bytes_private(dir: &Utf8Path, bytes: &[u8]) -> Result<Utf8PathBuf> {
+fn create_private_dir(path: &Utf8Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        // No owner-only directory mode exists here; uniqueness plus the
+        // shared-temp warning in the module docs is the boundary (E14).
+        std::fs::create_dir(path)
+    }
+}
+
+/// Writes verified archive bytes with a single create_new open (E14-6);
+/// Unix sets mode `0600` atomically at creation.
+fn write_archive_bytes_private(dir: &Utf8Path, bytes: &[u8]) -> Result<Utf8PathBuf> {
     let pid = std::process::id();
     for _ in 0..100 {
         let path = dir.join(format!(".install-archive-{pid}-{}.pkg", Uuid::now_v7()));
-        #[cfg(unix)]
-        let open_result = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-        };
-        #[cfg(not(unix))]
-        let open_result = OpenOptions::new().write(true).create_new(true).open(&path);
-        match open_result {
+        match create_private_archive(&path) {
             Ok(mut file) => {
                 use std::io::Write as _;
                 file.write_all(bytes)
@@ -855,8 +803,7 @@ pub(crate) fn write_archive_bytes_private(dir: &Utf8Path, bytes: &[u8]) -> Resul
                 file.sync_all()
                     .with_context(|| format!("failed to sync archive `{path}`"))?;
                 drop(file);
-                // Mode was set atomically at creation on Unix; non-Unix
-                // has no mode bits to set (E14/E15).
+                // Mode is set at creation on Unix; non-Unix has none.
                 return Ok(path);
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -867,4 +814,20 @@ pub(crate) fn write_archive_bytes_private(dir: &Utf8Path, bytes: &[u8]) -> Resul
         }
     }
     Err(anyhow::anyhow!("failed to stage archive bytes in `{dir}`"))
+}
+
+fn create_private_archive(path: &Utf8Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
 }
