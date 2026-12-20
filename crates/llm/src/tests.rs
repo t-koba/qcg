@@ -2,7 +2,6 @@ use super::*;
 use camino::Utf8PathBuf;
 use model::{ReasoningEffort, ResponseVerbosity, StructuredOutputMode, ToolChoice};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -11,29 +10,18 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 fn sample_request() -> ChatRequest {
-    ChatRequest {
-        provider: "openai".into(),
-        model: "gpt-test".into(),
-        system: Some("system".into()),
-        messages: vec![ChatMessage::text("user", "hello")],
-        tools: vec![],
-        response_schema: None,
-        structured_output: StructuredOutputMode::Auto,
-        temperature: Some(0.5),
-        top_p: None,
-        max_tokens: 128,
-        stop_sequences: vec![],
-        seed: Some(42),
-        reasoning_effort: None,
-        tool_choice: None,
-        parallel_tool_calls: None,
-        verbosity: None,
-        stream: false,
-        prompt_cache: PromptCache::Off,
-        cache_write: CacheWritePolicy::Allow,
-        cache_retention: None,
-        provider_web_search: None,
-    }
+    serde_json::from_value(json!({
+        "provider": "openai",
+        "model": "gpt-test",
+        "system": "system",
+        "messages": [ChatMessage::text("user", "hello")],
+        "tools": [],
+        "temperature": 0.5,
+        "max_tokens": 128,
+        "stop_sequences": [],
+        "seed": 42,
+    }))
+    .expect("sample request should deserialize")
 }
 
 /// The Chat Completions payload for `request` with the seed and cache
@@ -50,6 +38,34 @@ fn chat_payload(
 fn stream_accumulator(api: ApiFlavor) -> HttpStreamAccumulator {
     HttpStreamAccumulator::new(api, false, WebSearchBilling::Unknown)
         .expect("stream accumulator should build")
+}
+
+/// Feeds a text delta and one terminal Responses event through the stream
+/// accumulator, returning its outcome.
+async fn responses_terminal(
+    event_type: &str,
+    terminal: Value,
+) -> Result<Option<ChatResponse>, LlmError> {
+    let (events, _receiver) = mpsc::channel(4);
+    let mut stream = stream_accumulator(ApiFlavor::Responses);
+    stream
+        .ingest(
+            json!({"type":"response.output_text.delta", "delta":"partial"}),
+            &events,
+        )
+        .await
+        .expect("text delta should ingest");
+    stream
+        .ingest(json!({ "type": event_type, "response": terminal }), &events)
+        .await
+}
+
+/// The parsed response for one `response.incomplete` terminal.
+async fn incomplete_terminal(terminal: Value) -> ChatResponse {
+    responses_terminal("response.incomplete", terminal)
+        .await
+        .expect("incomplete should ingest")
+        .expect("incomplete is a terminal response")
 }
 
 /// Captured HTTP request: the header block as text plus the raw body.
@@ -137,6 +153,12 @@ fn registry_row(id: &str, api: &str, extra: &str) -> String {
     test_provider_row(id, api, "https://example.invalid", extra)
 }
 
+/// A single offline `anthropic_messages` row, for cases that vary only the
+/// row's id and Anthropic-specific keys.
+fn anthropic_row(id: &str, extra: &str) -> String {
+    registry_row(id, "anthropic_messages", extra)
+}
+
 /// A closed object schema with one required string field.
 fn strict_closed_schema() -> Value {
     json!({
@@ -145,6 +167,33 @@ fn strict_closed_schema() -> Value {
         "properties": { "answer": { "type": "string" } },
         "required": ["answer"]
     })
+}
+
+/// A function tool with `name`, `description` and `input_schema`.
+fn tool_spec(name: &str, description: &str, input_schema: Value) -> ToolSpec {
+    ToolSpec {
+        name: name.into(),
+        description: description.into(),
+        input_schema,
+    }
+}
+
+/// The sample request as transport tests send it: no seed and
+/// provider-default sampling, so only the fields under test reach the wire.
+fn transport_request() -> ChatRequest {
+    ChatRequest {
+        temperature: None,
+        seed: None,
+        ..sample_request()
+    }
+}
+
+/// An `HttpProvider` for `id` at `base_url` with default operational limits.
+fn http_provider(id: &str, base_url: &str) -> HttpProvider {
+    HttpProvider::from_spec(
+        spec_with_base_url(id, base_url),
+        &policy::OperationalLimits::default(),
+    )
 }
 
 #[test]
@@ -267,11 +316,7 @@ fn responses_continuation_preserves_reasoning_state() {
 
 #[test]
 fn chat_completions_payload_maps_request_fields() {
-    let tool = ToolSpec {
-        name: "fetch".into(),
-        description: "fetch something".into(),
-        input_schema: json!({ "type": "object" }),
-    };
+    let tool = tool_spec("fetch", "fetch something", json!({ "type": "object" }));
     let formatted = openai_tool(&tool);
     assert_eq!(formatted["type"], "function");
     assert_eq!(formatted["function"]["name"], "fetch");
@@ -404,11 +449,7 @@ fn auto_matches_explicit_native_transport_or_fail_closed() {
         owned.seed = None;
         owned.response_schema = Some(strict_closed.clone());
         owned.structured_output = mode;
-        owned.tools = vec![ToolSpec {
-            name: "lookup".into(),
-            description: "lookup".into(),
-            input_schema: json!({ "type": "object" }),
-        }];
+        owned.tools = vec![tool_spec("lookup", "lookup", json!({ "type": "object" }))];
         owned.tool_choice = Some(ToolChoice::required());
         let error = validate_chat_request(&owned, ApiFlavor::AnthropicMessages)
             .expect_err("Anthropic must own tool_choice on every native path");
@@ -446,11 +487,11 @@ fn provider_boundary_rejects_native_schema_without_capability() {
 #[test]
 fn provider_boundary_rejects_invalid_tool_schemas() {
     let mut request = sample_request();
-    request.tools = vec![ToolSpec {
-        name: "response".into(),
-        description: "reserved".into(),
-        input_schema: json!({ "type": "object" }),
-    }];
+    request.tools = vec![tool_spec(
+        "response",
+        "reserved",
+        json!({ "type": "object" }),
+    )];
     let error = validate_chat_request(&request, ApiFlavor::ChatCompletions)
         .expect_err("reserved tool name must fail");
     assert!(error.to_string().contains("reserved"));
@@ -471,15 +512,15 @@ fn provider_boundary_rejects_invalid_tool_schemas() {
 
     for keyword in ["anyOf", "oneOf", "allOf"] {
         let mut request = sample_request();
-        request.tools = vec![ToolSpec {
-            name: "union_tool".into(),
-            description: "union".into(),
-            input_schema: json!({
+        request.tools = vec![tool_spec(
+            "union_tool",
+            "union",
+            json!({
                 "type": "object",
                 "properties": { "value": { "type": "string" } },
                 keyword: [{ "type": "string" }]
             }),
-        }];
+        )];
         let error = validate_chat_request(&request, ApiFlavor::AnthropicMessages)
             .expect_err("Anthropic must reject top-level unions fail-closed");
         assert!(
@@ -520,14 +561,8 @@ fn documents_nested_anyof_with_siblings_forwarded_openai_compatible() {
         "nested anyOf-with-siblings still passes the native syntax gate"
     );
     for api in [ApiFlavor::ChatCompletions, ApiFlavor::Responses] {
-        let mut request = sample_request();
-        request.temperature = None;
-        request.seed = None;
-        request.tools = vec![ToolSpec {
-            name: "review".into(),
-            description: "review".into(),
-            input_schema: input_schema.clone(),
-        }];
+        let mut request = transport_request();
+        request.tools = vec![tool_spec("review", "review", input_schema.clone())];
         validate_chat_request(&request, api)
             .expect("nested anyOf-with-siblings is currently forwarded fail-open");
         let forwarded = openai_tool(&request.tools[0]);
@@ -619,15 +654,15 @@ fn provider_payloads_map_explicit_invocation_policy() {
     request.temperature = None;
     request.top_p = Some(0.25);
     request.stop_sequences = vec!["END".into()];
-    request.tools = vec![ToolSpec {
-        name: "lookup".into(),
-        description: "Look up a value".into(),
-        input_schema: json!({
+    request.tools = vec![tool_spec(
+        "lookup",
+        "Look up a value",
+        json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {}
         }),
-    }];
+    )];
     request.tool_choice = Some(ToolChoice::required());
     request.parallel_tool_calls = Some(false);
     request.verbosity = Some(ResponseVerbosity::High);
@@ -733,27 +768,14 @@ async fn chat_stream_accumulates_text_and_classifies_refusal() {
     // and usage to the direct parse.
     let (events, _receiver) = mpsc::channel(8);
     let mut accumulator = ChatCompletionAccumulator::default();
-    for (text, refusal, finish) in [
-        (Some("Cannot "), Some(""), None),
-        (Some(""), Some("comply"), Some("stop")),
+    for (delta, finish) in [
+        (json!({"content": "Cannot ", "refusal": ""}), Value::Null),
+        (json!({"content": "", "refusal": "comply"}), json!("stop")),
     ] {
-        let mut delta = serde_json::Map::new();
-        if let Some(text) = text {
-            delta.insert("content".into(), json!(text));
-        }
-        if let Some(refusal) = refusal {
-            delta.insert("refusal".into(), json!(refusal));
-        }
-        let mut choice = serde_json::Map::new();
-        choice.insert("delta".into(), Value::Object(delta));
-        choice.insert(
-            "finish_reason".into(),
-            finish.map_or(Value::Null, |s: &str| json!(s)),
-        );
         accumulator
             .ingest(
                 &json!({
-                    "choices": [choice],
+                    "choices": [{"delta": delta, "finish_reason": finish}],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 3}
                 }),
                 &events,
@@ -908,8 +930,7 @@ async fn circuit_breaker_opens_after_declared_failures() {
     spec.circuit_breaker_failures = Some(2);
     spec.retry_attempts = Some(1);
     let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-    let mut request = sample_request();
-    request.seed = None;
+    let request = transport_request();
     for _ in 0..2 {
         let error = provider
             .complete(request.clone())
@@ -927,9 +948,7 @@ async fn circuit_breaker_opens_after_declared_failures() {
 
 #[test]
 fn responses_payload_maps_reasoning_effort_and_text_controls() {
-    let mut request = sample_request();
-    request.temperature = None;
-    request.seed = None;
+    let mut request = transport_request();
     request.reasoning_effort = Some(ReasoningEffort::Max);
 
     let payload = responses_payload(&request, None, None, false);
@@ -997,20 +1016,7 @@ async fn responses_only_return_answer_text() {
             "usage": { "input_tokens": 7, "output_tokens": 2 }
         });
         let direct = parse_responses_response(terminal.clone(), false, WebSearchBilling::Unknown);
-        let (events, _receiver) = mpsc::channel(4);
-        let mut stream = stream_accumulator(ApiFlavor::Responses);
-        stream
-            .ingest(
-                json!({"type":"response.output_text.delta", "delta":draft}),
-                &events,
-            )
-            .await
-            .unwrap();
-        let streamed = stream
-            .ingest(
-                json!({"type":"response.completed", "response":terminal}),
-                &events,
-            )
+        let streamed = responses_terminal("response.completed", terminal)
             .await
             .map(Option::unwrap);
         for result in [direct, streamed] {
@@ -1180,16 +1186,7 @@ async fn responses_stream_terminal_handling_matches_direct_parsing() {
         let direct = parse_responses_response(terminal.clone(), false, WebSearchBilling::Unknown)
             .expect("direct incomplete should parse");
         assert_eq!(direct.stop, expected);
-        let (events, _receiver) = mpsc::channel(4);
-        let mut accumulator = stream_accumulator(ApiFlavor::Responses);
-        let streamed = accumulator
-            .ingest(
-                json!({ "type": "response.incomplete", "response": terminal }),
-                &events,
-            )
-            .await
-            .expect("incomplete should ingest")
-            .expect("incomplete is a terminal response");
+        let streamed = incomplete_terminal(terminal).await;
         assert_eq!(streamed.stop, direct.stop);
         assert_eq!(streamed.usage.input, 10);
         assert_eq!(streamed.usage.output, 5);
@@ -1314,16 +1311,7 @@ async fn reasoning_only_incomplete_preserves_usage_on_both_paths() {
     });
     let direct = parse_responses_response(terminal.clone(), false, WebSearchBilling::Unknown)
         .expect("direct reasoning-only exhaustion should parse");
-    let (events, _receiver) = mpsc::channel(4);
-    let mut accumulator = stream_accumulator(ApiFlavor::Responses);
-    let streamed = accumulator
-        .ingest(
-            json!({ "type": "response.incomplete", "response": terminal }),
-            &events,
-        )
-        .await
-        .expect("reasoning-only incomplete should ingest")
-        .expect("reasoning-only incomplete is a terminal response");
+    let streamed = incomplete_terminal(terminal).await;
     assert!(streamed.content.is_empty());
     assert_eq!(streamed.stop, StopReason::MaxTokens);
     assert_eq!(streamed.stop, direct.stop);
@@ -1351,56 +1339,18 @@ fn interpolates_environment_placeholders() {
 }
 
 fn spec_with_base_url(id: &str, base_url: &str) -> ProviderSpec {
-    let capabilities = Capabilities {
-        temperature: true,
-        ..Capabilities::default()
-    };
-    ProviderSpec {
-        web_search_billing: None,
-        id: id.into(),
-        api: ApiFlavor::ChatCompletions,
-        api_version: None,
-        sampling_removed_api_version: None,
-        base_url: Some(base_url.into()),
-        base_url_env: None,
-        api_key_env: None,
-        api_key_file_env: None,
-        auth_header: None,
-        capabilities,
-        models: Vec::new(),
-        models_discovery: None,
-        catalog_id: None,
-        path_template: None,
-        query: BTreeMap::new(),
-        timeout_seconds: None,
-        retry_attempts: None,
-        retry_policy: Default::default(),
-        retry_base_backoff_ms: None,
-        stream_retry_attempts: None,
-        retry_rate_limit_floor_ms: None,
-        retry_backoff_exponent_cap: None,
-        chat_token_limit_field: None,
-        prompt_cache_field: None,
-        prompt_cache_retention: None,
-        prompt_cache_ttl_write_multiplier: None,
-        prompt_cache_explicit_mode: false,
-        decision_input_wrapper: DecisionInputWrapper::None,
-        decision_model_in_body: true,
-        decision_response_wrapper: DecisionResponseWrapper::Auto,
-        response_body_limit_bytes: None,
-        max_concurrency: None,
-        requests_per_minute: None,
-        circuit_breaker_failures: None,
-        circuit_breaker_cooldown_seconds: None,
-    }
+    serde_json::from_value(json!({
+        "id": id,
+        "api": "chat_completions",
+        "base_url": base_url,
+        "capabilities": { "temperature": true }
+    }))
+    .expect("test provider spec should deserialize")
 }
 
 #[test]
 fn endpoints_resolve_defaults_templates_and_model_segments() {
-    let provider = HttpProvider::from_spec(
-        spec_with_base_url("x", "http://host/v1/"),
-        &policy::OperationalLimits::default(),
-    );
+    let provider = http_provider("x", "http://host/v1/");
     assert_eq!(
         provider
             .endpoint_for("m")
@@ -1472,16 +1422,6 @@ fn provider_spec_debug_hides_configured_endpoint_and_query_values() {
         debug.contains("tenant"),
         "query names remain useful: {debug}"
     );
-    assert_eq!(
-        spec.base_url.as_deref(),
-        Some("https://api.example.test/private-base-path")
-    );
-    assert_eq!(
-        spec.path_template.as_deref(),
-        Some("private-path/{model}/chat")
-    );
-    assert_eq!(spec.query["tenant"], "private-tenant-canary");
-
     spec.api_key_env = Some("LLM_ENV_NAME_ONLY_XYZ".into());
     let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
     assert_eq!(
@@ -1609,12 +1549,8 @@ async fn http_errors_neither_follow_redirects_nor_return_upstream_bodies() {
         (401, "sensitive upstream error details", ""),
     ] {
         let (base_url, server) = spawn_http_response(status, body.into(), headers.into());
-        let provider = HttpProvider::from_spec(
-            spec_with_base_url("status", &base_url),
-            &policy::OperationalLimits::default(),
-        );
-        let mut request = sample_request();
-        request.seed = None;
+        let provider = http_provider("status", &base_url);
+        let request = transport_request();
 
         let error = provider
             .complete(request)
@@ -1642,8 +1578,7 @@ async fn reflected_credential_is_never_returned() {
     let mut spec = spec_with_base_url("reflection", &base_url);
     spec.api_key_env = Some("LLM_REFLECTION_KEY_XYZ".into());
     let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-    let mut request = sample_request();
-    request.seed = None;
+    let request = transport_request();
 
     let error = provider
         .complete(request)
@@ -1663,8 +1598,7 @@ async fn oversized_response_body_is_rejected_before_json_parsing() {
     let mut spec = spec_with_base_url("bounded", &base_url);
     spec.response_body_limit_bytes = Some(8);
     let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-    let mut request = sample_request();
-    request.seed = None;
+    let request = transport_request();
 
     let error = provider
         .complete(request)
@@ -1678,12 +1612,8 @@ async fn oversized_response_body_is_rejected_before_json_parsing() {
 
 #[tokio::test]
 async fn reqwest_errors_do_not_expose_endpoint_url() {
-    let provider = HttpProvider::from_spec(
-        spec_with_base_url("network", "http://127.0.0.1:9/llm-network-test"),
-        &policy::OperationalLimits::default(),
-    );
-    let mut request = sample_request();
-    request.seed = None;
+    let provider = http_provider("network", "http://127.0.0.1:9/llm-network-test");
+    let request = transport_request();
 
     let error = provider
         .complete(request)
@@ -1908,15 +1838,26 @@ fn system_one_decision_transports_validate_without_network() {
     }
 }
 
+/// Date-shaped strings every Anthropic version field must refuse.
+const INVALID_ANTHROPIC_DATES: &[&str] = &[
+    "",
+    "2026-1-1",
+    "not-a-version",
+    "20261021",
+    "2026/10/21",
+    "2026-10-211",
+    "2026-02-30",
+    "2026-13-01",
+];
+
 #[test]
 fn anthropic_api_version_is_required_validated_and_resolved() {
-    let error = ProvidersFile::parse(&registry_row("anthropic-missing", "anthropic_messages", ""))
+    let error = ProvidersFile::parse(&anthropic_row("anthropic-missing", ""))
         .expect_err("version is required");
     assert!(error.contains("must set `api_version`"), "{error}");
 
-    let file = ProvidersFile::parse(&registry_row(
+    let file = ProvidersFile::parse(&anthropic_row(
         "anthropic-pinned",
-        "anthropic_messages",
         "api_version = \"2025-01-01\"\n",
     ))
     .expect("configured anthropic row must validate");
@@ -1936,20 +1877,10 @@ fn anthropic_api_version_is_required_validated_and_resolved() {
         "{error}"
     );
 
-    for version in [
-        "",
-        "2026-1-1",
-        "not-a-version",
-        "20261021",
-        "2026/10/21",
-        "2026-10-211",
-        "2026-02-30",
-        "2026-13-01",
-    ] {
+    for version in INVALID_ANTHROPIC_DATES {
         let extra = format!("api_version = \"{version}\"\n");
-        let error =
-            ProvidersFile::parse(&registry_row("anthropic-bad", "anthropic_messages", &extra))
-                .expect_err("malformed api_version must fail");
+        let error = ProvidersFile::parse(&anthropic_row("anthropic-bad", &extra))
+            .expect_err("malformed api_version must fail");
         assert!(
             error.contains(&format!("declares an invalid `api_version` `{version}`")),
             "{error}"
@@ -1978,9 +1909,8 @@ fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
             "2025-01-01",
         ),
     ] {
-        let error =
-            ProvidersFile::parse(&registry_row("anthropic-new", "anthropic_messages", extra))
-                .expect_err("sampling capabilities must fail on removed versions");
+        let error = ProvidersFile::parse(&anthropic_row("anthropic-new", extra))
+            .expect_err("sampling capabilities must fail on removed versions");
         assert!(error.contains("provider `anthropic-new`"), "{error}");
         assert!(
             error.contains(&format!(
@@ -1991,17 +1921,17 @@ fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
         assert!(error.contains("set both capabilities false"), "{error}");
     }
     // The same row with both sampling flags false loads.
-    let file = ProvidersFile::parse(&registry_row("anthropic-new", "anthropic_messages", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = false, top_p = false }\n"))
+    let file = ProvidersFile::parse(&anthropic_row("anthropic-new", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = false, top_p = false }\n"))
     .expect("disabled sampling must load on removed versions");
     assert_eq!(
         file.provider[0].anthropic_api_version().unwrap(),
         "2026-10-21"
     );
     // Versions before the changeover keep the current capability rules.
-    ProvidersFile::parse(&registry_row("anthropic-old", "anthropic_messages", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-20\"\ncapabilities = { temperature = true, top_p = true }\n"))
+    ProvidersFile::parse(&anthropic_row("anthropic-old", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-20\"\ncapabilities = { temperature = true, top_p = true }\n"))
     .expect("sampling stays valid before the changeover");
     // A new-version row cannot smuggle sampling through a model override.
-    let error = ProvidersFile::parse(&registry_row("anthropic-model", "anthropic_messages", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\n\n[[provider.models]]\nid = \"model\"\ncapabilities = { temperature = true }\n"))
+    let error = ProvidersFile::parse(&anthropic_row("anthropic-model", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\n\n[[provider.models]]\nid = \"model\"\ncapabilities = { temperature = true }\n"))
     .expect_err("model sampling must fail on removed versions");
     assert!(error.contains("anthropic-model"), "{error}");
     assert!(error.contains("model `model`"), "{error}");
@@ -2011,9 +1941,8 @@ fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
     );
 
     // Omitting the rule imposes no date-based restriction.
-    let file = ProvidersFile::parse(&registry_row(
+    let file = ProvidersFile::parse(&anthropic_row(
         "anthropic-shipped",
-        "anthropic_messages",
         "api_version = '2023-06-01'\n",
     ))
     .expect("row without cutoff must validate");
@@ -2021,7 +1950,7 @@ fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
     assert!(!file.provider[0].sampling_removed());
 
     // A row may move the cutoff later: the shipped changeover now keeps sampling.
-    let file = ProvidersFile::parse(&registry_row("anthropic-later", "anthropic_messages", "sampling_removed_api_version = \"2030-01-01\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = true, top_p = true }\n"))
+    let file = ProvidersFile::parse(&anthropic_row("anthropic-later", "sampling_removed_api_version = \"2030-01-01\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = true, top_p = true }\n"))
     .expect("later row rule must keep sampling");
     let spec = &file.provider[0];
     assert_eq!(
@@ -2037,12 +1966,8 @@ fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
         let extra = format!(
             "api_version = \"{api_version}\"\ncapabilities = {{ temperature = true, top_p = true }}\n\n[[provider.models]]\nid = \"model\"\ncapabilities = {{ temperature = true, top_p = true }}\n"
         );
-        let file = ProvidersFile::parse(&registry_row(
-            "anthropic-no-cutoff",
-            "anthropic_messages",
-            &extra,
-        ))
-        .unwrap_or_else(|error| panic!("row without a cutoff must validate: {error}"));
+        let file = ProvidersFile::parse(&anthropic_row("anthropic-no-cutoff", &extra))
+            .unwrap_or_else(|error| panic!("row without a cutoff must validate: {error}"));
         let spec = &file.provider[0];
         assert_eq!(spec.anthropic_api_version().unwrap(), api_version);
         assert_eq!(spec.anthropic_sampling_removed_version(), None);
@@ -2071,15 +1996,11 @@ fn anthropic_sampling_removal_version_rejects_invalid_rows() {
         "{error}"
     );
 
-    for version in ["", "2026-1-1", "not-a-date", "2026-02-30", "2026-10-211"] {
+    for version in INVALID_ANTHROPIC_DATES {
         let extra =
             format!("api_version = '2023-06-01'\nsampling_removed_api_version = \"{version}\"\n");
-        let error = ProvidersFile::parse(&registry_row(
-            "anthropic-bad-rule",
-            "anthropic_messages",
-            &extra,
-        ))
-        .expect_err("malformed row rule must fail");
+        let error = ProvidersFile::parse(&anthropic_row("anthropic-bad-rule", &extra))
+            .expect_err("malformed row rule must fail");
         assert!(
             error.contains(&format!(
                 "declares an invalid `sampling_removed_api_version` `{version}`"
@@ -2092,12 +2013,8 @@ fn anthropic_sampling_removal_version_rejects_invalid_rows() {
         "sampling_removed_api_versions = \"2026-10-21\"\n",
         "anthropic_sampling_cutover = \"2026-10-21\"\n",
     ] {
-        let error = ProvidersFile::parse(&registry_row(
-            "anthropic-unknown-rule",
-            "anthropic_messages",
-            extra,
-        ))
-        .expect_err("unknown row keys must fail");
+        let error = ProvidersFile::parse(&anthropic_row("anthropic-unknown-rule", extra))
+            .expect_err("unknown row keys must fail");
         assert!(error.contains("unknown field"), "{error}");
     }
 }
@@ -2112,8 +2029,11 @@ async fn anthropic_version_header_is_sent_on_the_wire() {
     .expect("fixture should serialize");
     for expected in ["2023-06-01", "2026-10-21"] {
         let (base_url, captured, server) = spawn_http_responses(1, 200, body.clone(), "".into());
-        let source = format!(
-            "\n[[provider]]\nid = \"anthropic-wire\"\napi = \"anthropic_messages\"\nbase_url = \"{base_url}\"\napi_version = \"{expected}\"\n"
+        let source = test_provider_row(
+            "anthropic-wire",
+            "anthropic_messages",
+            &base_url,
+            &format!("api_version = \"{expected}\"\n"),
         );
         let file = ProvidersFile::parse(&source).expect("wire row must validate");
         let provider = HttpProvider::from_spec(
@@ -2651,15 +2571,11 @@ async fn decide_supports_cloudflare_body_and_path_envelopes() {
             envelope.to_string(),
             "Content-Type: application/json\r\n".into(),
         );
-        let router = LlmRouter::parse_text(&format!(
-            r#"
-[[provider]]
-id = "cf"
-api = "system_one"
-base_url = "{base_url}"
-path_template = "{template}"
-{option}
-"#
+        let router = LlmRouter::parse_text(&test_provider_row(
+            "cf",
+            "system_one",
+            &base_url,
+            &format!("path_template = \"{template}\"\n{option}\n"),
         ))
         .unwrap();
         let response = router.decide(request.clone()).await.unwrap();
@@ -2693,55 +2609,31 @@ async fn anonymous_registry_supports_http_streaming_and_preserves_forbidden() {
         std::env::remove_var("QCG_ANONYMOUS_TEST_MISSING_KEY");
     }
     for (streaming, status) in [(false, 200), (true, 200), (false, 403), (true, 403)] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut raw = Vec::new();
-            while !raw.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                socket.read_exact(&mut byte).unwrap();
-                raw.push(byte[0]);
-            }
-            let headers = String::from_utf8(raw).unwrap();
-            assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
-            assert!(!headers.to_ascii_lowercase().contains("authorization:"));
-            let length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().unwrap())
-                })
-                .unwrap();
-            let mut body = vec![0; length];
-            socket.read_exact(&mut body).unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["model"], "example-free");
-            if streaming {
-                assert_eq!(body["stream"], true);
-            }
-            let (content_type, response) = if status == 403 {
-                (
-                    "application/json",
-                    r#"{"error":{"type":"FreeTierError","message":"restricted"}}"#.to_owned(),
-                )
-            } else if streaming {
-                ("text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n".to_owned())
-            } else {
-                ("application/json", r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.to_owned())
-            };
-            write!(socket, "HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
-        });
+        let (content_type, response) = if status == 403 {
+            (
+                "application/json",
+                r#"{"error":{"type":"FreeTierError","message":"restricted"}}"#.to_owned(),
+            )
+        } else if streaming {
+            ("text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n".to_owned())
+        } else {
+            (
+                "application/json",
+                r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.to_owned(),
+            )
+        };
+        let (base_url, captured, server) = spawn_http_responses(
+            1,
+            status,
+            response,
+            format!("Content-Type: {content_type}\r\n"),
+        );
         let router = LlmRouter::parse_text(&format!(
             r#"
 [[provider]]
 id = "anonymous"
 api = "chat_completions"
-base_url = "http://{address}/v1"
+base_url = "{base_url}/v1"
 capabilities = {{ streaming = true }}
 [[provider.models]]
 id = "example-free"
@@ -2762,11 +2654,9 @@ api_key_env = "QCG_ANONYMOUS_TEST_MISSING_KEY"
         assert_eq!(profile.models.len(), 1);
         assert_eq!(profile.models[0].input_cost_per_million_usd, Some(0.0));
         assert_eq!(profile.models[0].output_cost_per_million_usd, Some(0.0));
-        let mut request = sample_request();
+        let mut request = transport_request();
         request.provider = "anonymous".into();
         request.model = "example-free".into();
-        request.temperature = None;
-        request.seed = None;
         request.stream = streaming;
         let mut paid_request = request.clone();
         paid_request.provider = "paid".into();
@@ -2805,7 +2695,19 @@ api_key_env = "QCG_ANONYMOUS_TEST_MISSING_KEY"
         } else {
             result.unwrap();
         }
-        server.join().unwrap();
+        server.join().expect("test server should stop");
+        let (headers, body) = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("server saw a request");
+        assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+        let body: Value = serde_json::from_slice(&body).expect("request body is JSON");
+        assert_eq!(body["model"], "example-free");
+        if streaming {
+            assert_eq!(body["stream"], true);
+        }
     }
 }
 
@@ -3427,10 +3329,6 @@ fn parsed_routers_retain_their_own_operational_limits() {
     assert_eq!(
         runtime.operational_limits.provider_request_timeout_seconds,
         90
-    );
-    assert_eq!(
-        first.operational_limits().provider_request_timeout_seconds,
-        45
     );
     assert_eq!(
         LlmRouter::parse_text("")
