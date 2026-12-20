@@ -1491,7 +1491,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_deadline_is_shared_across_setup_phases() {
+    async fn connection_setup_shares_one_deadline_and_prefers_cancellation() {
         // Each phase fits within the budget alone; the combined setup does not.
         let cancellation = CancellationToken::new();
         let session_cancellation = cancellation.child_token();
@@ -1506,13 +1506,11 @@ mod tests {
         )
         .await
         .expect("connection setup must finish before the test watchdog");
-
         assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
         assert!(session_cancellation.is_cancelled());
-    }
 
-    #[tokio::test]
-    async fn unrepresentable_connection_timeout_does_not_panic_or_expire_early() {
+        // A timeout beyond the monotonic range stays pending instead of
+        // panicking or expiring early.
         let seconds = u64::MAX;
         let spec: McpServerSpec = toml::from_str(
             r#"
@@ -1531,7 +1529,6 @@ mod tests {
         let session_cancellation = cancellation.child_token();
         let deadline = deadline_after(tokio::time::Instant::now(), seconds);
         assert!(deadline.is_none());
-
         let result = run_connection_setup(
             deadline,
             seconds,
@@ -1540,18 +1537,14 @@ mod tests {
             async { Ok(()) },
         )
         .await;
-
         assert!(result.is_ok());
         assert!(!session_cancellation.is_cancelled());
-    }
 
-    #[tokio::test]
-    async fn connection_cancellation_precedes_an_expired_deadline() {
+        // Cancellation wins over an already expired deadline.
         let cancellation = CancellationToken::new();
         let session_cancellation = cancellation.child_token();
         cancellation.cancel();
         let deadline = Some(tokio::time::Instant::now() - Duration::from_millis(1));
-
         let result = run_connection_setup(
             deadline,
             1,
@@ -1560,45 +1553,76 @@ mod tests {
             std::future::pending::<Result<(), McpError>>(),
         )
         .await;
-
         assert!(matches!(result, Err(McpError::Canceled)));
         assert!(session_cancellation.is_cancelled());
     }
 
     #[cfg(feature = "mcp-oauth")]
-    #[tokio::test]
-    async fn authorization_start_timeout_bounds_pending_oauth_store_without_leaking_state() {
-        let spec: McpServerSpec = toml::from_str(
+    fn pending_store_runtime(id: &str) -> McpRuntime {
+        let spec: McpServerSpec = toml::from_str(&format!(
             r#"
-                id = "pending-start-store"
+                id = "{id}"
                 url = "https://agent.example.com/mcp"
                 allowed_hosts = ["agent.example.com"]
                 auth = "oauth"
                 oauth_store = "memory"
                 timeout_seconds = 1
-            "#,
-        )
+            "#
+        ))
         .unwrap();
         let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
-        Arc::get_mut(&mut runtime.inner).unwrap().stores.insert(
-            "pending-start-store".into(),
-            ProfileCredentialStore::PendingForTest,
-        );
+        Arc::get_mut(&mut runtime.inner)
+            .unwrap()
+            .stores
+            .insert(id.into(), ProfileCredentialStore::PendingForTest);
+        runtime
+    }
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            runtime.prepare_authorization("pending-start-store", "http://127.0.0.1/callback"),
-        )
+    #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn pending_oauth_store_operations_are_bounded_by_profile_timeout() {
+        use std::collections::BTreeSet;
+        use std::path::PathBuf;
+
+        let start_runtime = pending_store_runtime("pending-start-store");
+        let status_runtime = pending_store_runtime("pending-status-store");
+        let connect_runtime = pending_store_runtime("pending-oauth-store");
+        let access = McpAccess {
+            network_hosts: BTreeSet::from(["agent.example.com".to_string()]),
+            commands: Vec::new(),
+            workspace: PathBuf::new(),
+            host_cgroup: None,
+            effects: None,
+        };
+
+        let (start, status, connection) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                start_runtime
+                    .prepare_authorization("pending-start-store", "http://127.0.0.1/callback"),
+                status_runtime.is_authorized("pending-status-store"),
+                connect_runtime.connect("pending-oauth-store", &access, CancellationToken::new()),
+            )
+        })
         .await
-        .expect("authorization startup must not outlive its profile timeout");
-        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
-        assert!(runtime.inner.pending.lock().await.is_empty());
+        .expect("pending credential loads must not outlive connection setup timeout");
+
+        assert!(matches!(start, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(start_runtime.inner.pending.lock().await.is_empty());
         assert!(
-            runtime
+            start_runtime
                 .lifecycle_gate("pending-start-store")
                 .unwrap()
                 .try_lock()
                 .is_ok()
+        );
+        assert!(matches!(status, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(matches!(connection, Err(McpError::TimedOut { seconds: 1 })));
+        assert_eq!(
+            connect_runtime
+                .active_sessions("pending-oauth-store")
+                .unwrap()
+                .load(Ordering::Acquire),
+            0
         );
     }
 
@@ -1663,14 +1687,9 @@ mod tests {
 
     #[cfg(feature = "mcp-oauth")]
     #[tokio::test]
-    async fn authorization_callback_timeout_keeps_lifecycle_gate_until_save_finishes() {
-        check_delayed_callback(false).await;
-    }
-
-    #[cfg(feature = "mcp-oauth")]
-    #[tokio::test]
-    async fn authorization_callback_cancellation_keeps_lifecycle_gate_until_save_finishes() {
-        check_delayed_callback(true).await;
+    async fn authorization_callback_timeout_and_cancellation_keep_lifecycle_gate_until_save_finishes()
+     {
+        tokio::join!(check_delayed_callback(false), check_delayed_callback(true));
     }
 
     #[cfg(feature = "mcp-oauth")]
@@ -1832,81 +1851,6 @@ mod tests {
         assert!(saved.token_response.is_some());
     }
 
-    #[cfg(feature = "mcp-oauth")]
-    #[tokio::test]
-    async fn authorization_status_timeout_bounds_pending_oauth_store() {
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "pending-status-store"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-                timeout_seconds = 1
-            "#,
-        )
-        .unwrap();
-        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
-        Arc::get_mut(&mut runtime.inner).unwrap().stores.insert(
-            "pending-status-store".into(),
-            ProfileCredentialStore::PendingForTest,
-        );
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            runtime.is_authorized("pending-status-store"),
-        )
-        .await
-        .expect("authorization status must not outlive its profile timeout");
-        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
-    }
-
-    #[cfg(feature = "mcp-oauth")]
-    #[tokio::test]
-    async fn connection_deadline_bounds_pending_oauth_store_and_releases_reservation() {
-        use std::collections::BTreeSet;
-        use std::path::PathBuf;
-
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "pending-oauth-store"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-                timeout_seconds = 1
-            "#,
-        )
-        .unwrap();
-        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
-        Arc::get_mut(&mut runtime.inner).unwrap().stores.insert(
-            "pending-oauth-store".into(),
-            ProfileCredentialStore::PendingForTest,
-        );
-        let access = McpAccess {
-            network_hosts: BTreeSet::from(["agent.example.com".to_string()]),
-            commands: Vec::new(),
-            workspace: PathBuf::new(),
-            host_cgroup: None,
-            effects: None,
-        };
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            runtime.connect("pending-oauth-store", &access, CancellationToken::new()),
-        )
-        .await
-        .expect("pending credential load must not outlive connection setup timeout");
-        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
-        assert_eq!(
-            runtime
-                .active_sessions("pending-oauth-store")
-                .unwrap()
-                .load(Ordering::Acquire),
-            0
-        );
-    }
-
     #[tokio::test]
     async fn connect_timeout_bounds_lifecycle_gate_wait_and_keeps_cancellation_first() {
         use std::collections::BTreeSet;
@@ -1951,7 +1895,7 @@ mod tests {
 
     #[cfg(feature = "mcp-oauth")]
     #[tokio::test]
-    async fn oauth_client_gate_wait_obeys_profile_timeout() {
+    async fn oauth_gate_waits_obey_profile_timeout() {
         let spec: McpServerSpec = toml::from_str(
             r#"
                 id = "oauth-gate-timeout"
@@ -1965,39 +1909,6 @@ mod tests {
         .unwrap();
         let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
         let profile = runtime.resolve("oauth-gate-timeout").unwrap().clone();
-        let gate = runtime.lifecycle_gate("oauth-gate-timeout").unwrap();
-        let _held = gate.lock().await;
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            runtime.authorized_client(&profile, &CancellationToken::new()),
-        )
-        .await
-        .expect("OAuth connection gate wait must finish before the watchdog");
-        assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
-    }
-
-    #[cfg(feature = "mcp-oauth")]
-    #[tokio::test]
-    async fn oauth_management_gate_waits_obey_profile_timeout() {
-        use std::time::Duration;
-
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "oauth-management-gate-timeout"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-                timeout_seconds = 1
-            "#,
-        )
-        .unwrap();
-        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
-        let profile = runtime
-            .resolve("oauth-management-gate-timeout")
-            .unwrap()
-            .clone();
         let state = match runtime
             .authorization_manager(&profile, false)
             .await
@@ -2009,33 +1920,31 @@ mod tests {
         runtime.inner.pending.lock().await.insert(
             "test-state".into(),
             PendingAuthorization {
-                server_id: "oauth-management-gate-timeout".into(),
+                server_id: "oauth-gate-timeout".into(),
                 state,
                 expires_at: Instant::now() + Duration::from_secs(60),
             },
         );
-        let gate = runtime
-            .lifecycle_gate("oauth-management-gate-timeout")
-            .unwrap();
+        let gate = runtime.lifecycle_gate("oauth-gate-timeout").unwrap();
         let _held = gate.lock().await;
+        let cancellation = CancellationToken::new();
 
         let results = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(
-                runtime.prepare_authorization(
-                    "oauth-management-gate-timeout",
-                    "http://127.0.0.1/callback",
-                ),
-                runtime.complete_authorization("http://127.0.0.1/callback?state=test-state",),
-                runtime.clear_authorization("oauth-management-gate-timeout"),
-                runtime.cancel_pending_authorization("oauth-management-gate-timeout"),
+                runtime.authorized_client(&profile, &cancellation),
+                runtime.prepare_authorization("oauth-gate-timeout", "http://127.0.0.1/callback"),
+                runtime.complete_authorization("http://127.0.0.1/callback?state=test-state"),
+                runtime.clear_authorization("oauth-gate-timeout"),
+                runtime.cancel_pending_authorization("oauth-gate-timeout"),
             )
         })
         .await
-        .expect("OAuth management waits must finish before the watchdog");
+        .expect("OAuth gate waits must finish before the watchdog");
         assert!(matches!(results.0, Err(McpError::TimedOut { seconds: 1 })));
         assert!(matches!(results.1, Err(McpError::TimedOut { seconds: 1 })));
         assert!(matches!(results.2, Err(McpError::TimedOut { seconds: 1 })));
         assert!(matches!(results.3, Err(McpError::TimedOut { seconds: 1 })));
+        assert!(matches!(results.4, Err(McpError::TimedOut { seconds: 1 })));
     }
 
     #[cfg(feature = "mcp-oauth")]
@@ -2194,10 +2103,10 @@ mod tests {
     }
 
     #[test]
-    fn modern_discover_advertises_form_and_url_elicitation() {
+    fn client_elicitation_capabilities_follow_lifecycle() {
         use rmcp::ClientHandler as _;
-        let info = McpClient::new(McpLifecycle::Discover).get_info();
-        let elicitation = info
+        let discover = McpClient::new(McpLifecycle::Discover).get_info();
+        let elicitation = discover
             .capabilities
             .elicitation
             .expect("modern Discover advertises elicitation");
@@ -2213,14 +2122,10 @@ mod tests {
             elicitation.url.is_some(),
             "modern Discover supports URL mode on the MRTR path"
         );
-    }
 
-    #[test]
-    fn legacy_initialize_keeps_prior_no_elicitation_advertisement() {
-        use rmcp::ClientHandler as _;
-        let info = McpClient::new(McpLifecycle::Initialize).get_info();
+        let initialize = McpClient::new(McpLifecycle::Initialize).get_info();
         assert!(
-            info.capabilities.elicitation.is_none(),
+            initialize.capabilities.elicitation.is_none(),
             "legacy initialize behavior is unchanged: no URL elicitation"
         );
     }
