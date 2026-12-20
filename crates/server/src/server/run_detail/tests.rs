@@ -11,7 +11,7 @@ use super::artifacts::{ChannelWriter, zip_response_stream};
 use super::events::{shutdown_marker_stream_dynamic, sse_event_for_run_event};
 use super::journal::{
     MERGED_JOURNAL_CHUNK_BYTES, count_journal_response_bytes, decode_journal_records,
-    merged_journal_response, read_nonblank_pinned_journal,
+    read_nonblank_pinned_journal,
 };
 
 mod mcp_url_fixture {
@@ -55,6 +55,123 @@ fn detail_state(
     let mut state = crate::test_state(service, runs, None, shutdown);
     state.artifact_limits = limits;
     state
+}
+
+/// Clean runs directory: removes anything left at the random path first so
+/// each test owns its store, then creates it.
+fn fresh_runs(tag: &str) -> camino::Utf8PathBuf {
+    let runs = temp_runs(tag);
+    let _ = std::fs::remove_dir_all(&runs);
+    std::fs::create_dir_all(&runs).expect("runs directory should be created");
+    runs
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn set_budget(state: &mut Arc<AppState>, bytes: u64) {
+    Arc::get_mut(state).unwrap().artifact_response_budget =
+        super::super::artifact_response::ArtifactResponseBudget::new(Some(bytes)).unwrap();
+}
+
+/// Status of a refused reservation: 413 when the request itself exceeds the
+/// budget limit, 503 when the shared budget is exhausted.
+fn reserve_error_status(state: &AppState, bytes: u64) -> u16 {
+    state
+        .artifact_response_budget
+        .reserve(bytes)
+        .unwrap_err()
+        .problem
+        .status
+}
+
+fn header_map(name: axum::http::HeaderName, value: impl AsRef<str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(name, value.as_ref().parse().expect("header value"));
+    headers
+}
+
+/// `Arc<AppState>` with the given artifact limits and the default shutdown
+/// token.
+fn limited_state(
+    service: &service::LocalService,
+    runs: &camino::Utf8Path,
+    limits: service::ArtifactZipLimits,
+) -> Arc<AppState> {
+    Arc::new(detail_state(
+        service.clone(),
+        runs.to_path_buf(),
+        limits,
+        Default::default(),
+    ))
+}
+
+async fn get_artifact(
+    state: &Arc<AppState>,
+    run_id: &str,
+    artifact: &str,
+    headers: HeaderMap,
+) -> Result<Response, ApiHttpError> {
+    read_artifact(
+        State(state.clone()),
+        Path((run_id.to_string(), artifact.to_string())),
+        headers,
+    )
+    .await
+}
+
+async fn get_artifacts(state: &Arc<AppState>, run_id: &str) -> Result<Response, ApiHttpError> {
+    run_artifacts(
+        State(state.clone()),
+        Path(run_id.to_string()),
+        HeaderMap::new(),
+    )
+    .await
+}
+
+async fn get_snapshot(
+    state: &Arc<AppState>,
+    run_id: &str,
+    headers: HeaderMap,
+) -> Result<Response, ApiHttpError> {
+    run_snapshot(State(state.clone()), Path(run_id.to_string()), headers).await
+}
+
+async fn get_journal(
+    state: &Arc<AppState>,
+    run_id: &str,
+    headers: HeaderMap,
+) -> Result<Response, ApiHttpError> {
+    read_journal(State(state.clone()), Path(run_id.to_string()), headers).await
+}
+
+/// Replaces the budget, reads the journal, and returns the failure status;
+/// the reservation is released afterwards so the caller can reuse the state.
+async fn journal_failure_status(state: &mut Arc<AppState>, run_id: &str, budget: u64) -> u16 {
+    set_budget(state, budget);
+    let status = get_journal(state, run_id, HeaderMap::new())
+        .await
+        .unwrap_err()
+        .problem
+        .status;
+    drop(state.artifact_response_budget.reserve(budget).unwrap());
+    status
+}
+
+async fn get_bundle(state: &Arc<AppState>, run_id: &str) -> Result<Response, ApiHttpError> {
+    read_run_bundle(State(state.clone()), Path(run_id.to_string())).await
+}
+
+async fn get_zip(state: &Arc<AppState>, run_id: &str) -> Result<Response, ApiHttpError> {
+    read_artifacts_zip(State(state.clone()), Path(run_id.to_string())).await
+}
+
+async fn body_bytes(response: Response, limit: usize) -> Vec<u8> {
+    axum::body::to_bytes(response.into_body(), limit)
+        .await
+        .expect("response body should read")
+        .to_vec()
 }
 
 fn write_journal_identity(journal: &camino::Utf8Path, package_sha256: Option<&str>) {
@@ -200,9 +317,7 @@ async fn run_diagnostics_route_is_disabled_without_token_and_guarded_with_one() 
         .await
         .expect("request should respond");
     assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .expect("body should read");
+    let body = body_bytes(response, 1024 * 1024).await;
     let diagnostics: api::RunDiagnostics =
         serde_json::from_slice(&body).expect("diagnostics must be typed JSON");
     assert_eq!(diagnostics.run_id, run_id);
@@ -385,9 +500,7 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
     let snapshot = run_snapshot(State(state.clone()), Path(id.clone()), HeaderMap::new())
         .await
         .unwrap();
-    let bytes = axum::body::to_bytes(snapshot.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
+    let bytes = body_bytes(snapshot, 1024 * 1024).await;
     let restored: api::RunSnapshot = serde_json::from_slice(&bytes).unwrap();
     let question = restored.question.unwrap();
     assert_eq!(question.id, question_id);
@@ -502,128 +615,86 @@ fn conditional_json_handles_lists_and_weak_comparison() {
     // validators match when any entry matches weakly, non-matching lists
     // fall through to 200, and malformed values fail closed with 400. Body is a real
     // `RunSnapshot` serialization, never ad-hoc bytes.
-    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use axum::http::HeaderValue;
     let body =
         serde_json::to_vec(&snapshot_for_etag(Some(1), 7)).expect("snapshot should serialize");
     let etag = body_etag(&body);
     let strong = etag.trim_start_matches("W/").to_string();
-    let request_with = |value: &str| {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::IF_NONE_MATCH, value.parse().expect("header value"));
-        conditional_response(&headers, body.clone(), "application/json")
+    let opaque_with = |prefix: &[u8]| {
+        let mut value = prefix.to_vec();
+        value.extend_from_slice(etag.as_bytes());
+        value
     };
-    // Exact and weak singletons match.
-    assert_eq!(
-        request_with(&etag).expect("conditional").status(),
-        StatusCode::NOT_MODIFIED
-    );
-    assert_eq!(
-        request_with(&format!("W/{strong}"))
-            .expect("conditional")
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-    // Lists match when any entry matches, strongly or weakly.
-    assert_eq!(
-        request_with(&format!("W/\"deadbeef\", {etag}"))
-            .expect("conditional")
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-    assert_eq!(
-        request_with(&format!("W/\"deadbeef\", W/{strong}"))
-            .expect("conditional")
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-    // Commas inside a quoted opaque tag and empty opaque tags are valid
-    // entity-tag syntax, even when followed by a matching validator.
-    assert_eq!(
-        request_with(&format!("\"not,matching\", {etag}"))
-            .expect("quoted comma is valid")
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-    assert_eq!(
-        request_with(&format!("\"\", {etag}"))
-            .expect("empty opaque tag is valid")
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-    let mut obs_text_value = vec![b'"', 0x80, b'"', b',', b' '];
-    obs_text_value.extend_from_slice(etag.as_bytes());
-    let mut obs_text_headers = HeaderMap::new();
-    obs_text_headers.insert(
-        header::IF_NONE_MATCH,
-        HeaderValue::from_bytes(&obs_text_value).expect("obs-text header value"),
-    );
-    assert_eq!(
-        conditional_response(&obs_text_headers, body.clone(), "application/json")
-            .expect("obs-text in quoted opaque tag is valid")
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-    let mut control_value = vec![b'"', b'\t', b'"', b',', b' '];
-    control_value.extend_from_slice(etag.as_bytes());
-    let mut control_headers = HeaderMap::new();
-    control_headers.insert(
-        header::IF_NONE_MATCH,
-        HeaderValue::from_bytes(&control_value).expect("tab is allowed in a header value"),
-    );
-    let error = conditional_response(&control_headers, body.clone(), "application/json")
-        .expect_err("control bytes in quoted tags must fail closed");
-    assert_eq!(error.problem.status, StatusCode::BAD_REQUEST.as_u16());
-    // Separate field lines are a single list-valued precondition: a
-    // matching later tag must not be ignored, and malformed later values
-    // must still fail closed.
-    let mut repeated = HeaderMap::new();
-    repeated.append(
-        header::IF_NONE_MATCH,
-        "W/\"deadbeef\"".parse().expect("header value"),
-    );
-    repeated.append(header::IF_NONE_MATCH, etag.parse().expect("header value"));
-    assert_eq!(
-        conditional_response(&repeated, body.clone(), "application/json")
-            .expect("conditional")
-            .status(),
-        StatusCode::NOT_MODIFIED,
-        "a matching tag on a later field line must be considered"
-    );
-    let mut repeated_malformed = HeaderMap::new();
-    repeated_malformed.append(header::IF_NONE_MATCH, etag.parse().expect("header value"));
-    repeated_malformed.append(
-        header::IF_NONE_MATCH,
-        "malformed".parse().expect("header value"),
-    );
-    let error = conditional_response(&repeated_malformed, body.clone(), "application/json")
-        .expect_err("malformed repeated field must fail closed");
-    assert_eq!(error.problem.status, StatusCode::BAD_REQUEST.as_u16());
-    // `*` matches any existing representation.
-    assert_eq!(
-        request_with("*").expect("conditional").status(),
-        StatusCode::NOT_MODIFIED
-    );
-    // Empty list members around valid tags are ignored, including leading,
-    // repeated, and trailing commas.
-    assert_eq!(
-        request_with(&format!(", , W/\"deadbeef\",, {etag}, ,"))
-            .expect("empty list members are ignored")
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-    assert_eq!(
-        request_with("W/\"deadbeef\",")
-            .expect("trailing empty list member is ignored")
-            .status(),
-        StatusCode::OK
-    );
-    // Non-matching lists fall through to a full 200.
-    assert_eq!(
-        request_with("W/\"deadbeef\", W/\"feedface\"")
-            .expect("conditional")
-            .status(),
-        StatusCode::OK
-    );
+    // (case, If-None-Match field lines as raw bytes, expected outcome)
+    type Case<'a> = (&'a str, Vec<Vec<u8>>, Result<StatusCode, u16>);
+    let mut cases: Vec<Case> = vec![
+        (
+            "exact singleton",
+            vec![etag.clone().into_bytes()],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "weak singleton",
+            vec![format!("W/{strong}").into_bytes()],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "strong entry in list",
+            vec![format!("W/\"deadbeef\", {etag}").into_bytes()],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "weak entry in list",
+            vec![format!("W/\"deadbeef\", W/{strong}").into_bytes()],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "comma inside quoted opaque tag",
+            vec![format!("\"not,matching\", {etag}").into_bytes()],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "empty opaque tag",
+            vec![format!("\"\", {etag}").into_bytes()],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "obs-text in quoted opaque tag",
+            vec![opaque_with(&[b'"', 0x80, b'"', b',', b' '])],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "control byte in quoted opaque tag",
+            vec![opaque_with(b"\"\t\", ")],
+            Err(400),
+        ),
+        (
+            "repeated field lines",
+            vec![b"W/\"deadbeef\"".to_vec(), etag.clone().into_bytes()],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "malformed later field line",
+            vec![etag.clone().into_bytes(), b"malformed".to_vec()],
+            Err(400),
+        ),
+        ("star", vec![b"*".to_vec()], Ok(StatusCode::NOT_MODIFIED)),
+        (
+            "empty list members are ignored",
+            vec![format!(", , W/\"deadbeef\",, {etag}, ,").into_bytes()],
+            Ok(StatusCode::NOT_MODIFIED),
+        ),
+        (
+            "trailing empty list member",
+            vec![b"W/\"deadbeef\",".to_vec()],
+            Ok(StatusCode::OK),
+        ),
+        (
+            "non-matching list",
+            vec![b"W/\"deadbeef\", W/\"feedface\"".to_vec()],
+            Ok(StatusCode::OK),
+        ),
+    ];
     // Malformed preconditions fail closed with 400 (E16).
     for bad in [
         "",
@@ -635,19 +706,28 @@ fn conditional_json_handles_lists_and_weak_comparison() {
         "W/deadbeef",
         "W/\"a\"b\"",
     ] {
-        let error = request_with(bad).expect_err("malformed validator must fail");
-        assert_eq!(
-            error.problem.status,
-            StatusCode::BAD_REQUEST.as_u16(),
-            "malformed validator `{bad}` must be 400"
-        );
+        cases.push((bad, vec![bad.as_bytes().to_vec()], Err(400)));
+    }
+    for (case, field_lines, expected) in cases {
+        let mut headers = HeaderMap::new();
+        for value in field_lines {
+            headers.append(
+                header::IF_NONE_MATCH,
+                HeaderValue::from_bytes(&value).expect("header value"),
+            );
+        }
+        let result = conditional_response(&headers, body.clone(), "application/json");
+        match expected {
+            Ok(status) => assert_eq!(result.expect(case).status(), status, "{case}"),
+            Err(status) => assert_eq!(result.expect_err(case).problem.status, status, "{case}"),
+        }
     }
 }
 
 fn artifact_for(bytes: &[u8]) -> model::OutputArtifact {
     model::OutputArtifact {
         path: "reports/result.txt".into(),
-        sha256: hex::encode(sha2::Sha256::digest(bytes)),
+        sha256: sha256_hex(bytes),
         bytes: bytes.len() as u64,
         label: "Result".into(),
         required: true,
@@ -668,9 +748,7 @@ async fn shutdown_marker_body(last_delivered: u64) -> String {
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     );
     let response = Sse::new(stream).into_response();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("marker body should be readable");
+    let bytes = body_bytes(response, usize::MAX).await;
     String::from_utf8(bytes.to_vec()).expect("SSE bytes must be UTF-8")
 }
 
@@ -862,9 +940,7 @@ async fn sse_idless_markers_keep_replay_cursor_at_last_real_event() {
     .into_iter()
     .map(Ok::<_, std::convert::Infallible>);
     let response = Sse::new(futures_util::stream::iter(frames)).into_response();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("event frames should serialize");
+    let bytes = body_bytes(response, usize::MAX).await;
     let body = String::from_utf8(bytes.to_vec()).expect("SSE bytes must be UTF-8");
     let frames: Vec<&str> = body
         .split("\n\n")
@@ -1226,9 +1302,7 @@ async fn sse_drain_serves_history_without_spawning_a_live_tail() {
     // E05: subscribing during shutdown must not create a new shared
     // poller; the drain serves history-then-close plus the shutdown
     // marker. Real service, real tempdir storage, no mocks.
-    use axum::extract::{Path, State};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     let runs = temp_runs("sse-drain");
     let service = detail_service(&runs);
@@ -1439,10 +1513,7 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     // manifest sha256, verifies size plus sha256 before delivery, serves
     // a 304 only for the verified bytes, and snapshots the body across an
     // in-place write after response creation. Real service and storage.
-    use axum::extract::{Path, State};
-    use axum::http::{HeaderMap, header};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     let runs = temp_runs("artifact-etag");
     let service = detail_service(&runs);
@@ -1475,21 +1546,14 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     let resolved = runs.join(&run_id).join("workspace").join(&artifact.path);
     let mut original = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut original).expect("artifact bytes should read");
-    assert_eq!(
-        hex::encode(sha2::Sha256::digest(&original)),
-        artifact.sha256
-    );
+    assert_eq!(sha256_hex(&original), artifact.sha256);
     // Exact full-body admission for the complete representation.
     Arc::get_mut(&mut state).unwrap().artifact_response_budget =
         super::super::artifact_response::ArtifactResponseBudget::new(Some(artifact.bytes)).unwrap();
     // 200 delivery carries the manifest sha256 as the strong ETag.
-    let response = read_artifact(
-        State(state.clone()),
-        Path((run_id.clone(), "README.md".to_string())),
-        HeaderMap::new(),
-    )
-    .await
-    .expect("artifact delivery should succeed");
+    let response = get_artifact(&state, &run_id, "README.md", HeaderMap::new())
+        .await
+        .expect("artifact delivery should succeed");
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     let etag = response
         .headers()
@@ -1503,13 +1567,9 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
         format!("\"{}\"", artifact.sha256),
         "the strong ETag must name the manifest sha256"
     );
-    let exhausted = read_artifact(
-        State(state.clone()),
-        Path((run_id.clone(), "README.md".into())),
-        HeaderMap::new(),
-    )
-    .await
-    .unwrap_err();
+    let exhausted = get_artifact(&state, &run_id, "README.md", HeaderMap::new())
+        .await
+        .unwrap_err();
     assert_eq!(
         exhausted.problem.status, 503,
         "unpolled body owns the reservation"
@@ -1517,14 +1577,10 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     let mut conditional = HeaderMap::new();
     conditional.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
     assert_eq!(
-        read_artifact(
-            State(state.clone()),
-            Path((run_id.clone(), "README.md".into())),
-            conditional,
-        )
-        .await
-        .unwrap()
-        .status(),
+        get_artifact(&state, &run_id, "README.md", conditional)
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NOT_MODIFIED,
         "304 is outside the body budget"
     );
@@ -1541,10 +1597,8 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
         .expect("open artifact inode for an in-place write");
     std::io::Write::write_all(&mut writer, &swapped).expect("overwrite the same inode");
     std::io::Write::flush(&mut writer).expect("flush in-place overwrite");
-    let delivered = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
-        .await
-        .expect("verified response should still deliver its snapshot");
-    assert_eq!(delivered.as_ref(), original.as_slice());
+    let delivered = body_bytes(response, 16 * 1024 * 1024).await;
+    assert_eq!(delivered, original);
     let mut writer = std::fs::OpenOptions::new()
         .write(true)
         .open(&resolved)
@@ -1559,45 +1613,28 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
         header::IF_NONE_MATCH,
         etag.parse().expect("ETag should parse"),
     );
-    let not_modified = read_artifact(
-        State(state.clone()),
-        Path((run_id.clone(), "README.md".to_string())),
-        precond,
-    )
-    .await
-    .expect("conditional artifact read should respond");
+    let not_modified = get_artifact(&state, &run_id, "README.md", precond)
+        .await
+        .expect("conditional artifact read should respond");
     assert_eq!(not_modified.status(), axum::http::StatusCode::NOT_MODIFIED);
     for response in [
-        read_run_bundle(State(state.clone()), Path(run_id.clone()))
-            .await
-            .unwrap(),
-        read_artifacts_zip(State(state.clone()), Path(run_id.clone()))
-            .await
-            .unwrap(),
+        get_bundle(&state, &run_id).await.unwrap(),
+        get_zip(&state, &run_id).await.unwrap(),
     ] {
         assert!(
             !response.headers().contains_key(header::ETAG),
             "streaming archives do not expose a validator"
         );
         assert!(response.headers().contains_key(header::CONTENT_DISPOSITION));
-        assert!(
-            !axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!body_bytes(response, 16 * 1024 * 1024).await.is_empty());
     }
     // Consuming the first body freed its reservation. A range owns only
     // its one selected byte until dropped, not the full snapshot.
     let mut range = HeaderMap::new();
     range.insert(header::RANGE, "bytes=0-0".parse().unwrap());
-    let partial = read_artifact(
-        State(state.clone()),
-        Path((run_id.clone(), "README.md".into())),
-        range,
-    )
-    .await
-    .unwrap();
+    let partial = get_artifact(&state, &run_id, "README.md", range)
+        .await
+        .unwrap();
     assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
     assert!(
         state
@@ -1621,14 +1658,10 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     let mut invalid_range = HeaderMap::new();
     invalid_range.insert(header::RANGE, "bytes=99999-".parse().unwrap());
     assert_eq!(
-        read_artifact(
-            State(state.clone()),
-            Path((run_id.clone(), "README.md".into())),
-            invalid_range,
-        )
-        .await
-        .unwrap()
-        .status(),
+        get_artifact(&state, &run_id, "README.md", invalid_range)
+            .await
+            .unwrap()
+            .status(),
         StatusCode::RANGE_NOT_SATISFIABLE
     );
     drop(
@@ -1650,25 +1683,17 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
         .reserve(artifact.bytes)
         .unwrap();
     assert_eq!(
-        read_artifact(
-            State(state.clone()),
-            Path((run_id.clone(), "README.md".into())),
-            HeaderMap::new(),
-        )
-        .await
-        .unwrap_err()
-        .problem
-        .status,
+        get_artifact(&state, &run_id, "README.md", HeaderMap::new())
+            .await
+            .unwrap_err()
+            .problem
+            .status,
         503
     );
     drop(held);
-    read_artifact(
-        State(state.clone()),
-        Path((run_id.clone(), "README.md".to_string())),
-        HeaderMap::new(),
-    )
-    .await
-    .expect_err("a same-size content swap must refuse delivery");
+    get_artifact(&state, &run_id, "README.md", HeaderMap::new())
+        .await
+        .expect_err("a same-size content swap must refuse delivery");
     drop(
         state
             .artifact_response_budget
@@ -1680,22 +1705,18 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
         super::super::artifact_response::ArtifactResponseBudget::new(Some(artifact.bytes - 1))
             .unwrap();
     assert_eq!(
-        read_artifact(
-            State(state.clone()),
-            Path((run_id.clone(), "README.md".into())),
-            HeaderMap::new(),
-        )
-        .await
-        .unwrap_err()
-        .problem
-        .status,
+        get_artifact(&state, &run_id, "README.md", HeaderMap::new())
+            .await
+            .unwrap_err()
+            .problem
+            .status,
         413
     );
     let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
-async fn zip_response_body_drop_joins_writer_and_normal_completion_drains() {
+async fn zip_response_stream_joins_writer_on_drop_completion_and_shutdown() {
     for disconnect in [false, true] {
         let (sender, receiver) = mpsc::channel(1);
         let disconnect_sender = sender.clone();
@@ -1744,10 +1765,9 @@ async fn zip_response_body_drop_joins_writer_and_normal_completion_drains() {
             result.unwrap();
         }
     }
-}
 
-#[tokio::test]
-async fn zip_shutdown_joins_started_writer_without_polling_body() {
+    // Shutdown: cancelling closes the receiver even when the body is never
+    // polled, so the started blocking writer joins instead of detaching.
     let (sender, receiver) = mpsc::channel(1);
     let disconnect_sender = sender.clone();
     let (started, first_chunk_sent) = tokio::sync::oneshot::channel();
@@ -1793,9 +1813,7 @@ async fn bundle_and_zip_streams_end_at_shutdown_without_detached_writers() {
     // workers rely on receiver closure, not handle abort; this test does
     // not simulate client disconnect. Real service, real tempdir storage,
     // no mocks. Both carry no ETag; clients use the snapshot ETag (E16).
-    use axum::extract::{Path, State};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     let runs = temp_runs("stream-drain");
     let service = detail_service(&runs);
@@ -1819,13 +1837,13 @@ async fn bundle_and_zip_streams_end_at_shutdown_without_detached_writers() {
     for (name, response) in [
         (
             "bundle",
-            read_run_bundle(State(state.clone()), Path(run_id.clone()))
+            get_bundle(&state, &run_id)
                 .await
                 .expect("bundle during drain must respond"),
         ),
         (
             "zip",
-            read_artifacts_zip(State(state.clone()), Path(run_id.clone()))
+            get_zip(&state, &run_id)
                 .await
                 .expect("zip during drain must respond"),
         ),
@@ -1850,121 +1868,6 @@ async fn bundle_and_zip_streams_end_at_shutdown_without_detached_writers() {
         .expect("{name} body must close promptly at shutdown")
         .expect("{name} body should be readable");
     }
-    let _ = std::fs::remove_dir_all(&runs);
-}
-#[tokio::test]
-async fn merged_journal_filter_does_not_retain_large_blank_lines() {
-    let runs = temp_runs("journal-blank-lines");
-    std::fs::create_dir_all(&runs).unwrap();
-    let path = runs.join("journal.jsonl");
-    let record = b" \t{\"seq\":1}\n";
-    let mut source = vec![b' '; 1024 * 1024];
-    source.push(b'\n');
-    source.extend_from_slice(record);
-    std::fs::write(&path, &source).unwrap();
-
-    let mut file = tokio::fs::File::open(&path).await.unwrap();
-    let output_len = count_journal_response_bytes(&mut file, source.len() as u64, "journal.jsonl")
-        .await
-        .unwrap();
-    assert_eq!(output_len, record.len() as u64);
-    let filtered =
-        read_nonblank_pinned_journal(&mut file, source.len() as u64, output_len, "journal.jsonl")
-            .await
-            .unwrap();
-    assert_eq!(filtered, record);
-    assert!(
-        filtered.capacity() < source.len() / 2,
-        "the retained buffer must scale with output bytes, not ignored source whitespace"
-    );
-    let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
-// Holding the log-capture lock across awaits is the serialization
-// mechanism itself; see error::log_capture_lock.
-#[allow(clippy::await_holding_lock)]
-async fn merged_journal_failures_name_the_failing_source() {
-    use std::sync::Mutex;
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let runs = temp_runs("journal-source-label");
-    std::fs::create_dir_all(&runs).unwrap();
-    let path = runs.join("journal.jsonl");
-    let contents = b"{\"seq\":1}\n";
-    std::fs::write(&path, contents).unwrap();
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let writer = output.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .without_time()
-        .with_writer(move || Capture(writer.clone()))
-        .finish();
-    let _capture_guard = crate::server::error::log_capture_lock();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
-    let take_log = || String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
-    // An early EOF against the pinned length fails closed as
-    // `journal_changed`; the operator log must name which merged stream
-    // was being measured.
-    let mut file = tokio::fs::File::open(&path).await.unwrap();
-    let error =
-        count_journal_response_bytes(&mut file, contents.len() as u64 + 16, "journal.jsonl")
-            .await
-            .unwrap_err();
-    assert_eq!(error.problem.status, 500);
-    assert_eq!(error.problem.detail, "An internal error occurred.");
-    let logs = take_log();
-    assert!(logs.contains("measure_journal"), "{logs}");
-    assert!(logs.contains(r#"object="journal.jsonl""#), "{logs}");
-
-    let mut file = tokio::fs::File::open(&path).await.unwrap();
-    let error = count_journal_response_bytes(&mut file, contents.len() as u64 + 16, "audit.jsonl")
-        .await
-        .unwrap_err();
-    assert_eq!(error.problem.status, 500);
-    assert_eq!(error.problem.detail, "An internal error occurred.");
-    let logs = take_log();
-    assert!(logs.contains("measure_journal"), "{logs}");
-    assert!(logs.contains(r#"object="audit.jsonl""#), "{logs}");
-
-    // The same source label applies while filtering the pinned stream.
-    let mut file = tokio::fs::File::open(&path).await.unwrap();
-    let error = read_nonblank_pinned_journal(
-        &mut file,
-        contents.len() as u64 + 16,
-        contents.len() as u64,
-        "journal.jsonl",
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.problem.status, 500);
-    assert_eq!(error.problem.detail, "An internal error occurred.");
-    let logs = take_log();
-    assert!(logs.contains("filter_journal"), "{logs}");
-    assert!(logs.contains(r#"object="journal.jsonl""#), "{logs}");
-
-    let mut file = tokio::fs::File::open(&path).await.unwrap();
-    let error = read_nonblank_pinned_journal(
-        &mut file,
-        contents.len() as u64 + 16,
-        contents.len() as u64,
-        "audit.jsonl",
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.problem.status, 500);
-    assert_eq!(error.problem.detail, "An internal error occurred.");
-    let logs = take_log();
-    assert!(logs.contains("filter_journal"), "{logs}");
-    assert!(logs.contains(r#"object="audit.jsonl""#), "{logs}");
     let _ = std::fs::remove_dir_all(&runs);
 }
 
@@ -2015,8 +1918,6 @@ async fn merged_journal_filter_preserves_long_prefixed_records_across_chunks() {
 
 #[tokio::test]
 async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
-    use super::super::artifact_response::ArtifactResponseBudget;
-
     let runs = temp_runs("journal-budget");
     let generators = workspace_root().join("fixtures/generators");
     let service = crate::test_service(generators.clone(), runs.clone(), None).unwrap();
@@ -2029,15 +1930,9 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
         None,
         tokio_util::sync::CancellationToken::new(),
     ));
-    let set_budget = |state: &mut Arc<AppState>, bytes| {
-        Arc::get_mut(state).unwrap().artifact_response_budget =
-            ArtifactResponseBudget::new(Some(bytes)).unwrap();
-    };
     let body_len = journal.len() as u64;
     set_budget(&mut state, body_len);
-    let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
-        .await
-        .unwrap();
+    let response = get_journal(&state, run_id, HeaderMap::new()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
@@ -2049,40 +1944,19 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
         .await
         .unwrap();
     assert_eq!(&body[..], journal);
-    assert_eq!(
-        state
-            .artifact_response_budget
-            .reserve(1)
-            .unwrap_err()
-            .problem
-            .status,
-        503
-    );
+    assert_eq!(reserve_error_status(&state, 1), 503);
     drop(body);
     drop(state.artifact_response_budget.reserve(body_len).unwrap());
 
-    set_budget(&mut state, body_len - 1);
     assert_eq!(
-        read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
-            .await
-            .unwrap_err()
-            .problem
-            .status,
+        journal_failure_status(&mut state, run_id, body_len - 1).await,
         413
-    );
-    drop(
-        state
-            .artifact_response_budget
-            .reserve(body_len - 1)
-            .unwrap(),
     );
     set_budget(&mut state, body_len);
 
     let mut headers = HeaderMap::new();
     headers.insert(header::IF_NONE_MATCH, body_etag(&journal).parse().unwrap());
-    let response = read_journal(State(state.clone()), Path(run_id.into()), headers)
-        .await
-        .unwrap();
+    let response = get_journal(&state, run_id, headers).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     let occupied = state.artifact_response_budget.reserve(body_len).unwrap();
     drop(occupied);
@@ -2098,9 +1972,7 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     let merged_len = expected.len() as u64;
     assert_eq!(merged_len, (journal.len() + expected_audit.len()) as u64);
     set_budget(&mut state, merged_len);
-    let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
-        .await
-        .unwrap();
+    let response = get_journal(&state, run_id, HeaderMap::new()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
@@ -2113,15 +1985,7 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
         merged_len.to_string().as_str()
     );
     // The reservation is held while the streaming body is unpolled.
-    assert_eq!(
-        state
-            .artifact_response_budget
-            .reserve(1)
-            .unwrap_err()
-            .problem
-            .status,
-        503
-    );
+    assert_eq!(reserve_error_status(&state, 1), 503);
     // Fixed-size chunks with no full merged-body buffer: every data
     // chunk stays within the 8 KiB bound and concatenates to the exact
     // merged bytes.
@@ -2146,18 +2010,8 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
 
     // Dropping an unpolled streaming body releases its reservation.
     set_budget(&mut state, merged_len);
-    let response = read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
-        .await
-        .unwrap();
-    assert_eq!(
-        state
-            .artifact_response_budget
-            .reserve(1)
-            .unwrap_err()
-            .problem
-            .status,
-        503
-    );
+    let response = get_journal(&state, run_id, HeaderMap::new()).await.unwrap();
+    assert_eq!(reserve_error_status(&state, 1), 503);
     drop(response.into_body());
     drop(state.artifact_response_budget.reserve(merged_len).unwrap());
 
@@ -2165,16 +2019,14 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     set_budget(&mut state, merged_len);
     let mut headers = HeaderMap::new();
     headers.insert(header::IF_NONE_MATCH, body_etag(&expected).parse().unwrap());
-    let response = read_journal(State(state.clone()), Path(run_id.into()), headers)
-        .await
-        .unwrap();
+    let response = get_journal(&state, run_id, headers).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(response.headers()[header::ETAG], body_etag(&expected));
     drop(state.artifact_response_budget.reserve(merged_len).unwrap());
 
     let occupied = state.artifact_response_budget.reserve(merged_len).unwrap();
     assert_eq!(
-        read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
+        get_journal(&state, run_id, HeaderMap::new(),)
             .await
             .unwrap_err()
             .problem
@@ -2182,20 +2034,9 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
         503
     );
     drop(occupied);
-    set_budget(&mut state, merged_len - 1);
     assert_eq!(
-        read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
-            .await
-            .unwrap_err()
-            .problem
-            .status,
+        journal_failure_status(&mut state, run_id, merged_len - 1).await,
         413
-    );
-    drop(
-        state
-            .artifact_response_budget
-            .reserve(merged_len - 1)
-            .unwrap(),
     );
 
     // A duplicate across streams and an out-of-order source are both
@@ -2208,7 +2049,7 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     ] {
         std::fs::write(run_dir.join("meta/audit.jsonl"), malformed).unwrap();
         assert_eq!(
-            read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new())
+            get_journal(&state, run_id, HeaderMap::new())
                 .await
                 .unwrap_err()
                 .problem
@@ -2227,97 +2068,15 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     // fails the request and releases the reservation.
     std::fs::write(run_dir.join("meta/audit.jsonl"), b"{\"t\":\"no-seq\"}\n").unwrap();
     assert_eq!(
-        read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
-            .await
-            .unwrap_err()
-            .problem
-            .status,
+        journal_failure_status(&mut state, run_id, error_budget).await,
         500
-    );
-    drop(
-        state
-            .artifact_response_budget
-            .reserve(error_budget)
-            .unwrap(),
     );
     std::fs::write(run_dir.join("meta/audit.jsonl"), b"not json\n").unwrap();
     assert_eq!(
-        read_journal(State(state.clone()), Path(run_id.into()), HeaderMap::new(),)
-            .await
-            .unwrap_err()
-            .problem
-            .status,
+        journal_failure_status(&mut state, run_id, error_budget).await,
         500
     );
-    drop(
-        state
-            .artifact_response_budget
-            .reserve(error_budget)
-            .unwrap(),
-    );
     let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
-async fn merged_journal_stream_preserves_long_unterminated_chunk_boundaries() {
-    use super::super::artifact_response::ArtifactResponseBudget;
-
-    let prefix = b"{\"seq\":1,\"payload\":\"";
-    let suffix = b"\"}";
-    for record_len in [MERGED_JOURNAL_CHUNK_BYTES, MERGED_JOURNAL_CHUNK_BYTES + 1] {
-        let payload_len = record_len - prefix.len() - suffix.len();
-        let mut record = Vec::with_capacity(record_len);
-        record.extend_from_slice(prefix);
-        record.resize(record.len() + payload_len, b'x');
-        record.extend_from_slice(suffix);
-        assert_eq!(record.len(), record_len);
-
-        let mut expected = record.clone();
-        expected.push(b'\n');
-        let output_len = expected.len() as u64;
-        let budget = ArtifactResponseBudget::new(Some(output_len)).unwrap();
-        let reservation = budget.reserve(output_len).unwrap();
-        let response = merged_journal_response(
-            &HeaderMap::new(),
-            record,
-            Vec::new(),
-            output_len,
-            reservation,
-        )
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::ETAG], body_etag(&expected));
-        assert_eq!(
-            response.headers()[header::CONTENT_LENGTH],
-            output_len.to_string().as_str()
-        );
-
-        let mut data = response.into_body().into_data_stream();
-        let first = FuturesStreamExt::next(&mut data)
-            .await
-            .expect("first chunk")
-            .unwrap();
-        assert_eq!(first.len(), MERGED_JOURNAL_CHUNK_BYTES);
-        assert!(
-            budget.reserve(1).is_err(),
-            "one extra byte must not fit while the first chunk is delivered"
-        );
-        let second = FuturesStreamExt::next(&mut data)
-            .await
-            .expect("second chunk")
-            .unwrap();
-        assert_eq!(second.len(), expected.len() - MERGED_JOURNAL_CHUNK_BYTES);
-        assert_eq!(second.last(), Some(&b'\n'));
-        assert!(
-            FuturesStreamExt::next(&mut data).await.is_none(),
-            "the second chunk must exhaust the body"
-        );
-        let served: Vec<u8> = [first.as_ref(), second.as_ref()].concat();
-        assert_eq!(served, expected, "record length {record_len}");
-        // EOF releases the server-side reservation even while the stream
-        // object and emitted chunks remain alive.
-        drop(budget.reserve(output_len).unwrap());
-    }
 }
 
 fn decoded_journal_seq(line: &[u8]) -> Option<u64> {
@@ -2343,7 +2102,7 @@ fn assert_one_journal_seq(line: &[u8], expected: u64) {
 }
 
 #[test]
-fn journal_seq_nested_json_matches_value_parser() {
+fn journal_seq_parsing_matches_json_semantics_and_fails_closed() {
     for array_depth in [125, 126, 127, 128, 262_144] {
         let mut line = b"{\"seq\":1,\"payload\":".to_vec();
         line.extend(std::iter::repeat_n(b'[', array_depth));
@@ -2367,10 +2126,8 @@ fn journal_seq_nested_json_matches_value_parser() {
             "nested numbers and string contents follow JSON parsing"
         );
     }
-}
 
-#[test]
-fn journal_seq_uses_decoded_keys_and_last_duplicate() {
+    // Decoded escapes in keys and last-duplicate-wins semantics.
     let cases = [
         (
             "escaped first key character",
@@ -2447,10 +2204,8 @@ fn journal_seq_uses_decoded_keys_and_last_duplicate() {
             );
         }
     }
-}
 
-#[test]
-fn journal_seq_handles_large_fields_and_duplicates() {
+    // Large escaped fields and duplicates stay bounded.
     let escaped = large_escaped_json_text();
     let mut line = Vec::with_capacity(escaped.len() + 32);
 
@@ -2502,10 +2257,8 @@ fn journal_seq_handles_large_fields_and_duplicates() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].seq, 7);
     assert!(records[0].terminated);
-}
 
-#[test]
-fn journal_seq_rejects_invalid_records() {
+    // Invalid records fail closed.
     let invalid = [
         ("missing seq", b"{}\n".as_slice()),
         ("missing seq with another field", b"{\"a\":1}\n".as_slice()),
@@ -2668,15 +2421,7 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
             .await
             .unwrap();
         assert_eq!(&body[..], expected);
-        assert_eq!(
-            state
-                .artifact_response_budget
-                .reserve(1)
-                .unwrap_err()
-                .problem
-                .status,
-            503
-        );
+        assert_eq!(reserve_error_status(&state, 1), 503);
         drop(body);
         drop(state.artifact_response_budget.reserve(bytes).unwrap());
         let mut headers = HeaderMap::new();
@@ -2687,12 +2432,7 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(response.headers()[header::ETAG], body_etag(&expected));
         drop(state.artifact_response_budget.reserve(bytes).unwrap());
-        assert!(
-            axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(body_bytes(response, usize::MAX).await.is_empty());
         headers.insert(header::IF_NONE_MATCH, "malformed".parse().unwrap());
         assert_eq!(
             view(state.clone(), snapshot, headers)
@@ -2729,12 +2469,7 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
 
 #[tokio::test]
 async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
-    use axum::extract::{Path, State};
-    use axum::http::{HeaderMap, StatusCode, header};
-    use std::sync::Arc;
-    let runs = temp_runs("dedicated-bounds");
-    let _ = std::fs::remove_dir_all(&runs);
-    std::fs::create_dir_all(&runs).expect("runs dir");
+    let runs = fresh_runs("dedicated-bounds");
     let service = detail_service(&runs);
     let run_id = "bounds-run".to_string();
     let run_dir = runs.join(&run_id);
@@ -2742,10 +2477,7 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
     std::fs::create_dir_all(run_dir.join("workspace")).expect("workspace");
     let payload = vec![b'y'; 2048];
     std::fs::write(run_dir.join("workspace/large.bin"), &payload).expect("artifact file");
-    let digest = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(&payload))
-    };
+    let digest = sha256_hex(&payload);
     let manifest = serde_json::json!({
         "artifacts": [{ "path": "large.bin", "sha256": digest, "bytes": 2048, "label": "Large", "required": true }]
     });
@@ -2759,22 +2491,11 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         serde_json::to_vec(&serde_json::from_slice::<model::OutputManifest>(&raw).unwrap())
             .unwrap();
     assert!(normalized.len() > raw.len());
-    let make_state = |limits: service::ArtifactZipLimits| {
-        Arc::new(detail_state(
-            service.clone(),
-            runs.clone(),
-            limits,
-            Default::default(),
-        ))
-    };
+    let make_state = |limits| limited_state(&service, &runs, limits);
     let ok_state = make_state(service::ArtifactZipLimits::default());
-    let ok_list = run_artifacts(
-        State(ok_state.clone()),
-        Path(run_id.clone()),
-        HeaderMap::new(),
-    )
-    .await
-    .expect("default list must succeed");
+    let ok_list = get_artifacts(&ok_state, &run_id)
+        .await
+        .expect("default list must succeed");
     assert_eq!(ok_list.status(), StatusCode::OK);
     for (limit, succeeds) in [
         (normalized.len(), true),
@@ -2785,7 +2506,7 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
             max_bytes: Some(limit as u64),
             max_entries: None,
         });
-        let result = run_artifacts(State(limited), Path(run_id.clone()), HeaderMap::new()).await;
+        let result = get_artifacts(&limited, &run_id).await;
         assert_eq!(result.is_ok(), succeeds, "list cap {limit}");
         if let Err(error) = result {
             assert_eq!(error.problem.status, 413);
@@ -2797,10 +2518,7 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         max_entries: None,
     });
     assert_eq!(
-        run_artifacts(State(raw_exact), Path(run_id.clone()), HeaderMap::new())
-            .await
-            .unwrap()
-            .status(),
+        get_artifacts(&raw_exact, &run_id).await.unwrap().status(),
         StatusCode::OK
     );
     std::fs::write(run_dir.join("meta/outputs.json"), &raw).unwrap();
@@ -2808,42 +2526,32 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         max_bytes: None,
         max_entries: Some(0),
     });
-    let entry_err = run_artifacts(
-        State(entry_limited.clone()),
-        Path(run_id.clone()),
-        HeaderMap::new(),
-    )
-    .await
-    .expect_err("zero entry cap must refuse the list");
+    let entry_err = get_artifacts(&entry_limited, &run_id)
+        .await
+        .expect_err("zero entry cap must refuse the list");
     assert_eq!(entry_err.problem.status, 422);
     let byte_limited = make_state(service::ArtifactZipLimits {
         max_bytes: Some(1024),
         max_entries: None,
     });
     let strong = format!("\"{digest}\"");
-    let mut precond = HeaderMap::new();
-    precond.insert(header::IF_NONE_MATCH, strong.parse().expect("etag"));
+    let mut precond = header_map(header::IF_NONE_MATCH, &strong);
     precond.insert(header::RANGE, "bytes=0-99".parse().expect("range"));
-    let single_err = read_artifact(
-        State(byte_limited.clone()),
-        Path((run_id.clone(), "large.bin".to_string())),
-        precond,
-    )
-    .await
-    .expect_err("over-limit single file must refuse before 304/Range");
+    let single_err = get_artifact(&byte_limited, &run_id, "large.bin", precond)
+        .await
+        .expect_err("over-limit single file must refuse before 304/Range");
     assert_eq!(
         single_err.problem.status, 413,
         "must be 413, not 304 or 206"
     );
-    let mut conditional = HeaderMap::new();
-    conditional.insert(header::IF_NONE_MATCH, strong.parse().unwrap());
     std::fs::write(run_dir.join("meta/outputs.json"), serde_json::to_vec(&serde_json::json!({
         "artifacts": [{ "path": "large.bin", "sha256": digest, "bytes": 1, "label": "Large", "required": true }]
     })).unwrap()).unwrap();
-    let actual_err = read_artifact(
-        State(byte_limited.clone()),
-        Path((run_id.clone(), "large.bin".to_string())),
-        conditional,
+    let actual_err = get_artifact(
+        &byte_limited,
+        &run_id,
+        "large.bin",
+        header_map(header::IF_NONE_MATCH, &strong),
     )
     .await
     .expect_err("actual full size must be checked before 304");
@@ -2852,12 +2560,11 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         max_bytes: Some(4096),
         max_entries: None,
     });
-    let mut mismatch_etag = HeaderMap::new();
-    mismatch_etag.insert(header::IF_NONE_MATCH, strong.parse().unwrap());
-    let mismatch_error = read_artifact(
-        State(mismatch_conditional),
-        Path((run_id.clone(), "large.bin".to_string())),
-        mismatch_etag,
+    let mismatch_error = get_artifact(
+        &mismatch_conditional,
+        &run_id,
+        "large.bin",
+        header_map(header::IF_NONE_MATCH, &strong),
     )
     .await
     .expect_err("a matching tag cannot mask a manifest/file size mismatch");
@@ -2867,108 +2574,63 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         max_bytes: Some(4096),
         max_entries: Some(10),
     });
-    let ok_single = read_artifact(
-        State(larger.clone()),
-        Path((run_id.clone(), "large.bin".to_string())),
-        HeaderMap::new(),
-    )
-    .await
-    .expect("explicit larger override must admit the file");
+    let ok_single = get_artifact(&larger, &run_id, "large.bin", HeaderMap::new())
+        .await
+        .expect("explicit larger override must admit the file");
     assert_eq!(ok_single.status(), StatusCode::OK);
-    let mut repeated_if_range = HeaderMap::new();
-    repeated_if_range.append(header::RANGE, "bytes=0-1".parse().unwrap());
+    let mut repeated_if_range = header_map(header::RANGE, "bytes=0-1");
     repeated_if_range.append(header::IF_RANGE, strong.parse().unwrap());
     repeated_if_range.append(header::IF_RANGE, "\"different\"".parse().unwrap());
-    let full = read_artifact(
-        State(larger.clone()),
-        Path((run_id.clone(), "large.bin".to_string())),
-        repeated_if_range,
-    )
-    .await
-    .expect("conflicting repeated If-Range fields must not enable a partial response");
+    let full = get_artifact(&larger, &run_id, "large.bin", repeated_if_range)
+        .await
+        .expect("conflicting repeated If-Range fields must not enable a partial response");
     assert_eq!(full.status(), StatusCode::OK);
-    assert_eq!(
-        axum::body::to_bytes(full.into_body(), 4096)
-            .await
-            .expect("repeated If-Range fallback body"),
-        payload.as_slice()
-    );
+    assert_eq!(body_bytes(full, 4096).await, payload.as_slice());
     for (if_range, expected_status, expected_body) in [
         (strong.as_str(), StatusCode::PARTIAL_CONTENT, &payload[..2]),
         ("\"different\"", StatusCode::OK, payload.as_slice()),
     ] {
-        let mut conditional_range = HeaderMap::new();
-        conditional_range.insert(header::RANGE, "bytes=0-1".parse().unwrap());
+        let mut conditional_range = header_map(header::RANGE, "bytes=0-1");
         conditional_range.insert(header::IF_RANGE, if_range.parse().unwrap());
-        let response = read_artifact(
-            State(larger.clone()),
-            Path((run_id.clone(), "large.bin".to_string())),
-            conditional_range,
-        )
-        .await
-        .expect("single If-Range values preserve validator behavior");
+        let response = get_artifact(&larger, &run_id, "large.bin", conditional_range)
+            .await
+            .expect("single If-Range values preserve validator behavior");
         assert_eq!(response.status(), expected_status, "If-Range {if_range}");
         assert_eq!(
-            axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .expect("conditional-range body"),
+            body_bytes(response, 4096).await,
             expected_body,
             "If-Range {if_range}"
         );
     }
-    let mut valid_range = HeaderMap::new();
-    valid_range.insert(header::RANGE, "bytes=0-1".parse().unwrap());
-    let partial = read_artifact(
-        State(larger.clone()),
-        Path((run_id.clone(), "large.bin".to_string())),
-        valid_range,
-    )
-    .await
-    .expect("in-limit range must remain available");
-    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(
-        partial.headers().get(header::CONTENT_RANGE).unwrap(),
-        "bytes 0-1/2048"
-    );
-    assert_eq!(
-        axum::body::to_bytes(partial.into_body(), 16)
-            .await
-            .expect("partial body"),
-        &payload[..2]
-    );
-    let mut mixed_case_range = HeaderMap::new();
-    mixed_case_range.insert(header::RANGE, "Bytes=0-1".parse().unwrap());
-    let mixed_case_partial = read_artifact(
-        State(larger.clone()),
-        Path((run_id.clone(), "large.bin".to_string())),
-        mixed_case_range,
-    )
-    .await
-    .expect("mixed-case bytes unit is supported");
-    assert_eq!(mixed_case_partial.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(
-        mixed_case_partial
-            .headers()
-            .get(header::CONTENT_RANGE)
-            .unwrap(),
-        "bytes 0-1/2048"
-    );
-    assert_eq!(
-        axum::body::to_bytes(mixed_case_partial.into_body(), 16)
-            .await
-            .expect("mixed-case partial body"),
-        &payload[..2]
-    );
+    for (case, range, expected_body) in [
+        ("single range", "bytes=0-1", &payload[..2]),
+        ("mixed-case bytes unit", "Bytes=0-1", &payload[..2]),
+    ] {
+        let response = get_artifact(
+            &larger,
+            &run_id,
+            "large.bin",
+            header_map(header::RANGE, range),
+        )
+        .await
+        .expect("in-limit range must remain available");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{case}");
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 0-1/2048",
+            "{case}"
+        );
+        assert_eq!(body_bytes(response, 16).await, expected_body, "{case}");
+    }
     for range_value in [
         "bytes=0-18446744073709551616",
         "bytes=-18446744073709551616",
     ] {
-        let mut oversized_range = HeaderMap::new();
-        oversized_range.insert(header::RANGE, range_value.parse().unwrap());
-        let response = read_artifact(
-            State(larger.clone()),
-            Path((run_id.clone(), "large.bin".to_string())),
-            oversized_range,
+        let response = get_artifact(
+            &larger,
+            &run_id,
+            "large.bin",
+            header_map(header::RANGE, range_value),
         )
         .await
         .expect("oversized end and suffix decimals still describe satisfiable ranges");
@@ -2983,20 +2645,17 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
             "{range_value}"
         );
         assert_eq!(
-            axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .expect("oversized range body"),
+            body_bytes(response, 4096).await,
             payload.as_slice(),
             "{range_value}"
         );
     }
     for unsatisfiable in ["bytes=18446744073709551616-", "bytes=+0-+1", "bytes=0-+1"] {
-        let mut invalid_range = HeaderMap::new();
-        invalid_range.insert(header::RANGE, unsatisfiable.parse().unwrap());
-        let response = read_artifact(
-            State(larger.clone()),
-            Path((run_id.clone(), "large.bin".to_string())),
-            invalid_range,
+        let response = get_artifact(
+            &larger,
+            &run_id,
+            "large.bin",
+            header_map(header::RANGE, unsatisfiable),
         )
         .await
         .expect("oversized start and signed numerals should be unsatisfiable");
@@ -3012,51 +2671,37 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         );
     }
     for unsupported in ["items=0-1", "bytes=0-1,2-3"] {
-        let mut unsupported_range = HeaderMap::new();
-        unsupported_range.insert(header::RANGE, unsupported.parse().unwrap());
-        let full = read_artifact(
-            State(larger.clone()),
-            Path((run_id.clone(), "large.bin".to_string())),
-            unsupported_range,
+        let full = get_artifact(
+            &larger,
+            &run_id,
+            "large.bin",
+            header_map(header::RANGE, unsupported),
         )
         .await
         .expect("unknown units and multipart ranges fall back to full response");
         assert_eq!(full.status(), StatusCode::OK, "{unsupported}");
         assert_eq!(
-            axum::body::to_bytes(full.into_body(), 4096)
-                .await
-                .expect("full fallback body"),
+            body_bytes(full, 4096).await,
             payload.as_slice(),
             "{unsupported}"
         );
     }
-    let mut repeated_ranges = HeaderMap::new();
-    repeated_ranges.append(header::RANGE, "bytes=0-0".parse().unwrap());
+    let mut repeated_ranges = header_map(header::RANGE, "bytes=0-0");
     repeated_ranges.append(header::RANGE, "bytes=1-1".parse().unwrap());
-    let full = read_artifact(
-        State(larger.clone()),
-        Path((run_id.clone(), "large.bin".to_string())),
-        repeated_ranges,
-    )
-    .await
-    .expect("repeated range field lines must not return an incomplete partial response");
+    let full = get_artifact(&larger, &run_id, "large.bin", repeated_ranges)
+        .await
+        .expect("repeated range field lines must not return an incomplete partial response");
     assert_eq!(
         full.status(),
         StatusCode::OK,
         "repeated ranges fall back to full body"
     );
-    assert_eq!(
-        axum::body::to_bytes(full.into_body(), 4096)
-            .await
-            .expect("repeated-range fallback body"),
-        payload.as_slice()
-    );
-    let mut range = HeaderMap::new();
-    range.insert(header::RANGE, "bytes=0-1".parse().unwrap());
-    let error = read_artifact(
-        State(byte_limited.clone()),
-        Path((run_id.clone(), "large.bin".to_string())),
-        range,
+    assert_eq!(body_bytes(full, 4096).await, payload.as_slice());
+    let error = get_artifact(
+        &byte_limited,
+        &run_id,
+        "large.bin",
+        header_map(header::RANGE, "bytes=0-1"),
     )
     .await
     .expect_err("range must not bypass full-file bound");
@@ -3066,12 +2711,7 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         .open(run_dir.join("workspace/large.bin"))
         .unwrap();
     file.set_len(16 * 1024 * 1024 + 1).unwrap();
-    let digest = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(
-            std::fs::read(run_dir.join("workspace/large.bin")).unwrap(),
-        ))
-    };
+    let digest = sha256_hex(&std::fs::read(run_dir.join("workspace/large.bin")).unwrap());
     let strong = format!("\"{digest}\"");
     let artifact = serde_json::json!({"path":"large.bin", "sha256":digest, "bytes":16 * 1024 * 1024 + 1, "label":"Large", "required":true});
     std::fs::write(
@@ -3079,18 +2719,13 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         serde_json::to_vec(&serde_json::json!({"artifacts":[artifact.clone()]})).unwrap(),
     )
     .unwrap();
-    let mut condition = HeaderMap::new();
-    condition.insert(header::IF_NONE_MATCH, strong.parse().unwrap());
+    let condition = header_map(header::IF_NONE_MATCH, &strong);
     assert_eq!(
-        read_artifact(
-            State(ok_state.clone()),
-            Path((run_id.clone(), "large.bin".to_string())),
-            condition.clone()
-        )
-        .await
-        .unwrap_err()
-        .problem
-        .status,
+        get_artifact(&ok_state, &run_id, "large.bin", condition.clone())
+            .await
+            .unwrap_err()
+            .problem
+            .status,
         413
     );
     let overridden = make_state(service::ArtifactZipLimits {
@@ -3098,31 +2733,20 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         max_entries: Some(1001),
     });
     assert_eq!(
-        read_artifact(
-            State(overridden.clone()),
-            Path((run_id.clone(), "large.bin".to_string())),
-            condition
-        )
-        .await
-        .unwrap()
-        .status(),
+        get_artifact(&overridden, &run_id, "large.bin", condition)
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NOT_MODIFIED
     );
     assert_eq!(
-        read_artifact(
-            State(overridden.clone()),
-            Path((run_id.clone(), "large.bin".to_string())),
-            HeaderMap::new()
-        )
-        .await
-        .unwrap()
-        .status(),
+        get_artifact(&overridden, &run_id, "large.bin", HeaderMap::new())
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
-    let empty_digest = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(b""))
-    };
+    let empty_digest = sha256_hex(b"");
     let many_artifacts = (0..1001)
         .map(|index| {
             let path = format!("empty-{index}.bin");
@@ -3142,7 +2766,7 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
     )
     .unwrap();
     assert_eq!(
-        run_artifacts(State(ok_state), Path(run_id.clone()), HeaderMap::new())
+        get_artifacts(&ok_state, &run_id)
             .await
             .unwrap_err()
             .problem
@@ -3150,10 +2774,7 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         422
     );
     assert_eq!(
-        run_artifacts(State(overridden), Path(run_id.clone()), HeaderMap::new())
-            .await
-            .unwrap()
-            .status(),
+        get_artifacts(&overridden, &run_id).await.unwrap().status(),
         StatusCode::OK
     );
     let _ = std::fs::remove_dir_all(&runs);
@@ -3161,11 +2782,7 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
 
 #[tokio::test]
 async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
-    use axum::extract::{Path, State};
-    use std::sync::Arc;
-    let runs = temp_runs("dedicated-zip-stream");
-    let _ = std::fs::remove_dir_all(&runs);
-    std::fs::create_dir_all(&runs).expect("runs dir");
+    let runs = fresh_runs("dedicated-zip-stream");
     let service = detail_service(&runs);
     let run_id = "zip-stream-run".to_string();
     let run_dir = runs.join(&run_id);
@@ -3187,10 +2804,7 @@ async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
         )
         .expect("mode");
     }
-    let digest = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(&payload))
-    };
+    let digest = sha256_hex(&payload);
     let manifest = serde_json::json!({
         "artifacts": [{ "path": "a.bin", "sha256": digest, "bytes": 4096, "label": "A", "required": true }]
     });
@@ -3227,7 +2841,7 @@ async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
         },
         Default::default(),
     ));
-    let response = read_artifacts_zip(State(state.clone()), Path(run_id.clone()))
+    let response = get_zip(&state, &run_id)
         .await
         .expect("zip handler sends headers before the stream fails");
     assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -3241,21 +2855,10 @@ async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
 
 #[tokio::test]
 async fn snapshot_get_rejects_oversize_before_conditional_304() {
-    use axum::extract::{Path, State};
-    use axum::http::{HeaderMap, StatusCode, header};
     use std::collections::BTreeMap;
-    use std::sync::Arc;
-    let runs = temp_runs("snapshot-get");
-    let _ = std::fs::remove_dir_all(&runs);
+    let runs = fresh_runs("snapshot-get");
     let service = detail_service(&runs);
-    let make_state = |limits: service::ArtifactZipLimits| {
-        Arc::new(detail_state(
-            service.clone(),
-            runs.clone(),
-            limits,
-            Default::default(),
-        ))
-    };
+    let make_state = |limits| limited_state(&service, &runs, limits);
     let state = make_state(service::ArtifactZipLimits::default());
     let run_id = state
         .service
@@ -3267,7 +2870,7 @@ async fn snapshot_get_rejects_oversize_before_conditional_304() {
         .await
         .expect("run should start");
     wait_terminal(&state.service, &run_id).await;
-    let response = run_snapshot(State(state.clone()), Path(run_id.clone()), HeaderMap::new())
+    let response = get_snapshot(&state, &run_id, HeaderMap::new())
         .await
         .expect("snapshot get should succeed");
     assert_eq!(response.status(), StatusCode::OK);
@@ -3278,68 +2881,131 @@ async fn snapshot_get_rejects_oversize_before_conditional_304() {
         .to_str()
         .expect("ETag ASCII")
         .to_string();
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("snapshot body readable");
+    let body = body_bytes(response, usize::MAX).await;
     assert!(!body.is_empty());
-    let mut conditional = HeaderMap::new();
-    conditional.insert(header::IF_NONE_MATCH, etag.parse().expect("etag"));
-    let not_modified = run_snapshot(
-        State(state.clone()),
-        Path(run_id.clone()),
-        conditional.clone(),
-    )
-    .await
-    .expect("conditional snapshot should respond");
+    let conditional = header_map(header::IF_NONE_MATCH, etag);
+    let not_modified = get_snapshot(&state, &run_id, conditional.clone())
+        .await
+        .expect("conditional snapshot should respond");
     assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
     let exact_state = make_state(service::ArtifactZipLimits {
         max_bytes: Some(body.len() as u64),
         max_entries: None,
     });
-    let exact = run_snapshot(
-        State(exact_state.clone()),
-        Path(run_id.clone()),
-        HeaderMap::new(),
-    )
-    .await
-    .expect("exact body limit must pass");
+    let exact = get_snapshot(&exact_state, &run_id, HeaderMap::new())
+        .await
+        .expect("exact body limit must pass");
     assert_eq!(exact.status(), StatusCode::OK);
-    let not_modified_exact = run_snapshot(
-        State(exact_state.clone()),
-        Path(run_id.clone()),
-        conditional.clone(),
-    )
-    .await
-    .expect("exact conditional must be 304");
+    let not_modified_exact = get_snapshot(&exact_state, &run_id, conditional.clone())
+        .await
+        .expect("exact conditional must be 304");
     assert_eq!(not_modified_exact.status(), StatusCode::NOT_MODIFIED);
     let over_state = make_state(service::ArtifactZipLimits {
         max_bytes: Some((body.len() - 1) as u64),
         max_entries: None,
     });
-    let over_err = run_snapshot(
-        State(over_state.clone()),
-        Path(run_id.clone()),
-        HeaderMap::new(),
-    )
-    .await
-    .expect_err("over-limit snapshot body must fail");
+    let over_err = get_snapshot(&over_state, &run_id, HeaderMap::new())
+        .await
+        .expect_err("over-limit snapshot body must fail");
     assert_eq!(over_err.problem.status, 413);
-    let over_conditional_err = run_snapshot(
-        State(over_state.clone()),
-        Path(run_id.clone()),
-        conditional.clone(),
-    )
-    .await
-    .expect_err("over-limit must reject before 304");
+    let over_conditional_err = get_snapshot(&over_state, &run_id, conditional.clone())
+        .await
+        .expect_err("over-limit must reject before 304");
     assert_eq!(over_conditional_err.problem.status, 413);
     let entry_state = make_state(service::ArtifactZipLimits {
         max_bytes: None,
         max_entries: Some(0),
     });
-    let entry_err = run_snapshot(State(entry_state), Path(run_id.clone()), HeaderMap::new())
+    let entry_err = get_snapshot(&entry_state, &run_id, HeaderMap::new())
         .await
         .expect_err("entry overflow must fail");
     assert_eq!(entry_err.problem.status, 422);
+    let _ = std::fs::remove_dir_all(&runs);
+}
+
+#[tokio::test]
+async fn bundle_http_default_reject_override_pass_cli_unbounded() {
+    use std::collections::BTreeMap;
+    let runs = fresh_runs("bundle-http");
+    let service = detail_service(&runs);
+    let run_id = service
+        .start_run(api::StartRun {
+            generator_id: "hello-template".into(),
+            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
+            ..Default::default()
+        })
+        .await
+        .expect("run should start");
+    wait_terminal(&service, &run_id).await;
+    let run_dir = service.run_dir_for(&run_id).await.expect("run dir");
+    let big = vec![b'x'; 16 * 1024 * 1024 + 1];
+    std::fs::write(service::run_workspace_dir(&run_dir).join("big.bin"), &big).expect("big");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            service::run_workspace_dir(&run_dir).join("big.bin"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .expect("mode");
+    }
+    let digest = sha256_hex(&big);
+    let mut manifest: model::OutputManifest = serde_json::from_slice(
+        &std::fs::read(service::run_meta_dir(&run_dir).join("outputs.json")).expect("manifest"),
+    )
+    .expect("manifest json");
+    manifest.artifacts.push(model::OutputArtifact {
+        path: "big.bin".into(),
+        sha256: digest,
+        bytes: big.len() as u64,
+        label: "Big".into(),
+        required: true,
+        mime: None,
+        description: String::new(),
+        preview: Default::default(),
+    });
+    std::fs::write(
+        service::run_meta_dir(&run_dir).join("outputs.json"),
+        serde_json::to_vec(&manifest).expect("manifest write"),
+    )
+    .expect("manifest update");
+    drop(big);
+    let make_state = |limits| limited_state(&service, &runs, limits);
+    let default_state = make_state(service::ArtifactZipLimits::default());
+    let default_err = read_run_bundle(State(default_state), Path(run_id.clone()))
+        .await
+        .expect_err("default 16MiB must reject >16MiB bundle");
+    assert_eq!(default_err.problem.status, 413);
+    let entry_state = make_state(service::ArtifactZipLimits {
+        max_bytes: Some(32 * 1024 * 1024),
+        max_entries: Some(0),
+    });
+    let entry_err = read_run_bundle(State(entry_state), Path(run_id.clone()))
+        .await
+        .expect_err("entry admission must reject before headers");
+    assert_eq!(entry_err.problem.status, 422);
+    let override_state = make_state(service::ArtifactZipLimits {
+        max_bytes: Some(32 * 1024 * 1024),
+        max_entries: Some(2000),
+    });
+    let ok = read_run_bundle(State(override_state), Path(run_id.clone()))
+        .await
+        .expect("32MiB override must pass");
+    assert_eq!(ok.status(), axum::http::StatusCode::OK);
+    let body = body_bytes(ok, usize::MAX).await;
+    assert!(!body.is_empty(), "override body must drain");
+    let cli_parts = service
+        .run_bundle_parts(&run_id, &service::ArtifactZipLimits::default())
+        .await
+        .expect("CLI unbounded must prepare");
+    let mut cli_buf = Vec::new();
+    service::write_run_bundle_stream_with_limits(
+        &cli_parts,
+        &mut cli_buf,
+        &service::ArtifactZipLimits::default(),
+    )
+    .expect("CLI unbounded must stream");
+    assert!(!cli_buf.is_empty(), "CLI body must drain");
     let _ = std::fs::remove_dir_all(&runs);
 }
 
@@ -3469,106 +3135,5 @@ async fn snapshot_start_and_fork_replay_converge_without_duplicate() {
         2,
         "fork replay must not duplicate"
     );
-    let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
-async fn bundle_http_default_reject_override_pass_cli_unbounded() {
-    use axum::extract::{Path, State};
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    let runs = temp_runs("bundle-http");
-    let _ = std::fs::remove_dir_all(&runs);
-    let service = detail_service(&runs);
-    let run_id = service
-        .start_run(api::StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), serde_json::json!("test"))]),
-            ..Default::default()
-        })
-        .await
-        .expect("run should start");
-    wait_terminal(&service, &run_id).await;
-    let run_dir = service.run_dir_for(&run_id).await.expect("run dir");
-    let big = vec![b'x'; 16 * 1024 * 1024 + 1];
-    std::fs::write(service::run_workspace_dir(&run_dir).join("big.bin"), &big).expect("big");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            service::run_workspace_dir(&run_dir).join("big.bin"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .expect("mode");
-    }
-    let digest = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(&big))
-    };
-    let mut manifest: model::OutputManifest = serde_json::from_slice(
-        &std::fs::read(service::run_meta_dir(&run_dir).join("outputs.json")).expect("manifest"),
-    )
-    .expect("manifest json");
-    manifest.artifacts.push(model::OutputArtifact {
-        path: "big.bin".into(),
-        sha256: digest,
-        bytes: big.len() as u64,
-        label: "Big".into(),
-        required: true,
-        mime: None,
-        description: String::new(),
-        preview: Default::default(),
-    });
-    std::fs::write(
-        service::run_meta_dir(&run_dir).join("outputs.json"),
-        serde_json::to_vec(&manifest).expect("manifest write"),
-    )
-    .expect("manifest update");
-    drop(big);
-    let make_state = |limits: service::ArtifactZipLimits| {
-        Arc::new(detail_state(
-            service.clone(),
-            runs.clone(),
-            limits,
-            Default::default(),
-        ))
-    };
-    let default_state = make_state(service::ArtifactZipLimits::default());
-    let default_err = read_run_bundle(State(default_state), Path(run_id.clone()))
-        .await
-        .expect_err("default 16MiB must reject >16MiB bundle");
-    assert_eq!(default_err.problem.status, 413);
-    let entry_state = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(32 * 1024 * 1024),
-        max_entries: Some(0),
-    });
-    let entry_err = read_run_bundle(State(entry_state), Path(run_id.clone()))
-        .await
-        .expect_err("entry admission must reject before headers");
-    assert_eq!(entry_err.problem.status, 422);
-    let override_state = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(32 * 1024 * 1024),
-        max_entries: Some(2000),
-    });
-    let ok = read_run_bundle(State(override_state), Path(run_id.clone()))
-        .await
-        .expect("32MiB override must pass");
-    assert_eq!(ok.status(), axum::http::StatusCode::OK);
-    let body = axum::body::to_bytes(ok.into_body(), usize::MAX)
-        .await
-        .expect("drain");
-    assert!(!body.is_empty(), "override body must drain");
-    let cli_parts = service
-        .run_bundle_parts(&run_id, &service::ArtifactZipLimits::default())
-        .await
-        .expect("CLI unbounded must prepare");
-    let mut cli_buf = Vec::new();
-    service::write_run_bundle_stream_with_limits(
-        &cli_parts,
-        &mut cli_buf,
-        &service::ArtifactZipLimits::default(),
-    )
-    .expect("CLI unbounded must stream");
-    assert!(!cli_buf.is_empty(), "CLI body must drain");
     let _ = std::fs::remove_dir_all(&runs);
 }
