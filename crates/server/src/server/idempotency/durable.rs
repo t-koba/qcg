@@ -5,9 +5,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use service::sync_dir_entry as sync_dir;
 fn ready_sync(runs_dir: &Utf8PathBuf) -> Result<(), StoreError> {
-    sync_ready_directory(runs_dir).at("sync_directory", &idempotency_dir(runs_dir))
-}
-fn sync_ready_directory(runs_dir: &Utf8PathBuf) -> io::Result<()> {
+    let dir = idempotency_dir(runs_dir);
     #[cfg(test)]
     if FAIL_READY_SYNC.with(|fail| fail.get())
         || FAIL_READY_SYNC_AFTER.with(|remaining| {
@@ -16,9 +14,13 @@ fn sync_ready_directory(runs_dir: &Utf8PathBuf) -> io::Result<()> {
             count == 1
         })
     {
-        return Err(io::Error::other("injected sync failure"));
+        return Err(StoreError::io(
+            "sync_directory",
+            &dir,
+            io::Error::other("injected sync failure"),
+        ));
     }
-    sync_dir(&idempotency_dir(runs_dir))
+    sync_store_dir(&dir)
 }
 #[cfg(test)]
 thread_local! {
@@ -44,19 +46,29 @@ pub(crate) struct DurableIdempotencyRecord {
     /// Fresh identity per publication, including when generations restart.
     pub(crate) publication_id: String,
 }
+fn expired(created_at_unix: u64, now: u64, ttl: std::time::Duration) -> bool {
+    now.saturating_sub(created_at_unix) >= ttl.as_secs().max(1)
+}
 impl DurableIdempotencyRecord {
     pub(crate) fn expired_at(&self, now: u64, ttl: std::time::Duration) -> bool {
-        now.saturating_sub(self.created_at_unix) >= ttl.as_secs().max(1)
+        expired(self.created_at_unix, now, ttl)
+    }
+    /// A Ready belongs to the exact request when digest and optional binding agree.
+    pub(crate) fn is_committed_for(&self, digest: &str, binding: Option<&ForkPlanBinding>) -> bool {
+        self.digest == digest && self.binding.as_ref() == binding
     }
 }
 fn idempotency_dir(runs_dir: &Utf8PathBuf) -> Utf8PathBuf {
     runs_dir.join("idempotency")
 }
+fn key_hash(key: &str) -> String {
+    hex::encode(Sha256::digest(key))
+}
 fn idempotency_path(runs_dir: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
-    idempotency_dir(runs_dir).join(format!("{}.json", hex::encode(Sha256::digest(key))))
+    idempotency_dir(runs_dir).join(format!("{}.json", key_hash(key)))
 }
 pub(super) fn pending_file(key: &str) -> String {
-    format!("{}.pending.json", hex::encode(Sha256::digest(key)))
+    format!("{}.pending.json", key_hash(key))
 }
 fn pending_path(runs_dir: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
     idempotency_dir(runs_dir).join(pending_file(key))
@@ -81,15 +93,21 @@ impl Drop for IdempotencyLock {
         }
     }
 }
+fn open_metadata_lock(
+    runs_dir: &Utf8PathBuf,
+    create_operation: &'static str,
+) -> Result<(Utf8PathBuf, File), StoreError> {
+    let dir = idempotency_dir(runs_dir);
+    std::fs::create_dir_all(&dir).at(create_operation, &dir)?;
+    let path = dir.join(".idempotency.lock");
+    let file = open_lock(&path, true)?;
+    Ok((path, file))
+}
 /// Metadata lock makes owner/generation checks and conditional mutations indivisible.
 fn acquire_idempotency_lock(runs_dir: &Utf8PathBuf) -> Result<IdempotencyLock, StoreError> {
-    let dir = idempotency_dir(runs_dir);
-    std::fs::create_dir_all(&dir).at("create_directory", &dir)?;
-    let lock_path = dir.join(".idempotency.lock");
-    let lock_file =
-        open_no_follow(&lock_path, true, true, true, false).at("open_lock", &lock_path)?;
-    lock_file.lock().at("lock", &lock_path)?;
-    Ok(IdempotencyLock(lock_file))
+    let (path, file) = open_metadata_lock(runs_dir, "create_directory")?;
+    file.lock().at("lock", &path)?;
+    Ok(IdempotencyLock(file))
 }
 
 struct KeyFilesSnapshot {
@@ -100,14 +118,9 @@ fn read_key_files_snapshot(
     runs_dir: &Utf8PathBuf,
     key: &str,
 ) -> Result<KeyFilesSnapshot, StoreError> {
-    let snapshot_of = |path: camino::Utf8PathBuf| match read_bounded_idempotency_file(&path) {
-        BoundedRead::Present(bytes) => Ok(Some(bytes)),
-        BoundedRead::Absent => Ok(None),
-        BoundedRead::Unreadable(error) => Err(error),
-    };
     Ok(KeyFilesSnapshot {
-        ready: snapshot_of(idempotency_path(runs_dir, key))?,
-        pending: snapshot_of(pending_path(runs_dir, key))?,
+        ready: read_optional_file(&idempotency_path(runs_dir, key))?,
+        pending: read_optional_file(&pending_path(runs_dir, key))?,
     })
 }
 /// Return the generation floor and update the snapshot when expiry removes files.
@@ -122,11 +135,8 @@ fn reap_expired_ready_snapshot(
     };
     let path = idempotency_path(runs_dir, key);
     let record = parse_ready(&path, key, bytes)?;
-    validate_bound_pair(runs_dir, &record, snapshot.pending.as_deref())?;
     let generation = record.generation;
-    if record.binding.is_some() {
-        ready_sync(runs_dir)?;
-    }
+    validate_bound_pair(runs_dir, &record, snapshot.pending.as_deref())?;
     if record.expired_at(store_time(&path)?, ttl) {
         // I/O or sync errors abort expiry; ambiguous Pending stays unresolved.
         if retire_ready_pending(runs_dir, &record, None)? {
@@ -147,22 +157,18 @@ fn acquire_maintenance_lock(
     runs_dir: &Utf8PathBuf,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<IdempotencyLock, StoreError> {
-    let dir = idempotency_dir(runs_dir);
-    std::fs::create_dir_all(&dir).at("create_dir_all", &dir)?;
-    let lock_path = dir.join(".idempotency.lock");
-    let lock_file =
-        open_no_follow(&lock_path, true, true, true, false).at("open_lock", &lock_path)?;
+    let (path, file) = open_metadata_lock(runs_dir, "create_dir_all")?;
     loop {
-        match lock_file.try_lock() {
-            Ok(()) => return Ok(IdempotencyLock(lock_file)),
+        match file.try_lock() {
+            Ok(()) => return Ok(IdempotencyLock(file)),
             Err(std::fs::TryLockError::WouldBlock) if !stop.is_cancelled() => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(StoreError::invalid("try_lock", &lock_path, "shutdown"));
+                return Err(StoreError::invalid("try_lock", &path, "shutdown"));
             }
             Err(std::fs::TryLockError::Error(error)) => {
-                return Err(StoreError::io("try_lock", &lock_path, error));
+                return Err(StoreError::io("try_lock", &path, error));
             }
         }
     }
@@ -175,7 +181,8 @@ pub(super) use diagnostic::StoreError;
 use diagnostic::StoreIo;
 mod files;
 use files::{
-    AnchoredFile, create_stage, open_no_follow, rename_from, rename_verified, unlink_stage,
+    AnchoredFile, create_stage, open_lock, open_no_follow, open_read, rename_from, rename_verified,
+    unlink_stage,
 };
 mod expiry;
 pub(crate) use expiry::IdempotencySweep;
@@ -278,10 +285,8 @@ pub(super) fn read_ready(
     key: &str,
 ) -> Result<Option<DurableIdempotencyRecord>, StoreError> {
     let path = idempotency_path(runs_dir, key);
-    let bytes = match read_bounded_idempotency_file(&path) {
-        BoundedRead::Present(bytes) => bytes,
-        BoundedRead::Absent => return Ok(None),
-        BoundedRead::Unreadable(error) => return Err(error),
+    let Some(bytes) = read_optional_file(&path)? else {
+        return Ok(None);
     };
     let record = parse_ready(&path, key, &bytes)?;
     let pending = match read_bounded_idempotency_file(&pending_path(runs_dir, key)) {
@@ -291,49 +296,47 @@ pub(super) fn read_ready(
         BoundedRead::Unreadable(_) => None,
     };
     validate_bound_pair(runs_dir, &record, pending.as_deref())?;
-    if record.binding.is_some() {
-        ready_sync(runs_dir)?;
-    }
     Ok(Some(record))
 }
+/// Validate Pending against Ready, then make a bound pair durable before use.
 fn validate_bound_pair(
     runs_dir: &Utf8PathBuf,
     ready: &DurableIdempotencyRecord,
     pending: Option<&[u8]>,
 ) -> Result<(), StoreError> {
-    let Some(bytes) = pending else {
-        return Ok(());
-    };
-    let invalid = |e| StoreError::json("parse_pending", &pending_path(runs_dir, &ready.key), e);
-    let pending: DurablePendingRecord = match serde_json::from_slice(bytes) {
-        Ok(record) => record,
-        Err(error) if ready.binding.is_some() => return Err(invalid(error)),
-        Err(error) => {
-            if serde_json::from_slice::<serde_json::Value>(bytes)
-                .ok()
-                .is_some_and(|value| {
-                    value
-                        .get("binding")
-                        .is_some_and(|binding| !binding.is_null())
-                })
-            {
-                return Err(invalid(error));
+    if let Some(bytes) = pending {
+        let invalid = |e| StoreError::json("parse_pending", &pending_path(runs_dir, &ready.key), e);
+        let pending = match serde_json::from_slice::<DurablePendingRecord>(bytes) {
+            Ok(record) => Some(record),
+            Err(error) if ready.binding.is_some() => return Err(invalid(error)),
+            Err(error) => {
+                if serde_json::from_slice::<serde_json::Value>(bytes)
+                    .ok()
+                    .is_some_and(|value| {
+                        value
+                            .get("binding")
+                            .is_some_and(|binding| !binding.is_null())
+                    })
+                {
+                    return Err(invalid(error));
+                }
+                // A malformed unbound sidecar is not evidence of a bound pair.
+                None
             }
-            return Ok(());
+        };
+        if let Some(pending) = pending
+            && (ready.binding.is_some() || pending.binding.is_some())
+            && !pending.resolves(ready)
+        {
+            return Err(StoreError::invalid(
+                "validate_bound_pair",
+                &pending_path(runs_dir, &ready.key),
+                "binding_identity_mismatch",
+            ));
         }
-    };
-    if (ready.binding.is_some() || pending.binding.is_some())
-        && (pending.key != ready.key
-            || pending.digest != ready.digest
-            || pending.binding != ready.binding
-            || pending.generation != ready.generation
-            || pending.run_id.as_deref() != Some(&ready.run_id))
-    {
-        return Err(StoreError::invalid(
-            "validate_bound_pair",
-            &pending_path(runs_dir, &ready.key),
-            "binding_identity_mismatch",
-        ));
+    }
+    if ready.binding.is_some() {
+        ready_sync(runs_dir)?;
     }
     Ok(())
 }
@@ -349,6 +352,14 @@ fn require_publication_id(
         ));
     }
     Ok(())
+}
+
+fn encode_json<T: Serialize>(
+    value: &T,
+    path: &Utf8Path,
+    operation: &'static str,
+) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(value).map_err(|error| StoreError::json(operation, path, error))
 }
 
 fn parse_ready(
@@ -406,28 +417,18 @@ pub(crate) async fn wait_for_peer_bound(
             .map_err(StoreError::record_http)?
         };
         if let Some(record) = ready {
-            if record.digest != digest || record.binding.as_ref() != binding {
+            if !record.is_committed_for(digest, binding) {
                 return Err(idempotency_conflict());
             }
             return Ok(WaitOutcome::Ready(record));
         }
         let retry = match pending {
-            PendingRead::Valid(pending) => {
-                if pending.digest != digest
-                    || (pending.binding.is_some() && pending.binding.as_ref() != binding)
-                {
+            PendingRead::Present { record, expired } => {
+                if !claims_request(&record, digest, binding) {
                     return Err(idempotency_conflict());
                 }
-                None
-            }
-            PendingRead::Expired(pending) => {
-                if pending.digest != digest
-                    || (pending.binding.is_some() && pending.binding.as_ref() != binding)
-                {
-                    return Err(idempotency_conflict());
-                }
-                Some(WaitOutcome::RetryClaim {
-                    adopted_run_id: pending.run_id,
+                expired.then_some(WaitOutcome::RetryClaim {
+                    adopted_run_id: record.run_id,
                 })
             }
             PendingRead::Absent => Some(WaitOutcome::RetryClaim {
@@ -442,7 +443,7 @@ pub(crate) async fn wait_for_peer_bound(
             if let Some(record) =
                 super::load_durable_ready_async(runs_dir.clone(), key.into(), ttl).await?
             {
-                if record.digest != digest || record.binding.as_ref() != binding {
+                if !record.is_committed_for(digest, binding) {
                     return Err(idempotency_conflict());
                 }
                 return Ok(WaitOutcome::Ready(record));
@@ -505,13 +506,15 @@ pub(crate) fn store_ready_bound(
         .map(|bytes| parse_pending_bytes(runs_dir, key, bytes, u64::MAX))
         .unwrap_or(PendingRead::Absent);
     if let Some(existing) = &existing
-        && (existing.digest != digest || existing.binding.as_ref() != binding)
+        && !existing.is_committed_for(digest, binding)
     {
         return Err(StoreReadyError::DigestConflict);
     }
     // Only replay permits an absent claim. Damaged evidence always fails closed.
     match pending_read {
-        PendingRead::Valid(pending) | PendingRead::Expired(pending) => {
+        PendingRead::Present {
+            record: pending, ..
+        } => {
             if pending.owner != owner {
                 return Err(refused("owner_mismatch").into());
             }
@@ -556,8 +559,7 @@ pub(crate) fn store_ready_bound(
         created_at_unix: store_time(&path)?,
         generation,
     };
-    let bytes = serde_json::to_vec(&record)
-        .map_err(|error| StoreError::json("serialize_ready", &path, error))?;
+    let bytes = encode_json(&record, &path, "serialize_ready")?;
     expiry::register(runs_dir, &bytes)?;
     // Retry unique staging collisions boundedly; never overwrite a temp.
     let mut attempts = 0;
@@ -641,31 +643,26 @@ pub(crate) fn write_orphan_bound(
         ));
     }
     let path = orphan_path_for_run(runs_dir, run_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).at("create_dir", parent)?;
-    }
-    match read_bounded_idempotency_file(&path) {
-        BoundedRead::Present(bytes) => {
-            let existing: OrphanIdempotencyRecord = serde_json::from_slice(&bytes)
-                .map_err(|e| StoreError::json("parse_orphan", &path, e))?;
-            if (existing.binding.is_some() || binding.is_some())
-                && (existing.key != key
-                    || existing.digest != digest
-                    || existing.run_id != run_id
-                    || existing.binding.as_ref() != binding)
-            {
-                return Err(StoreError::invalid(
-                    "validate_orphan",
-                    &path,
-                    "binding_conflict",
-                ));
-            }
-            if binding.is_some() {
-                return Ok(());
-            }
+    let parent = path.parent().unwrap();
+    std::fs::create_dir_all(parent).at("create_dir", parent)?;
+    if let Some(bytes) = read_optional_file(&path)? {
+        let existing: OrphanIdempotencyRecord = serde_json::from_slice(&bytes)
+            .map_err(|e| StoreError::json("parse_orphan", &path, e))?;
+        if (existing.binding.is_some() || binding.is_some())
+            && (existing.key != key
+                || existing.digest != digest
+                || existing.run_id != run_id
+                || existing.binding.as_ref() != binding)
+        {
+            return Err(StoreError::invalid(
+                "validate_orphan",
+                &path,
+                "binding_conflict",
+            ));
         }
-        BoundedRead::Unreadable(error) => return Err(error),
-        BoundedRead::Absent => {}
+        if binding.is_some() {
+            return Ok(());
+        }
     }
     let record = OrphanIdempotencyRecord {
         binding: binding.cloned(),
@@ -675,8 +672,7 @@ pub(crate) fn write_orphan_bound(
         // Do not lose the recovery pointer by guessing time zero on clock failure.
         created_at_unix: store_time(&path)?,
     };
-    let bytes =
-        serde_json::to_vec(&record).map_err(|e| StoreError::json("serialize_orphan", &path, e))?;
+    let bytes = encode_json(&record, &path, "serialize_orphan")?;
     if bytes.len() as u64 > MAX_IDEMPOTENCY_FILE_BYTES {
         return Err(StoreError::invalid(
             "serialize_orphan",
@@ -688,10 +684,7 @@ pub(crate) fn write_orphan_bound(
     let file = create_stage(&tmp).at("open_file", &tmp)?;
     let stage = write_stage(file, &tmp, &bytes)?;
     publish_stage(stage, &tmp, &path, "rename")?;
-    if let Some(parent) = path.parent() {
-        sync_store_dir(parent)?;
-    }
-    Ok(())
+    sync_store_dir(parent)
 }
 pub(crate) fn find_orphan_bound(
     runs_dir: &Utf8PathBuf,
@@ -757,20 +750,18 @@ pub(crate) fn find_orphan_bound(
         }
         // TTL expiry: a stale sidecar never pins the key (E02).
         // Removal failures are warned, never silent (E02).
-        {
-            let now = store_time(&orphan_path)?;
-            if now.saturating_sub(record.created_at_unix) >= ttl.as_secs().max(1) {
-                if let Err(error) = std::fs::remove_file(orphan_path.as_std_path()) {
-                    tracing::warn!(
-                        diagnostic_code = "idempotency_orphan_sidecar_reap_failed",
-                        operation = "remove_orphan",
-                        run_id = %policy::sanitize_diagnostic_value(&file_name),
-                        path = "meta/idempotency.json", cause = %io_cause(&error),
-                        "failed to reap expired orphan sidecar"
-                    );
-                }
-                continue;
+        let now = store_time(&orphan_path)?;
+        if expired(record.created_at_unix, now, ttl) {
+            if let Err(error) = std::fs::remove_file(orphan_path.as_std_path()) {
+                tracing::warn!(
+                    diagnostic_code = "idempotency_orphan_sidecar_reap_failed",
+                    operation = "remove_orphan",
+                    run_id = %policy::sanitize_diagnostic_value(&file_name),
+                    path = "meta/idempotency.json", cause = %io_cause(&error),
+                    "failed to reap expired orphan sidecar"
+                );
             }
+            continue;
         }
         // The sidecar must name its own directory: a mismatched run id is
         // damage, never an adoption pointer.

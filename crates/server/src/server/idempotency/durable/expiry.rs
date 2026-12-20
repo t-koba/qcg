@@ -40,32 +40,32 @@ impl IdempotencySweep {
         shutdown: CancellationToken,
     ) {
         while !shutdown.is_cancelled() {
-            let sweep = Arc::clone(&self);
-            let directory = runs.clone();
-            let stop = shutdown.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                sweep.pass_at(&directory, ttl, now_unix, &stop)
-            })
-            .await;
-            match result {
-                Err(error) => StoreError::invalid(
-                    "sweep_idempotency",
-                    &idempotency_dir(&runs),
-                    if error.is_panic() {
-                        "panic"
-                    } else {
-                        "task_cancelled"
-                    },
-                )
-                .warn_maintenance(),
-                Ok(Err(error)) => error.warn_maintenance(),
-                Ok(Ok(_)) => {}
+            if let Err(error) = self.pass(&runs, ttl, &shutdown).await {
+                error.warn_maintenance();
             }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = tokio::time::sleep(self.interval) => {}
             }
         }
+    }
+    async fn pass(
+        self: &Arc<Self>,
+        runs: &Utf8PathBuf,
+        ttl: Duration,
+        stop: &CancellationToken,
+    ) -> Result<usize, StoreError> {
+        let (sweep, directory, stop) = (Arc::clone(self), runs.clone(), stop.clone());
+        tokio::task::spawn_blocking(move || sweep.pass_at(&directory, ttl, now_unix, &stop))
+            .await
+            .map_err(|error| {
+                let detail = if error.is_panic() {
+                    "panic"
+                } else {
+                    "task_cancelled"
+                };
+                StoreError::invalid("sweep_idempotency", &idempotency_dir(runs), detail)
+            })?
     }
     // Independent bounded retirement, traversal, temp and gate work (see server guide).
     fn pass_at(
@@ -81,7 +81,7 @@ impl IdempotencySweep {
         let now = unix().map_err(|_| {
             StoreError::invalid("read_clock", &idempotency_dir(runs), "before_unix_epoch")
         })?;
-        let root = idempotency_dir(runs).join(".expiry");
+        let root = expiry_root(runs);
         let mut consumed = 0;
         let mut failure = None;
         let mut cursor = self
@@ -94,12 +94,12 @@ impl IdempotencySweep {
             if now < ttl.as_secs().max(1) {
                 return Ok(());
             }
-            let cutoff = format!("{:016x}", now - ttl.as_secs().max(1));
+            let cutoff = now - ttl.as_secs().max(1);
             for _ in 0..self.max_entries.saturating_mul(2) {
                 if consumed >= self.max_entries {
                     break;
                 }
-                let Some(path) = due_work(&root, &cutoff, &mut probes, stop, &mut cursor)? else {
+                let Some(path) = due_work(&root, cutoff, &mut probes, stop, &mut cursor)? else {
                     break;
                 };
                 if let Err(error) = reap(runs, &path, now, ttl) {
@@ -188,14 +188,17 @@ pub(super) fn temp_dir(runs: &Utf8PathBuf) -> Result<Utf8PathBuf, StoreError> {
     ensure_dir(&path)?;
     Ok(path)
 }
+fn expiry_root(runs: &Utf8PathBuf) -> Utf8PathBuf {
+    idempotency_dir(runs).join(".expiry")
+}
+fn radix_path(root: &Utf8Path, stamp: u64) -> Utf8PathBuf {
+    format!("{stamp:016x}")
+        .chars()
+        .fold(root.to_owned(), |dir, digit| dir.join(digit.to_string()))
+}
 // Index the exact current Ready bytes; UUID prevents generation reuse.
 fn expiry_path(runs: &Utf8PathBuf, created_at: u64, bytes: &[u8]) -> Utf8PathBuf {
-    format!("{created_at:016x}")
-        .chars()
-        .fold(idempotency_dir(runs).join(".expiry"), |dir, digit| {
-            dir.join(digit.to_string())
-        })
-        .join(hex::encode(Sha256::digest(bytes)))
+    radix_path(&expiry_root(runs), created_at).join(hex::encode(Sha256::digest(bytes)))
 }
 
 fn remove_legacy_work(
@@ -204,40 +207,27 @@ fn remove_legacy_work(
     bytes: &[u8],
 ) -> Result<(), StoreError> {
     let path = expiry_path(runs, record.created_at_unix, bytes);
-    match read_bounded_idempotency_file(&path) {
-        BoundedRead::Present(indexed) if indexed == bytes => {
+    match read_optional_file(&path)? {
+        Some(indexed) if indexed == bytes => {
             fs::remove_file(&path).at("remove_file", &path)?;
             sync_store_dir(path.parent().unwrap())?;
         }
-        BoundedRead::Present(_) => {
-            return Err(StoreError::invalid(
-                "validate_expiry",
-                &path,
-                "identity_mismatch",
-            ));
-        }
-        BoundedRead::Absent => {}
-        BoundedRead::Unreadable(error) => return Err(error),
+        Some(_) => return Err(identity_mismatch(&path)),
+        None => {}
     }
     Ok(())
 }
 
 pub(super) fn register(runs: &Utf8PathBuf, bytes: &[u8]) -> Result<(), StoreError> {
-    let record: DurableIdempotencyRecord = serde_json::from_slice(bytes).map_err(|_| {
-        StoreError::invalid(
-            "parse_record",
-            &idempotency_dir(runs),
-            "invalid_json_record",
-        )
-    })?;
+    let record: DurableIdempotencyRecord = parse_record(&idempotency_dir(runs), bytes)?;
     super::require_publication_id(&idempotency_path(runs, &record.key), &record)?;
-    let mut dir = idempotency_dir(runs).join(".expiry");
-    ensure_dir(&dir)?;
+    let mut branch = expiry_root(runs);
+    ensure_dir(&branch)?;
     for digit in format!("{:016x}", record.created_at_unix).chars() {
-        dir.push(digit.to_string());
-        ensure_dir(&dir)?;
+        branch.push(digit.to_string());
+        ensure_dir(&branch)?;
     }
-    let path = expiry_path(runs, record.created_at_unix, bytes);
+    let path = branch.join(hex::encode(Sha256::digest(bytes)));
     publish(runs, &path, bytes)
 }
 fn publish(runs: &Utf8PathBuf, path: &Utf8PathBuf, bytes: &[u8]) -> Result<(), StoreError> {
@@ -252,15 +242,25 @@ fn publish(runs: &Utf8PathBuf, path: &Utf8PathBuf, bytes: &[u8]) -> Result<(), S
     sync_store_dir(path.parent().unwrap())
 }
 fn required_bytes(path: &camino::Utf8Path) -> Result<Vec<u8>, StoreError> {
-    match read_bounded_idempotency_file(path) {
-        BoundedRead::Present(bytes) => Ok(bytes),
-        BoundedRead::Absent => Err(StoreError::invalid("read_record", path, "missing_record")),
-        BoundedRead::Unreadable(e) => Err(e),
-    }
+    read_optional_file(path)?
+        .ok_or_else(|| StoreError::invalid("read_record", path, "missing_record"))
+}
+fn parse_record<T: serde::de::DeserializeOwned>(
+    path: &Utf8Path,
+    bytes: &[u8],
+) -> Result<T, StoreError> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))
+}
+fn identity_mismatch(path: &Utf8Path) -> StoreError {
+    StoreError::invalid("validate_expiry", path, "identity_mismatch")
+}
+fn key_hash_mismatch(path: &Utf8Path) -> StoreError {
+    StoreError::invalid("validate_ready", path, "key_hash_mismatch")
 }
 const CURRENT_INDEX_VERSION: &[u8] = b"2";
 const PREVIOUS_INDEX_VERSION: &[u8] = b"1";
-const EXPIRY_RADIX_DEPTH: u8 = 16;
+const EXPIRY_RADIX_DEPTH: usize = 16;
 
 const MIGRATION_REQUIRED: &str = concat!(
     "offline conversion required: stop all qcg writers, then run ",
@@ -269,17 +269,16 @@ const MIGRATION_REQUIRED: &str = concat!(
 
 fn complete(runs: &Utf8PathBuf) -> Result<bool, StoreError> {
     let marker = idempotency_dir(runs).join(".expiry-complete");
-    match read_bounded_idempotency_file(&marker) {
-        BoundedRead::Present(bytes) if bytes == CURRENT_INDEX_VERSION => Ok(true),
+    match read_optional_file(&marker)? {
+        Some(bytes) if bytes == CURRENT_INDEX_VERSION => Ok(true),
         // Version 1 indexed legacy Ready bytes; only the offline converter may accept it.
-        BoundedRead::Present(bytes) if bytes == PREVIOUS_INDEX_VERSION => Ok(false),
-        BoundedRead::Present(_) => Err(StoreError::invalid(
+        Some(bytes) if bytes == PREVIOUS_INDEX_VERSION => Ok(false),
+        Some(_) => Err(StoreError::invalid(
             "validate_marker",
             &marker,
             "invalid_migration_marker",
         )),
-        BoundedRead::Unreadable(e) => Err(e),
-        BoundedRead::Absent => Ok(false),
+        None => Ok(false),
     }
 }
 
@@ -318,49 +317,51 @@ fn ensure_current_locked(runs: &Utf8PathBuf) -> Result<(), StoreError> {
     publish(runs, &dir.join(".expiry-complete"), CURRENT_INDEX_VERSION)
 }
 
-fn validate_legacy_expiry_leaf(runs: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
-    let bytes = required_bytes(path)?;
-    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
+/// Parse a Ready record written before publication ids. The placeholder only
+/// completes the shape; the normalized value is returned when it was inserted.
+fn parse_legacy_ready(
+    path: &Utf8Path,
+    bytes: &[u8],
+    publication_id: impl FnOnce() -> String,
+) -> Result<(DurableIdempotencyRecord, Option<serde_json::Value>), StoreError> {
+    let mut value: serde_json::Value = parse_record(path, bytes)?;
     let object = value
         .as_object_mut()
         .ok_or_else(|| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
     let legacy = !object.contains_key("publication_id");
     if legacy {
-        // A local placeholder validates the former record shape; it is never stored.
-        object.insert(
-            "publication_id".into(),
-            uuid::Uuid::nil().to_string().into(),
-        );
+        object.insert("publication_id".into(), publication_id().into());
     }
-    let record: DurableIdempotencyRecord = serde_json::from_value(value)
+    let record: DurableIdempotencyRecord = serde_json::from_value(value.clone())
         .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
+    Ok((record, legacy.then_some(value)))
+}
+
+fn validate_legacy_expiry_leaf(runs: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
+    let bytes = required_bytes(path)?;
+    // A local placeholder validates the former record shape; it is never stored.
+    let (record, legacy) = parse_legacy_ready(path, &bytes, || uuid::Uuid::nil().to_string())?;
     if expiry_path(runs, record.created_at_unix, &bytes) != *path {
-        return Err(StoreError::invalid(
-            "validate_expiry",
-            path,
-            "identity_mismatch",
-        ));
+        return Err(identity_mismatch(path));
     }
-    if !legacy {
+    if legacy.is_none() {
         return super::require_publication_id(path, &record);
     }
     let ready = idempotency_path(runs, &record.key);
-    match read_bounded_idempotency_file(&ready) {
-        BoundedRead::Present(current) if current == bytes => Err(StoreError::invalid(
+    match read_optional_file(&ready)? {
+        Some(current) if current == bytes => Err(StoreError::invalid(
             "migrate_expiry",
             path,
             "legacy_ready_not_converted",
         )),
-        BoundedRead::Present(_) | BoundedRead::Absent => remove_legacy_work(runs, &record, &bytes),
-        BoundedRead::Unreadable(error) => Err(error),
+        Some(_) | None => remove_legacy_work(runs, &record, &bytes),
     }
 }
 
 fn scan_legacy_expiry_branch(
     runs: &Utf8PathBuf,
     dir: &Utf8PathBuf,
-    depth: u8,
+    depth: usize,
 ) -> Result<(), StoreError> {
     for entry in fs::read_dir(dir).at("read_dir", dir)? {
         let entry = entry.at("read_entry", dir)?;
@@ -370,11 +371,7 @@ fn scan_legacy_expiry_branch(
         let meta = fs::symlink_metadata(&path).at("symlink_metadata", &path)?;
         if depth < EXPIRY_RADIX_DEPTH
             && meta.is_dir()
-            && name.len() == 1
-            && name
-                .bytes()
-                .next()
-                .is_some_and(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && matches!(name.as_bytes(), [b'0'..=b'9' | b'a'..=b'f'])
         {
             scan_legacy_expiry_branch(runs, &path, depth + 1)?;
         } else if depth == EXPIRY_RADIX_DEPTH && meta.is_file() {
@@ -391,7 +388,7 @@ fn scan_legacy_expiry_branch(
 }
 
 fn migrate_legacy_expiry(runs: &Utf8PathBuf) -> Result<(), StoreError> {
-    let root = idempotency_dir(runs).join(".expiry");
+    let root = expiry_root(runs);
     match fs::symlink_metadata(&root) {
         Ok(meta) if meta.is_dir() => scan_legacy_expiry_branch(runs, &root, 0),
         Ok(_) => Err(StoreError::invalid(
@@ -427,7 +424,8 @@ fn migrate(runs: &Utf8PathBuf) -> Result<bool, StoreError> {
 }
 fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
     let name = path.file_name().unwrap();
-    if !(name.strip_suffix(".json").is_some_and(canonical_key_hash) || generated_temp(name)) {
+    let ready = name.strip_suffix(".json").is_some_and(canonical_key_hash);
+    if !ready && !generated_temp(name) {
         return Ok(());
     }
     let meta = match fs::symlink_metadata(path) {
@@ -435,33 +433,16 @@ fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Resu
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(StoreError::io("symlink_metadata", path, e)),
     };
-    if name.strip_suffix(".json").is_some_and(canonical_key_hash) {
+    if ready {
         let mut bytes = required_bytes(path)?;
-        let mut legacy: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
-        let object = legacy
-            .as_object_mut()
-            .ok_or_else(|| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
-        let missing_publication_id = !object.contains_key("publication_id");
-        if missing_publication_id {
-            object.insert(
-                "publication_id".into(),
-                uuid::Uuid::now_v7().to_string().into(),
-            );
-        }
-        let record: DurableIdempotencyRecord = serde_json::from_value(legacy.clone())
-            .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
+        let (record, legacy) =
+            parse_legacy_ready(path, &bytes, || uuid::Uuid::now_v7().to_string())?;
         if idempotency_path(runs, &record.key) != *path {
-            return Err(StoreError::invalid(
-                "validate_ready",
-                path,
-                "key_hash_mismatch",
-            ));
+            return Err(key_hash_mismatch(path));
         }
-        if missing_publication_id {
+        if let Some(legacy) = legacy {
             remove_legacy_work(runs, &record, &bytes)?;
-            bytes = serde_json::to_vec(&legacy)
-                .map_err(|error| StoreError::json("serialize_ready", path, error))?;
+            bytes = encode_json(&legacy, path, "serialize_ready")?;
             publish(runs, path, &bytes)?;
         }
         super::require_publication_id(path, &record)?;
@@ -499,21 +480,19 @@ fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Resu
 }
 #[derive(Debug, Default)]
 struct DueCursor {
-    branches: Vec<(Utf8PathBuf, u8)>,
+    branches: Vec<(Utf8PathBuf, usize)>,
     leaf: Option<fs::ReadDir>,
 }
 // The fixed 16-level radix bounds child probes; count probes, leaf entries, and
 // pruning attempts. Retain positions on failure to retry without rescanning.
 fn due_work(
     root: &Utf8PathBuf,
-    cutoff: &str,
+    cutoff: u64,
     probes: &mut usize,
     stop: &CancellationToken,
     cursor: &mut DueCursor,
 ) -> Result<Option<Utf8PathBuf>, StoreError> {
-    let ceiling = cutoff
-        .chars()
-        .fold(root.clone(), |dir, digit| dir.join(digit.to_string()));
+    let ceiling = radix_path(root, cutoff);
     if cursor.branches.is_empty() {
         cursor.branches.push((root.clone(), 0));
     }
@@ -549,7 +528,7 @@ fn due_work(
             cursor.branches.pop();
             continue;
         }
-        let child = dir.join((b"0123456789abcdef"[*next as usize] as char).to_string());
+        let child = dir.join(format!("{:x}", *next));
         *next += 1;
         if child > ceiling {
             *next = EXPIRY_RADIX_DEPTH;
@@ -559,7 +538,7 @@ fn due_work(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(StoreError::io("symlink_metadata", &child, e)),
             Ok(meta) if !meta.is_dir() => continue,
-            Ok(_) if cursor.branches.len() == EXPIRY_RADIX_DEPTH as usize => {
+            Ok(_) if cursor.branches.len() == EXPIRY_RADIX_DEPTH => {
                 cursor.leaf = Some(fs::read_dir(&child).at("read_dir", &child)?);
                 cursor.branches.push((child, EXPIRY_RADIX_DEPTH));
             }
@@ -578,43 +557,28 @@ fn reap(runs: &Utf8PathBuf, work: &Utf8PathBuf, now: u64, ttl: Duration) -> Resu
         ));
     }
     let scheduled = required_bytes(work)?;
-    let record: DurableIdempotencyRecord = serde_json::from_slice(&scheduled)
-        .map_err(|_| StoreError::invalid("parse_record", work, "invalid_json_record"))?;
+    let record: DurableIdempotencyRecord = parse_record(work, &scheduled)?;
     super::require_publication_id(work, &record)?;
-    let expected = expiry_path(runs, record.created_at_unix, &scheduled);
-    if *work != expected {
-        return Err(StoreError::invalid(
-            "validate_expiry",
-            work,
-            "identity_mismatch",
-        ));
+    if *work != expiry_path(runs, record.created_at_unix, &scheduled) {
+        return Err(identity_mismatch(work));
     }
     let ready = idempotency_path(runs, &record.key);
-    match read_bounded_idempotency_file(&ready) {
-        BoundedRead::Present(bytes) => {
-            let current: DurableIdempotencyRecord = serde_json::from_slice(&bytes)
-                .map_err(|_| StoreError::invalid("parse_record", &ready, "invalid_json_record"))?;
-            super::require_publication_id(&ready, &current)?;
-            if current.key != record.key {
-                return Err(StoreError::invalid(
-                    "validate_ready",
-                    &ready,
-                    "key_hash_mismatch",
-                ));
-            }
-            if bytes == scheduled {
-                if !current.expired_at(now, ttl) {
-                    return Err(StoreError::invalid("validate_expiry", work, "not_due"));
-                }
-                // Retire exact resolved evidence and sync it before Ready.
-                // Ambiguous Pending survives; failed removal/sync retries
-                // with the Ready still present under this metadata lock.
-                retire_ready_pending(runs, &current, None)?;
-                fs::remove_file(&ready).at("remove_file", &ready)?;
-            }
+    if let Some(bytes) = read_optional_file(&ready)? {
+        let current: DurableIdempotencyRecord = parse_record(&ready, &bytes)?;
+        super::require_publication_id(&ready, &current)?;
+        if current.key != record.key {
+            return Err(key_hash_mismatch(&ready));
         }
-        BoundedRead::Absent => {}
-        BoundedRead::Unreadable(e) => return Err(e),
+        if bytes == scheduled {
+            if !current.expired_at(now, ttl) {
+                return Err(StoreError::invalid("validate_expiry", work, "not_due"));
+            }
+            // Retire exact resolved evidence and sync it before Ready.
+            // Ambiguous Pending survives; failed removal/sync retries
+            // with the Ready still present under this metadata lock.
+            retire_ready_pending(runs, &current, None)?;
+            fs::remove_file(&ready).at("remove_file", &ready)?;
+        }
     }
     // Retry this sync even if Ready is absent after an earlier failed sync.
     sync_store_dir(&idempotency_dir(runs))?;
@@ -631,8 +595,7 @@ mod tests {
     use super::*;
 
     fn runs() -> Utf8PathBuf {
-        let dir = std::env::temp_dir().join(format!("qcg-expiry-{}", uuid::Uuid::now_v7()));
-        let runs = Utf8PathBuf::from_path_buf(dir).unwrap();
+        let runs = crate::server::test_support::temp_runs_dir_created("qcg-expiry");
         ensure_current(&runs, true).unwrap();
         runs
     }
@@ -681,6 +644,15 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn sweep_at(
+        sweep: &IdempotencySweep,
+        runs: &Utf8PathBuf,
+        ttl: Duration,
+        now: u64,
+    ) -> Result<usize, StoreError> {
+        sweep.pass_at(runs, ttl, || Ok(now), &CancellationToken::new())
     }
 
     #[test]
@@ -754,9 +726,7 @@ mod tests {
             "unreadable",
         ] {
             let path = ready(&runs, field, 1, true);
-            let work = index_files(&idempotency_dir(&runs).join(".expiry"))
-                .pop()
-                .unwrap();
+            let work = index_files(&expiry_root(&runs)).pop().unwrap();
             let pending = pending_path(&runs, field);
             let mut record = serde_json::json!({
                 "key": field, "digest": "digest", "run_id": "run",
@@ -798,9 +768,7 @@ mod tests {
         let runs = runs();
         let _lock = acquire_idempotency_lock(&runs).unwrap();
         let ready = ready(&runs, "key", 1, true);
-        let work = index_files(&idempotency_dir(&runs).join(".expiry"))
-            .pop()
-            .unwrap();
+        let work = index_files(&expiry_root(&runs)).pop().unwrap();
         let pending = pending_path(&runs, "key");
         let bytes = br#"{"key":"key","digest":"digest","run_id":"run","operation_id":"00000000-0000-0000-0000-000000000000","owner":"owner","generation":1,"created_at_unix":1}"#;
         fs::write(&pending, bytes).unwrap();
@@ -820,9 +788,7 @@ mod tests {
         // Without the Ready itself, the index alone cannot resolve Pending.
         let scheduled = fs::read(&ready).unwrap();
         register(&runs, &scheduled).unwrap();
-        let work = index_files(&idempotency_dir(&runs).join(".expiry"))
-            .pop()
-            .unwrap();
+        let work = index_files(&expiry_root(&runs)).pop().unwrap();
         fs::remove_file(&ready).unwrap();
         reap(&runs, &work, 100, ttl).unwrap();
         assert_eq!(fs::read(&pending).unwrap(), bytes);
@@ -862,14 +828,7 @@ mod tests {
         .unwrap();
         let sweep = IdempotencySweep::new(Duration::from_secs(1), 1);
         for remaining in (0..3).rev() {
-            sweep
-                .pass_at(
-                    &runs,
-                    Duration::from_secs(1),
-                    || Ok(u64::MAX),
-                    &CancellationToken::new(),
-                )
-                .unwrap();
+            sweep_at(&sweep, &runs, Duration::from_secs(1), u64::MAX).unwrap();
             assert_eq!(fs::read_dir(&dir).unwrap().count(), remaining);
         }
         fs::remove_dir_all(runs).unwrap();
@@ -888,16 +847,7 @@ mod tests {
         )
         .unwrap();
         let sweep = IdempotencySweep::new(Duration::from_secs(1), 1);
-        let pass = || {
-            sweep
-                .pass_at(
-                    &runs,
-                    Duration::from_secs(1),
-                    || Ok(u64::MAX),
-                    &CancellationToken::new(),
-                )
-                .unwrap()
-        };
+        let pass = || sweep_at(&sweep, &runs, Duration::from_secs(1), u64::MAX).unwrap();
         pass();
         assert!(path.exists());
         assert!(ExecutionGate::try_acquire(&runs, key).unwrap().is_none());
@@ -947,7 +897,7 @@ mod tests {
         let live = ready(&runs, "live", 91, false);
         let sweep = IdempotencySweep::new(Duration::from_secs(60), 2);
         let stop = CancellationToken::new();
-        let root = idempotency_dir(&runs).join(".expiry");
+        let root = expiry_root(&runs);
         let marker = idempotency_dir(&runs).join(".expiry-complete");
         fs::write(&marker, PREVIOUS_INDEX_VERSION).unwrap();
         let bytes = fs::read(&live).unwrap();
@@ -1044,12 +994,7 @@ mod tests {
                 .is_some()
         );
         assert_eq!(index_files(&root).len(), 1);
-        assert_eq!(
-            restart
-                .pass_at(&runs, ttl, || Ok(101), &CancellationToken::new())
-                .unwrap(),
-            1
-        );
+        assert_eq!(sweep_at(&restart, &runs, ttl, 101).unwrap(), 1);
         assert!(index_files(&root).is_empty());
         assert_eq!(fs::read(&foreign).unwrap(), b"not json");
         fs::remove_dir_all(runs).unwrap();
@@ -1089,7 +1034,7 @@ mod tests {
         let runs = runs();
         let path = ready(&runs, "key", 90, true);
         let old_bytes = fs::read(&path).unwrap();
-        let root = idempotency_dir(&runs).join(".expiry");
+        let root = expiry_root(&runs);
         let old_work = index_files(&root).pop().unwrap();
         ready(&runs, "key", 90, true);
         let new_bytes = fs::read(&path).unwrap();
@@ -1118,10 +1063,7 @@ mod tests {
         assert_eq!(fs::read(&bad).unwrap(), b"broken");
         fs::remove_file(&bad).unwrap();
         assert!(migrate_idempotency_index(&runs).unwrap());
-        assert_eq!(
-            index_files(&idempotency_dir(&runs).join(".expiry")).len(),
-            1
-        );
+        assert_eq!(index_files(&expiry_root(&runs)).len(), 1);
         let bytes = fs::read(&ready_path).unwrap();
         let live_created = now_unix().unwrap();
         for created in [1, live_created] {
@@ -1160,24 +1102,12 @@ mod tests {
             serde_json::to_vec(&foreign).unwrap()
         }] {
             fs::write(&ready_path, &bad_bytes).unwrap();
-            assert!(
-                sweep
-                    .pass_at(&runs, ttl, || Ok(100), &CancellationToken::new())
-                    .is_err()
-            );
+            assert!(sweep_at(&sweep, &runs, ttl, 100).is_err());
             assert_eq!(fs::read(&ready_path).unwrap(), bad_bytes);
-            assert_eq!(
-                index_files(&idempotency_dir(&runs).join(".expiry")).len(),
-                1
-            );
+            assert_eq!(index_files(&expiry_root(&runs)).len(), 1);
         }
         fs::write(&ready_path, bytes).unwrap();
-        assert_eq!(
-            sweep
-                .pass_at(&runs, ttl, || Ok(100), &CancellationToken::new())
-                .unwrap(),
-            1
-        );
+        assert_eq!(sweep_at(&sweep, &runs, ttl, 100).unwrap(), 1);
         // Expired pending is still adoptable with the reserved run identity.
         let adopted =
             claim_durable_pending(&runs, "pending-1", "digest", None, ttl, &sweep).unwrap();
@@ -1226,7 +1156,7 @@ mod tests {
         barrier.wait();
         let committed = store_durable_ready(&runs, key, "digest", "run", &owner, 1, ttl).unwrap();
         peer.join().unwrap();
-        let root = idempotency_dir(&runs).join(".expiry");
+        let root = expiry_root(&runs);
         assert_eq!(index_files(&root).len(), 1);
         assert_eq!(
             load_durable_ready_result(&runs, key, ttl)
@@ -1240,9 +1170,7 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {
-                    IdempotencySweep::default()
-                        .pass_at(&runs, ttl, || Ok(now), &CancellationToken::new())
-                        .unwrap();
+                    sweep_at(&IdempotencySweep::default(), &runs, ttl, now).unwrap();
                 });
             }
         });
@@ -1261,16 +1189,7 @@ mod tests {
         fs::rename(&path, &target).unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
         let sweep = IdempotencySweep::default();
-        assert!(
-            sweep
-                .pass_at(
-                    &runs,
-                    Duration::from_secs(1),
-                    || Ok(100),
-                    &CancellationToken::new()
-                )
-                .is_err()
-        );
+        assert!(sweep_at(&sweep, &runs, Duration::from_secs(1), 100).is_err());
         fs::remove_file(idempotency_dir(&runs).join(".expiry-complete")).unwrap();
         assert!(migrate_idempotency_index(&runs).is_err());
         assert!(!idempotency_dir(&runs).join(".expiry-complete").exists());
@@ -1281,23 +1200,14 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert_eq!(
-            index_files(&idempotency_dir(&runs).join(".expiry")).len(),
-            1
-        );
+        assert_eq!(index_files(&expiry_root(&runs)).len(), 1);
         // Repair and retry complete discovery and expiry without lost work.
         fs::remove_file(&path).unwrap();
         fs::rename(target, &path).unwrap();
         assert!(migrate_idempotency_index(&runs).unwrap());
+        let fresh = IdempotencySweep::default();
         assert_eq!(
-            IdempotencySweep::default()
-                .pass_at(
-                    &runs,
-                    Duration::from_secs(1),
-                    || Ok(100),
-                    &CancellationToken::new()
-                )
-                .unwrap(),
+            sweep_at(&fresh, &runs, Duration::from_secs(1), 100).unwrap(),
             1
         );
         assert!(!path.exists());
@@ -1317,7 +1227,7 @@ mod tests {
                 _ => panic!("owner"),
             };
         let pending = fs::read(pending_path(&runs, "key")).unwrap();
-        fs::write(idempotency_dir(&runs).join(".expiry"), b"blocked").unwrap();
+        fs::write(expiry_root(&runs), b"blocked").unwrap();
         assert!(store_durable_ready(&runs, "key", "digest", "run", &owner, 1, ttl).is_err());
         assert!(!idempotency_path(&runs, "key").exists());
         assert_eq!(fs::read(pending_path(&runs, "key")).unwrap(), pending);
@@ -1338,14 +1248,7 @@ mod tests {
         // Controlled time relative to filesystem mtime, no real ageing sleep.
         let now = now_unix().unwrap();
         assert_eq!(
-            sweep
-                .pass_at(
-                    &runs,
-                    Duration::from_secs(1),
-                    || Ok(now),
-                    &CancellationToken::new()
-                )
-                .unwrap(),
+            sweep_at(&sweep, &runs, Duration::from_secs(1), now).unwrap(),
             1
         );
         let temps = temp_dir(&runs).unwrap();
@@ -1364,14 +1267,7 @@ mod tests {
         }
         let count = || fs::read_dir(&temps).unwrap().count();
         let before = count();
-        sweep
-            .pass_at(
-                &runs,
-                Duration::from_secs(1),
-                || Ok(now + 61),
-                &CancellationToken::new(),
-            )
-            .unwrap();
+        sweep_at(&sweep, &runs, Duration::from_secs(1), now + 61).unwrap();
         assert!(
             before - count() <= 1,
             "temp budget is independent and bounded"
@@ -1379,14 +1275,7 @@ mod tests {
         // Cursor may reach EOF before reopening. Each pass inspects at most
         // one temp, independently of the remaining expired Ready backlog.
         for _ in 0..8 {
-            sweep
-                .pass_at(
-                    &runs,
-                    Duration::from_secs(1),
-                    || Ok(now + 61),
-                    &CancellationToken::new(),
-                )
-                .unwrap();
+            sweep_at(&sweep, &runs, Duration::from_secs(1), now + 61).unwrap();
         }
         assert!(!temps.join(&legacy_name).exists());
         assert_eq!(fs::read(&ignored).unwrap(), b"keep");
@@ -1402,14 +1291,12 @@ mod tests {
         for stamps in [[70, 70], [70, 71]] {
             let runs = runs();
             let ttl = Duration::from_secs(10);
-            let root = idempotency_dir(&runs).join(".expiry");
+            let root = expiry_root(&runs);
             let corrupt: Vec<_> = stamps
                 .into_iter()
                 .enumerate()
                 .map(|(i, stamp)| {
-                    let dir = format!("{stamp:016x}")
-                        .chars()
-                        .fold(root.clone(), |p, c| p.join(c.to_string()));
+                    let dir = radix_path(&root, stamp);
                     fs::create_dir_all(&dir).unwrap();
                     let path = dir.join(if i == 0 { "a" } else { "b" }.repeat(64));
                     fs::write(&path, b"broken").unwrap();
@@ -1438,14 +1325,14 @@ mod tests {
     fn radix_cursor_resumes_after_probe_exhaustion_instead_of_restarting() {
         let runs = runs();
         ready(&runs, "due", 90, true);
-        let root = idempotency_dir(&runs).join(".expiry");
+        let root = expiry_root(&runs);
         let expected = index_files(&root).pop().unwrap();
         let stop = CancellationToken::new();
         let mut cursor = DueCursor::default();
         // One traversal step cannot reach a sixteen-level timestamp leaf.
         let mut probes = 1;
         assert!(
-            due_work(&root, "000000000000005a", &mut probes, &stop, &mut cursor)
+            due_work(&root, 90, &mut probes, &stop, &mut cursor)
                 .unwrap()
                 .is_none()
         );
@@ -1453,7 +1340,7 @@ mod tests {
         let mut found = None;
         for _ in 0..256 {
             let mut probes = 1;
-            found = due_work(&root, "000000000000005a", &mut probes, &stop, &mut cursor).unwrap();
+            found = due_work(&root, 90, &mut probes, &stop, &mut cursor).unwrap();
             assert_eq!(probes, 0);
             if found.is_some() {
                 break;
@@ -1467,7 +1354,7 @@ mod tests {
     fn failed_registration_empty_radix_branches_are_eventually_pruned() {
         let runs = runs();
         let stop = CancellationToken::new();
-        let root = idempotency_dir(&runs).join(".expiry");
+        let root = expiry_root(&runs);
         let temps = temp_dir(&runs).unwrap();
         fs::remove_dir(&temps).unwrap();
         fs::write(&temps, b"publication obstruction").unwrap();
@@ -1502,12 +1389,12 @@ mod tests {
     #[test]
     fn exhausted_cursor_retains_pruning_failure_and_tolerates_peer_removal() {
         let runs = runs();
-        let root = idempotency_dir(&runs).join(".expiry");
+        let root = expiry_root(&runs);
         let ttl = Duration::from_secs(10);
         let ready = ready(&runs, "retired", 90, true);
         let stop = CancellationToken::new();
         let mut cursor = DueCursor::default();
-        let work = due_work(&root, "000000000000005a", &mut 256, &stop, &mut cursor)
+        let work = due_work(&root, 90, &mut 256, &stop, &mut cursor)
             .unwrap()
             .unwrap();
         reap(&runs, &work, 100, ttl).unwrap();
@@ -1518,14 +1405,14 @@ mod tests {
         // A transient replacement obstructs pruning after the work is gone.
         fs::remove_dir(leaf).unwrap();
         fs::write(leaf, b"obstruction").unwrap();
-        assert!(due_work(&root, "000000000000005a", &mut 1, &stop, &mut cursor).is_err());
+        assert!(due_work(&root, 90, &mut 1, &stop, &mut cursor).is_err());
         assert_eq!(cursor.branches.len(), 17);
         assert_eq!(cursor.branches.last().unwrap().0, leaf);
         fs::remove_file(leaf).unwrap();
         // A peer can remove all those branches before the retained retry.
         fs::remove_dir_all(root.join("0")).unwrap();
         assert!(
-            due_work(&root, "000000000000005a", &mut 256, &stop, &mut cursor)
+            due_work(&root, 90, &mut 256, &stop, &mut cursor)
                 .unwrap()
                 .is_none()
         );

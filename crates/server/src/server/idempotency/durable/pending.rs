@@ -20,6 +20,25 @@ pub(super) struct DurablePendingRecord {
     /// Required generation; a superseded committer cannot replace a successor.
     pub(super) generation: u64,
 }
+impl DurablePendingRecord {
+    /// Exact identity a Ready publication resolves: every association field agrees.
+    pub(super) fn resolves(&self, ready: &DurableIdempotencyRecord) -> bool {
+        self.key == ready.key
+            && self.digest == ready.digest
+            && self.binding == ready.binding
+            && self.run_id.as_deref() == Some(ready.run_id.as_str())
+            && self.generation == ready.generation
+    }
+}
+/// A claim belongs to the same request when its digest agrees and its binding
+/// does not contradict the requested one.
+pub(super) fn claims_request(
+    pending: &DurablePendingRecord,
+    digest: &str,
+    binding: Option<&ForkPlanBinding>,
+) -> bool {
+    pending.digest == digest && (pending.binding.is_none() || pending.binding.as_ref() == binding)
+}
 /// Expired equal digests adopt the reserved run; foreign digests always conflict.
 #[cfg(test)]
 pub(crate) fn claim_durable_pending(
@@ -102,7 +121,7 @@ pub(crate) fn claim_pending_bound(
         reap_expired_ready_snapshot(runs_dir, key, &mut snapshot, ttl)
             .map_err(StoreError::record_http)?;
     if let Some(committed) = committed_opt {
-        if committed.digest != digest || committed.binding.as_ref() != binding {
+        if !committed.is_committed_for(digest, binding) {
             return Ok(ClaimOutcome::Conflict);
         }
         return Ok(ClaimOutcome::Ready(committed));
@@ -118,19 +137,12 @@ pub(crate) fn claim_pending_bound(
         Some(bytes) => parse_pending_bytes(runs_dir, key, bytes, timing.pending_lease_secs),
         None => PendingRead::Absent,
     } {
-        PendingRead::Valid(record) => {
-            if record.digest != digest
-                || (record.binding.is_some() && record.binding.as_ref() != binding)
-            {
+        PendingRead::Present { record, expired } => {
+            if !claims_request(&record, digest, binding) {
                 return Ok(ClaimOutcome::Conflict);
             }
-            return Ok(ClaimOutcome::Peer);
-        }
-        PendingRead::Expired(record) => {
-            if record.digest != digest
-                || (record.binding.is_some() && record.binding.as_ref() != binding)
-            {
-                return Ok(ClaimOutcome::Conflict);
+            if !expired {
+                return Ok(ClaimOutcome::Peer);
             }
             if !uuid::Uuid::parse_str(&record.operation_id)
                 .is_ok_and(|id| id.to_string() == record.operation_id)
@@ -164,7 +176,7 @@ pub(crate) fn claim_pending_bound(
         let journal = run_dir.join("meta/journal.jsonl");
         // Revalidate under maintenance: a target deleted after route preflight
         // must not acquire a dangling Pending association. No run lock needed.
-        open_no_follow(&journal, true, false, false, false).map_err(|e| {
+        open_read(&journal).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 ApiHttpError::from_api(
                     "open_target_journal",
@@ -187,8 +199,8 @@ pub(crate) fn claim_pending_bound(
         created_at_unix: store_time(&path).map_err(StoreError::internal_http)?,
         generation,
     };
-    let bytes = serde_json::to_vec(&record)
-        .map_err(|e| StoreError::json("serialize_pending", &path, e).internal_http())?;
+    let bytes =
+        encode_json(&record, &path, "serialize_pending").map_err(StoreError::internal_http)?;
     replace_pending(runs_dir, &path, &bytes).map_err(StoreError::internal_http)?;
     // The locked predecessor is expired/absent; live claims returned Peer.
     Ok(ClaimOutcome::Owner {
@@ -284,17 +296,10 @@ pub(crate) fn bind_pending_gated(
     gate.validate(key)?;
     let runs = &gate.runs_dir;
     let _metadata = acquire_idempotency_lock(runs)?;
-    let mut current = match read_durable_pending(runs, key, u64::MAX) {
-        PendingRead::Valid(record) | PendingRead::Expired(record) => record,
-        PendingRead::Unusable(error) => return Err(error.into()),
-        PendingRead::Absent => {
-            return Err(StoreError::invalid(
-                "bind_pending",
-                &pending_path(runs, key),
-                "missing_claim",
-            )
-            .into());
-        }
+    let Some(mut current) = read_durable_pending(runs, key, u64::MAX).evidence()? else {
+        return Err(
+            StoreError::invalid("bind_pending", &pending_path(runs, key), "missing_claim").into(),
+        );
     };
     if current.key != key
         || current.digest != digest
@@ -311,8 +316,7 @@ pub(crate) fn bind_pending_gated(
     if current.binding.is_none() {
         current.binding = Some(binding.clone());
         let path = pending_path(runs, key);
-        let bytes = serde_json::to_vec(&current)
-            .map_err(|e| StoreError::json("serialize_pending", &path, e))?;
+        let bytes = encode_json(&current, &path, "serialize_pending")?;
         return replace_pending(runs, &path, &bytes).map_err(Into::into);
     }
     // Exact replay retries the same directory sync if the original was unresolved.
@@ -431,28 +435,37 @@ pub(crate) fn check_pending_owner_gated(
     let runs_dir = &gate.runs_dir;
     gate.validate(key)?;
     let _lock_held = acquire_idempotency_lock(runs_dir)?;
-    match read_durable_pending(runs_dir, key, u64::MAX) {
-        PendingRead::Valid(current) | PendingRead::Expired(current) => {
+    match read_durable_pending(runs_dir, key, u64::MAX).evidence()? {
+        Some(current)
             if current.owner == owner
                 && current.generation == generation
-                && current.digest == expected_digest
-            {
-                Ok(OwnerCheck::Current)
-            } else {
-                Ok(OwnerCheck::Superseded)
-            }
+                && current.digest == expected_digest =>
+        {
+            Ok(OwnerCheck::Current)
         }
-        PendingRead::Absent => Ok(OwnerCheck::Absent),
-        PendingRead::Unusable(detail) => Err(detail),
+        Some(_) => Ok(OwnerCheck::Superseded),
+        None => Ok(OwnerCheck::Absent),
     }
 }
 pub(super) enum PendingRead {
-    Valid(DurablePendingRecord),
-    /// Expired claim whose run id a same-digest retry may adopt.
-    Expired(DurablePendingRecord),
+    /// Claim evidence; `expired` means a same-digest retry may adopt its run.
+    Present {
+        record: DurablePendingRecord,
+        expired: bool,
+    },
     Absent,
     /// Unusable evidence: never overwrite or wait over potentially live ownership.
     Unusable(StoreError),
+}
+impl PendingRead {
+    /// Live or expired evidence, or absence; damaged evidence is an error.
+    fn evidence(self) -> Result<Option<DurablePendingRecord>, StoreError> {
+        match self {
+            Self::Present { record, .. } => Ok(Some(record)),
+            Self::Absent => Ok(None),
+            Self::Unusable(error) => Err(error),
+        }
+    }
 }
 use service::MAX_IDEMPOTENCY_FILE_BYTES;
 /// Bounded reads distinguish absence (including concurrent release) from damage.
@@ -465,7 +478,7 @@ pub(super) fn read_bounded_idempotency_file(path: &camino::Utf8Path) -> BoundedR
     use io::Read as _;
     // No pre-open probe: planted links, non-regular files and FIFOs fail
     // closed through the shared no-follow, nonblocking open.
-    let file = match open_no_follow(path, true, false, false, false) {
+    let file = match open_read(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return BoundedRead::Absent;
@@ -483,6 +496,14 @@ pub(super) fn read_bounded_idempotency_file(path: &camino::Utf8Path) -> BoundedR
         return BoundedRead::Unreadable(StoreError::too_large(path));
     }
     BoundedRead::Present(bytes)
+}
+/// Absent is `None`; unreadable evidence is an error, never treated as absent.
+pub(super) fn read_optional_file(path: &camino::Utf8Path) -> Result<Option<Vec<u8>>, StoreError> {
+    match read_bounded_idempotency_file(path) {
+        BoundedRead::Present(bytes) => Ok(Some(bytes)),
+        BoundedRead::Absent => Ok(None),
+        BoundedRead::Unreadable(error) => Err(error),
+    }
 }
 pub(super) fn read_durable_pending(
     runs_dir: &Utf8PathBuf,
@@ -541,13 +562,7 @@ pub(super) fn retire_ready_pending(
             return Ok(false);
         }
     };
-    if pending.key != ready.key
-        || pending.digest != ready.digest
-        || pending.binding != ready.binding
-        || pending.run_id.as_deref() != Some(ready.run_id.as_str())
-        || pending.generation != ready.generation
-        || owner.is_some_and(|owner| pending.owner != owner)
-    {
+    if !pending.resolves(ready) || owner.is_some_and(|owner| pending.owner != owner) {
         tracing::warn!(
             diagnostic_code = "idempotency_ready_pending_mismatch",
             operation = "retire_pending",
@@ -575,8 +590,11 @@ pub(crate) fn load_durable_pending_digest_result(
     lease_secs: u64,
 ) -> Result<Option<String>, StoreError> {
     match read_durable_pending(runs_dir, key, lease_secs) {
-        PendingRead::Valid(record) => Ok(Some(record.digest)),
-        PendingRead::Expired(_) | PendingRead::Absent => Ok(None),
+        PendingRead::Present {
+            record,
+            expired: false,
+        } => Ok(Some(record.digest)),
+        PendingRead::Present { .. } | PendingRead::Absent => Ok(None),
         PendingRead::Unusable(detail) => Err(detail),
     }
 }
@@ -633,8 +651,8 @@ pub(super) fn parse_pending_bytes(
     let Ok(now) = now_unix() else {
         return invalid("read_clock", "before_unix_epoch");
     };
-    if now.saturating_sub(record.created_at_unix) >= lease_secs {
-        return PendingRead::Expired(record);
+    PendingRead::Present {
+        expired: now.saturating_sub(record.created_at_unix) >= lease_secs,
+        record,
     }
-    PendingRead::Valid(record)
 }

@@ -1,4 +1,4 @@
-use super::diagnostic::InvalidFile;
+use super::diagnostic::{InvalidFile, StoreError, StoreIo};
 use camino::Utf8Path;
 use std::fs::File;
 use std::io;
@@ -17,14 +17,22 @@ pub(super) fn open_no_follow(
     if create && !create_new {
         return open_no_follow_or_create(path, read, write);
     }
-    open_no_follow_once(path, read, write, create, create_new)
+    open_anchored(path, read, write, create_new).map(|opened| opened.file)
+}
+/// A lock is a read-write no-follow open; `create` materializes a missing file.
+pub(super) fn open_lock(path: &camino::Utf8Path, create: bool) -> Result<File, StoreError> {
+    open_no_follow(path, true, true, create, false).at("open_lock", path)
+}
+/// Evidence and journals are read through the same no-follow opener.
+pub(super) fn open_read(path: &camino::Utf8Path) -> io::Result<File> {
+    open_no_follow(path, true, false, false, false)
 }
 fn open_no_follow_or_create(path: &camino::Utf8Path, read: bool, write: bool) -> io::Result<File> {
     let mut last_error = io::Error::from(io::ErrorKind::NotFound);
     for _ in 0..8 {
-        let opened = match open_no_follow_once(path, read, write, true, true) {
+        let opened = match open_no_follow(path, read, write, true, true) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                open_no_follow_once(path, read, write, false, false)
+                open_no_follow(path, read, write, false, false)
             }
             result => result,
         };
@@ -57,16 +65,6 @@ fn pin_parent(dir: &camino::Utf8Path) -> io::Result<File> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dir)
 }
-fn open_no_follow_once(
-    path: &camino::Utf8Path,
-    read: bool,
-    write: bool,
-    create: bool,
-    create_new: bool,
-) -> io::Result<File> {
-    open_anchored(path, read, write, create, create_new).map(|opened| opened.file)
-}
-
 #[derive(Debug)]
 pub(super) struct AnchoredFile {
     pub(super) file: File,
@@ -74,13 +72,12 @@ pub(super) struct AnchoredFile {
     pub(super) parent: File,
 }
 pub(super) fn create_stage(tmp: &Utf8Path) -> io::Result<AnchoredFile> {
-    open_anchored(tmp, false, true, false, true)
+    open_anchored(tmp, false, true, true)
 }
 fn open_anchored(
     path: &camino::Utf8Path,
     read: bool,
     write: bool,
-    create: bool,
     create_new: bool,
 ) -> io::Result<AnchoredFile> {
     if !read && !write {
@@ -102,11 +99,8 @@ fn open_anchored(
             (true, false) => libc::O_RDONLY | libc::O_NONBLOCK,
             _ => libc::O_WRONLY,
         };
-        if create || create_new {
-            flags |= libc::O_CREAT;
-        }
         if create_new {
-            flags |= libc::O_EXCL;
+            flags |= libc::O_CREAT | libc::O_EXCL;
         }
         let fd = unsafe {
             libc::openat(
@@ -126,15 +120,11 @@ fn open_anchored(
     let parent = windows_io::pin_parent(dir)?;
     #[cfg(windows)]
     let file = {
-        use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_OPEN, FILE_OPEN_IF};
+        use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_OPEN};
         use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
         let access =
             if read { FILE_GENERIC_READ } else { 0 } | if write { FILE_GENERIC_WRITE } else { 0 };
-        let disposition = match (create_new, create) {
-            (true, _) => FILE_CREATE,
-            (_, true) => FILE_OPEN_IF,
-            _ => FILE_OPEN,
-        };
+        let disposition = if create_new { FILE_CREATE } else { FILE_OPEN };
         windows_io::open_at(&parent, name, access, disposition)?
     };
     #[cfg(not(any(unix, windows)))]
@@ -144,7 +134,6 @@ fn open_anchored(
         let file = std::fs::OpenOptions::new()
             .read(read)
             .write(write)
-            .create(create)
             .create_new(create_new)
             .truncate(false)
             .open(path)?;

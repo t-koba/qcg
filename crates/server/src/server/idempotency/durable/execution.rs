@@ -33,11 +33,8 @@ impl ExecutionGate {
         let Some(_registry) = registry(runs)? else {
             return Ok(None);
         };
-        let path = directory(runs).join(format!("{}.lock", hex::encode(Sha256::digest(key))));
-        let file = try_lock(
-            open_no_follow(&path, true, true, true, false).at("open_lock", &path)?,
-            &path,
-        )?;
+        let path = key_lock_path(runs, key);
+        let file = try_open_lock(&path, true)?;
         Ok(file.map(|file| Self {
             file: Some(file),
             runs_dir: runs.clone(),
@@ -81,6 +78,12 @@ impl Drop for Lock {
         }
     }
 }
+fn key_lock_path(runs: &Utf8PathBuf, key: &str) -> Utf8PathBuf {
+    directory(runs).join(format!("{}.lock", key_hash(key)))
+}
+fn try_open_lock(path: &camino::Utf8Path, create: bool) -> Result<Option<Lock>, StoreError> {
+    try_lock(open_lock(path, create)?, path)
+}
 fn try_lock(file: File, path: &camino::Utf8Path) -> Result<Option<Lock>, StoreError> {
     match file.try_lock() {
         Ok(()) => Ok(Some(Lock(
@@ -95,10 +98,7 @@ fn registry(runs: &Utf8PathBuf) -> Result<Option<Lock>, StoreError> {
     let dir = directory(runs);
     std::fs::create_dir_all(&dir).at("create_dir_all", &dir)?;
     let path = idempotency_dir(runs).join(".execution-registry.lock");
-    try_lock(
-        open_no_follow(&path, true, true, true, false).at("open_lock", &path)?,
-        &path,
-    )
+    try_open_lock(&path, true)
 }
 
 /// Test-only observation of one key's lock, independent of the shared registry.
@@ -108,9 +108,8 @@ fn registry(runs: &Utf8PathBuf) -> Result<Option<Lock>, StoreError> {
 /// definitive: `true` means another owner really holds this key.
 #[cfg(test)]
 pub(crate) fn key_lock_is_held(runs: &Utf8PathBuf, key: &str) -> Result<bool, StoreError> {
-    let path = directory(runs).join(format!("{}.lock", hex::encode(Sha256::digest(key))));
-    let file = open_no_follow(&path, true, true, true, false).at("open_lock", &path)?;
-    Ok(try_lock(file, &path)?.is_none())
+    let path = key_lock_path(runs, key);
+    Ok(try_open_lock(&path, true)?.is_none())
 }
 pub(super) fn directory(runs: &Utf8PathBuf) -> Utf8PathBuf {
     idempotency_dir(runs).join(".execution")
