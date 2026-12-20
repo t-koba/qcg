@@ -404,15 +404,12 @@ impl MockMcp {
             result_override,
         };
         let (url, task) = serve_mcp(tool).await;
-        let spec = serde_json::from_value(json!({
+        let runtime = runtime_with_mcp(json!({
             "id": "mock", "transport": "streamable_http", "lifecycle": "discover",
             "url": url, "auth": "none",
             "allowed_hosts": ["127.0.0.1"], "timeout_seconds": 3,
             "allowed_destinations": destinations, "destination_decider": decider
-        }))
-        .unwrap();
-        let mut runtime = test_runtime();
-        runtime.mcp = mcp::McpRuntime::from_specs(vec![spec]).unwrap();
+        }));
         Self {
             catalog_changed,
             hits,
@@ -454,18 +451,18 @@ where
     (format!("http://{address}/mcp"), server)
 }
 
-fn discover_runtime(url: &str) -> llm::LlmRuntime {
+fn runtime_with_mcp(spec: Value) -> llm::LlmRuntime {
     let mut runtime = test_runtime();
-    runtime.mcp = mcp::McpRuntime::from_specs(vec![
-        serde_json::from_value(json!({
-            "id":"mock", "transport":"streamable_http", "lifecycle":"discover",
-            "url": url, "auth":"none",
-            "allowed_hosts":["127.0.0.1"], "timeout_seconds":3,
-        }))
-        .unwrap(),
-    ])
-    .unwrap();
+    runtime.mcp = mcp::McpRuntime::from_specs(vec![serde_json::from_value(spec).unwrap()]).unwrap();
     runtime
+}
+
+fn discover_runtime(url: &str) -> llm::LlmRuntime {
+    runtime_with_mcp(json!({
+        "id":"mock", "transport":"streamable_http", "lifecycle":"discover",
+        "url": url, "auth":"none",
+        "allowed_hosts":["127.0.0.1"], "timeout_seconds":3,
+    }))
 }
 
 fn mcp_declarations(names: &[&str]) -> Vec<ToolDecl> {
@@ -699,8 +696,7 @@ async fn wait_for_offer_change(mcp: &McpAgentTools, name: &str, previous: Option
 }
 
 fn authorization_runtime() -> llm::LlmRuntime {
-    let mut runtime = test_runtime();
-    let spec = serde_json::from_value(json!({
+    runtime_with_mcp(json!({
         "id": "mock",
         "transport": "streamable_http",
         "url": "http://127.0.0.1:1/mcp",
@@ -709,9 +705,6 @@ fn authorization_runtime() -> llm::LlmRuntime {
         "allowed_hosts": ["127.0.0.1"],
         "timeout_seconds": 3
     }))
-    .unwrap();
-    runtime.mcp = mcp::McpRuntime::from_specs(vec![spec]).unwrap();
-    runtime
 }
 
 fn tool_provider_capabilities() -> llm::Capabilities {
@@ -880,6 +873,20 @@ fn agent_step(runtime: &Arc<llm::LlmRuntime>) -> LlmAgentStep {
     }
 }
 
+fn assert_iterations_exhausted(result: Result<StepOutcome, StepError>) {
+    match &result {
+        Err(StepError::AgentIterationsExhausted {
+            message,
+            resource: "iterations",
+            used: 1,
+            allowed: 1,
+            validation: None,
+            ..
+        }) if message.contains("max_iterations") => {}
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
 async fn prepare_mcp(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -962,31 +969,6 @@ fn node() -> NodeDef {
 }
 
 #[tokio::test]
-async fn agent_oauth_discovery_fails_by_default_with_structured_provenance() {
-    let harness = ApprovalHarness::setup("mcp-auth-fail");
-    let runtime = Arc::new(authorization_runtime());
-    let node = node();
-    let operation_id = engine::operation_id_for(&harness.run_id, &node.id, "call-1");
-    let initial_run = run(&harness, BTreeMap::new());
-    let journal = journal(&harness);
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
-    let result = agent_step(&runtime).execute(&mut ctx, &node).await;
-
-    assert!(matches!(
-        result,
-        Err(StepError::McpAuthorizationRequired { server, .. }) if server == "mock"
-    ));
-    let events = authorization_events(&harness);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["server"], "mock");
-    assert_eq!(events[0]["phase"], "discovery");
-    assert_eq!(events[0]["action"], "fail");
-    assert_eq!(events[0]["source"], "agent_default");
-    assert_eq!(harness.operation_started_count(&operation_id), 0);
-}
-
-#[tokio::test]
 async fn agent_wait_reenters_discovery_after_an_empty_answer_without_tool_dispatch() {
     let harness = ApprovalHarness::setup("mcp-auth-wait");
     let runtime = Arc::new(authorization_runtime());
@@ -1029,40 +1011,6 @@ async fn agent_wait_reenters_discovery_after_an_empty_answer_without_tool_dispat
             .all(|event| { event["action"] == "wait" && event["source"] == "node_parameter" })
     );
     assert_eq!(harness.operation_started_count(&operation_id), 0);
-}
-
-#[tokio::test]
-async fn agent_degrade_omits_unavailable_server_tools_from_the_model_request() {
-    let harness = ApprovalHarness::setup("mcp-auth-degrade");
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let mut runtime = authorization_runtime();
-    runtime.provider = Arc::new(CapturedFinalProvider(captured.clone()));
-    let runtime = Arc::new(runtime);
-    let mut node = node();
-    node.params
-        .insert("on_authorization_required".into(), "degrade".into());
-    let mut run = run(&harness, BTreeMap::new());
-    run.contract.manifest.llm = Some(
-        serde_json::from_value(json!({
-            "model": {"provider": "fake", "model": "test"},
-            "max_tokens": 1000
-        }))
-        .unwrap(),
-    );
-    let journal = journal(&harness);
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let mut ctx = context(&run, &journal, &mut vars, &runtime);
-    let result = agent_step(&runtime).execute(&mut ctx, &node).await;
-
-    assert!(matches!(
-        result,
-        Ok(StepOutcome::Success { output: Some(value), .. }) if value == json!({"ok": true})
-    ));
-    assert_eq!(*captured.lock().unwrap(), vec![Vec::<String>::new()]);
-    let events = authorization_events(&harness);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["action"], "degrade");
-    assert_eq!(events[0]["source"], "node_parameter");
 }
 
 #[tokio::test]
@@ -1579,11 +1527,7 @@ async fn verified_mcp_sidecar_executes_original_bytes_and_redacted_success_resen
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
         // One turn, deliberately no next model turn. The tool must complete first.
         let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
-        assert!(
-            matches!(result, Err(StepError::AgentIterationsExhausted { ref message, resource: "iterations", used: 1, allowed: 1, validation: None, .. }) if message.contains("max_iterations")),
-            "unexpected error: {:?}",
-            result.err()
-        );
+        assert_iterations_exhausted(result);
         assert_eq!(mock.hits(), vec![call.args.clone()]);
         assert_eq!(
             journal.state().operation_records[&operation_id].status,
@@ -1606,11 +1550,7 @@ async fn verified_mcp_sidecar_executes_original_bytes_and_redacted_success_resen
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
     let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
-    assert!(
-        matches!(result, Err(StepError::AgentIterationsExhausted { ref message, resource: "iterations", used: 1, allowed: 1, validation: None, .. }) if message.contains("max_iterations")),
-        "unexpected error: {:?}",
-        result.err()
-    );
+    assert_iterations_exhausted(result);
     assert_eq!(mock.hits(), vec![call.args]);
     assert_eq!(harness.operation_started_count(&operation_id), 1);
     assert!(
@@ -1774,11 +1714,7 @@ async fn redacted_clean_retry_preserves_record_and_verified_original_can_retry()
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
     let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
-    assert!(
-        matches!(result, Err(StepError::AgentIterationsExhausted { ref message, resource: "iterations", used: 1, allowed: 1, validation: None, .. }) if message.contains("max_iterations")),
-        "unexpected error: {:?}",
-        result.err()
-    );
+    assert_iterations_exhausted(result);
     assert_eq!(mock.hits(), vec![call.args]);
     assert_eq!(harness.operation_started_count(&operation_id), 2);
     assert_eq!(
@@ -2258,16 +2194,10 @@ for line in sys.stdin:
 "#;
 
     fn stdio_runtime(command: Vec<String>) -> llm::LlmRuntime {
-        let mut runtime = test_runtime();
-        runtime.mcp = mcp::McpRuntime::from_specs(vec![
-            serde_json::from_value(json!({
-                "id": "local", "transport": "stdio", "lifecycle": "initialize",
-                "command": command, "auth": "none", "timeout_seconds": 3,
-            }))
-            .unwrap(),
-        ])
-        .unwrap();
-        runtime
+        runtime_with_mcp(json!({
+            "id": "local", "transport": "stdio", "lifecycle": "initialize",
+            "command": command, "auth": "none", "timeout_seconds": 3,
+        }))
     }
 
     fn agent_node(include_ask: bool) -> NodeDef {
@@ -3296,13 +3226,10 @@ async fn mcp_agent_tools_are_contract_scoped_not_task_intent_scoped() {
 }
 
 #[tokio::test]
-async fn agent_session_bound_task_fails_before_question_or_replay() {
-    agent_session_bound_task(false).await;
-}
-
-#[tokio::test]
-async fn agent_session_bound_task_polls_through_empty_input() {
-    agent_session_bound_task(true).await;
+async fn agent_session_bound_task_never_asks_and_polls_empty_input_to_completion() {
+    for empty_input in [false, true] {
+        agent_session_bound_task(empty_input).await;
+    }
 }
 
 async fn agent_session_bound_task(empty_input: bool) {
@@ -3406,31 +3333,66 @@ fn assert_no_agent_oauth_disclosure(message: &str, debug: &str) {
 }
 
 #[tokio::test]
-async fn agent_oauth_refresh_rejections_flow_through_discovery_policy() {
+async fn agent_discovery_authorization_flows_through_policy_and_sanitizes_oauth_failures() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Expected {
+        Fail,
+        Wait,
+        Degrade,
+        Transient,
+    }
+
     // `reactive` starts with a valid token so discovery reaches the server and
     // is answered with a 401; otherwise the token is already expired and the
-    // refresh rejection happens first. Both must follow the same policy.
-    for (reactive, configured, expected, source) in [
-        (false, None, "fail", "agent_default"),
-        (false, Some("wait"), "wait", "node_parameter"),
-        (false, Some("degrade"), "degrade", "node_parameter"),
-        (true, None, "fail", "agent_default"),
-        (true, Some("wait"), "wait", "node_parameter"),
-        (true, Some("degrade"), "degrade", "node_parameter"),
+    // refresh rejection happens first. Both must follow the same policy. The
+    // session-less rows exercise the agent defaults before any OAuth state
+    // exists, and the transient row keeps a failing token endpoint generic.
+    for (session, reactive, configured, expected) in [
+        (false, false, None, Expected::Fail),
+        (false, false, Some("degrade"), Expected::Degrade),
+        (true, false, None, Expected::Fail),
+        (true, false, Some("wait"), Expected::Wait),
+        (true, false, Some("degrade"), Expected::Degrade),
+        (true, true, None, Expected::Fail),
+        (true, true, Some("wait"), Expected::Wait),
+        (true, true, Some("degrade"), Expected::Degrade),
+        (true, false, None, Expected::Transient),
     ] {
-        let fixture = OAuthFixture::start(
-            "mock",
-            if reactive { 3600 } else { 0 },
-            OAuthRefresh::InvalidGrant,
-        )
-        .await;
-        fixture.login().await;
+        let fixture = if session {
+            Some(
+                OAuthFixture::start(
+                    "mock",
+                    if reactive { 3600 } else { 0 },
+                    if expected == Expected::Transient {
+                        OAuthRefresh::Transient
+                    } else {
+                        OAuthRefresh::InvalidGrant
+                    },
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        if let Some(fixture) = &fixture {
+            fixture.login().await;
+        }
         let harness = ApprovalHarness::setup("mcp-auth-oauth");
         let captured = Arc::new(Mutex::new(Vec::new()));
-        let provider: Option<Arc<dyn llm::LlmProvider>> = (expected == "degrade").then(|| {
-            Arc::new(CapturedFinalProvider(captured.clone())) as Arc<dyn llm::LlmProvider>
-        });
-        let runtime = real_oauth_agent_runtime(&fixture.mcp, provider);
+        let provider: Option<Arc<dyn llm::LlmProvider>> =
+            (expected == Expected::Degrade).then(|| {
+                Arc::new(CapturedFinalProvider(captured.clone())) as Arc<dyn llm::LlmProvider>
+            });
+        let runtime = match &fixture {
+            Some(fixture) => real_oauth_agent_runtime(&fixture.mcp, provider),
+            None => {
+                let mut runtime = authorization_runtime();
+                if let Some(provider) = provider {
+                    runtime.provider = provider;
+                }
+                Arc::new(runtime)
+            }
+        };
         let mut agent_node = node();
         if let Some(action) = configured {
             agent_node
@@ -3439,7 +3401,7 @@ async fn agent_oauth_refresh_rejections_flow_through_discovery_policy() {
         }
         let operation_id = engine::operation_id_for(&harness.run_id, &agent_node.id, "call-1");
         let mut initial_run = run(&harness, BTreeMap::new());
-        if expected == "degrade" {
+        if expected == Expected::Degrade {
             initial_run.contract.manifest.llm = Some(
                 serde_json::from_value(json!({
                     "model": {"provider": "fake", "model": "test"},
@@ -3463,91 +3425,90 @@ async fn agent_oauth_refresh_rejections_flow_through_discovery_policy() {
             )
         });
         match expected {
-            "fail" => assert!(
+            Expected::Fail => assert!(
                 matches!(
-                    result,
-                    Err(StepError::McpAuthorizationRequired { ref server, .. })
+                    &result,
+                    Err(StepError::McpAuthorizationRequired { server, .. })
                         if server == "mock"
                 ),
                 "{result:?}"
             ),
-            "wait" => match &result {
+            Expected::Wait => match &result {
                 Ok(StepOutcome::NeedsUser { question, .. }) => {
                     assert!(question.fields.is_empty());
                 }
                 other => panic!("expected an authorization prerequisite form: {other:?}"),
             },
-            "degrade" => {
+            Expected::Degrade => {
                 assert!(
                     matches!(
-                        result,
-                        Ok(StepOutcome::Success { output: Some(ref value), .. })
+                        &result,
+                        Ok(StepOutcome::Success { output: Some(value), .. })
                             if value == &json!({"ok": true})
                     ),
                     "{result:?}"
                 );
                 assert_eq!(*captured.lock().unwrap(), vec![Vec::<String>::new()]);
             }
-            _ => unreachable!(),
+            Expected::Transient => {
+                let error = result
+                    .as_ref()
+                    .expect_err("a failing token endpoint must fail discovery");
+                assert!(
+                    !matches!(error, StepError::McpAuthorizationRequired { .. }),
+                    "{error:?}"
+                );
+                assert!(
+                    error.to_string().contains("MCP server discovery failed"),
+                    "{error:?}"
+                );
+                assert!(
+                    error.to_string().contains("MCP authorization failed"),
+                    "{error:?}"
+                );
+            }
         }
         let events = authorization_events(&harness);
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0]["server"], "mock");
-        assert_eq!(events[0]["phase"], "discovery");
-        assert_eq!(events[0]["action"], expected);
-        assert_eq!(events[0]["source"], source);
-        assert_eq!(harness.operation_started_count(&operation_id), 0);
-        if reactive {
-            assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+        if expected == Expected::Transient {
+            assert!(events.is_empty());
         } else {
-            assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
-        }
-        assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
-        if let Err(error) = &result {
-            let message = error.to_string();
+            let action = match expected {
+                Expected::Fail => "fail",
+                Expected::Wait => "wait",
+                Expected::Degrade => "degrade",
+                Expected::Transient => unreachable!(),
+            };
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0]["server"], "mock");
+            assert_eq!(events[0]["phase"], "discovery");
+            assert_eq!(events[0]["action"], action);
             assert_eq!(
-                message, "step `agent` requires MCP authorization for `mock`",
-                "{error:?}"
+                events[0]["source"],
+                if configured.is_some() {
+                    "node_parameter"
+                } else {
+                    "agent_default"
+                }
             );
-            assert_no_agent_oauth_disclosure(&message, &format!("{error:?}"));
+        }
+        assert_eq!(harness.operation_started_count(&operation_id), 0);
+        if let Some(fixture) = &fixture {
+            if reactive {
+                assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+            } else {
+                assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
+            }
+            assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
+        }
+        if let Err(error) = &result {
+            if expected == Expected::Fail {
+                let message = error.to_string();
+                assert_eq!(
+                    message, "step `agent` requires MCP authorization for `mock`",
+                    "{error:?}"
+                );
+            }
+            assert_no_agent_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
         }
     }
-}
-
-#[tokio::test]
-async fn agent_oauth_transient_refresh_failure_stays_generic_without_dispatch() {
-    let fixture = OAuthFixture::start("mock", 0, OAuthRefresh::Transient).await;
-    fixture.login().await;
-    let harness = ApprovalHarness::setup("mcp-auth-oauth-transient");
-    let runtime = real_oauth_agent_runtime(&fixture.mcp, None);
-    let agent_node = node();
-    let operation_id = engine::operation_id_for(&harness.run_id, &agent_node.id, "call-1");
-    let initial_run = run(&harness, BTreeMap::new());
-    let journal = journal(&harness);
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let mut ctx = context(&initial_run, &journal, &mut vars, &runtime);
-    let error = tokio::time::timeout(
-        Duration::from_secs(15),
-        agent_step(&runtime).execute(&mut ctx, &agent_node),
-    )
-    .await
-    .expect("transient OAuth discovery must finish before the watchdog")
-    .expect_err("a failing token endpoint must fail discovery");
-    assert!(
-        !matches!(error, StepError::McpAuthorizationRequired { .. }),
-        "{error:?}"
-    );
-    assert!(
-        error.to_string().contains("MCP server discovery failed"),
-        "{error:?}"
-    );
-    assert!(
-        error.to_string().contains("MCP authorization failed"),
-        "{error:?}"
-    );
-    assert_no_agent_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
-    assert!(authorization_events(&harness).is_empty());
-    assert_eq!(harness.operation_started_count(&operation_id), 0);
-    assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
-    assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
 }
