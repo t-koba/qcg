@@ -18,165 +18,56 @@ mod genai_trace {
     ));
 }
 
-#[test]
-fn trace_command_exports_only_observed_genai_routes() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+fn temp_root(label: &str) -> Utf8PathBuf {
+    Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()
-        .join(format!("runs-trace-genai-{}", uuid::Uuid::now_v7()));
-    let meta = root.join("runs").join(genai_trace::RUN).join("meta");
+        .join(format!("runs-trace-{label}-{}", uuid::Uuid::now_v7()))
+}
+
+fn run_finished(status: &str) -> (&'static str, Value) {
+    ("run_finished", json!({ "status": status, "metrics": {} }))
+}
+
+/// Writes one synthetic run journal: the `run_started` envelope plus `events`.
+fn seed_run(root: &Utf8PathBuf, id: &str, events: &[(&str, Value)]) {
+    let meta = root.join("runs").join(id).join("meta");
     std::fs::create_dir_all(&meta).unwrap();
-    journal_fixture::write_identity(&meta);
-    let records = genai_trace::records();
-    let mut journal = std::fs::File::create(meta.join("journal.jsonl")).unwrap();
-    for record in &records {
-        writeln!(journal, "{record}").unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({
+                "generator": "demo@1.0.0",
+                "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256,
+                "inputs": {},
+                "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock",
+                "retention_days": 10,
+            }),
+        )
+        .unwrap();
+    for (kind, payload) in events {
+        journal.event(kind, payload).unwrap();
     }
     drop(journal);
-    let payload = trace(&root, genai_trace::RUN);
-    std::fs::remove_dir_all(root).unwrap();
-    genai_trace::assert_trace(&payload, &records);
 }
 
-fn seed_run(root: &Utf8PathBuf, id: &str, status: &str) {
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    journal
-        .event("run_finished", json!({ "status": status, "metrics": {} }))
-        .unwrap();
-    drop(journal);
-}
-
-fn seed_unsettled_run(root: &Utf8PathBuf, id: &str) {
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    drop(journal);
-}
-
-fn seed_failed_step_run(root: &Utf8PathBuf, id: &str) {
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "step_finished",
-            json!({
-                "node": "build",
-                "status": "failed",
-                "reason": { "code": "execution_failed", "message": "boom" },
-            }),
-        )
-        .unwrap();
-    journal
-        .event("run_finished", json!({ "status": "failed", "metrics": {} }))
-        .unwrap();
-    drop(journal);
-}
-
-fn seed_operation_attempts_run(root: &Utf8PathBuf, id: &str) {
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    for (index, status) in ["success", "clean", "indeterminate"]
-        .into_iter()
-        .enumerate()
-    {
-        let mut payload = json!({
-            "node": "build",
-            "operation_id": format!("op-{index}"),
-            "status": status,
-        });
-        if status != "success" {
-            payload["reason"] = json!("effect failed");
-        }
-        journal.event("operation_finished", payload).unwrap();
-    }
-    journal
-        .event(
-            "run_finished",
-            json!({ "status": "success", "metrics": {} }),
-        )
-        .unwrap();
-    drop(journal);
-}
-
-fn trace(root: &Utf8PathBuf, id: &str) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
+fn trace_command(root: &Utf8PathBuf, id: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qcg"));
+    command
         .args(["runs", "trace", id, "--runs-dir"])
         .arg(root.join("runs"))
         .env_remove("PROVIDERS")
-        .env("AUTO_GC", "false")
-        .output()
-        .unwrap();
+        .env("AUTO_GC", "false");
+    command
+}
+
+fn trace(root: &Utf8PathBuf, id: &str) -> Value {
+    let output = trace_command(root, id).output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -195,13 +86,8 @@ fn trace_with_collector(root: &Utf8PathBuf, id: &str, status: &str, body: &str) 
         "{status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let mut command = Command::new(env!("CARGO_BIN_EXE_qcg"));
-    command
-        .args(["runs", "trace", id, "--runs-dir"])
-        .arg(root.join("runs"))
-        .args(["--otlp-endpoint", &endpoint])
-        .env_remove("PROVIDERS")
-        .env("AUTO_GC", "false");
+    let mut command = trace_command(root, id);
+    command.args(["--otlp-endpoint", &endpoint]);
     for name in [
         "HTTP_PROXY",
         "http_proxy",
@@ -273,19 +159,21 @@ fn trace_with_collector(root: &Utf8PathBuf, id: &str, status: &str, body: &str) 
     child.wait_with_output().unwrap()
 }
 
-fn spans_named<'a>(payload: &'a Value, name: &str) -> Vec<&'a Value> {
+fn spans(payload: &Value) -> &[Value] {
     payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
         .as_array()
         .unwrap()
+}
+
+fn spans_named<'a>(payload: &'a Value, name: &str) -> Vec<&'a Value> {
+    spans(payload)
         .iter()
         .filter(|span| span["name"] == name)
         .collect()
 }
 
 fn span<'a>(payload: &'a Value, name: &str) -> &'a Value {
-    payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
-        .as_array()
-        .unwrap()
+    spans(payload)
         .iter()
         .find(|span| span["name"] == name)
         .unwrap_or_else(|| panic!("span `{name}` missing from trace"))
@@ -305,58 +193,63 @@ fn span_string_attribute<'a>(payload: &'a Value, name: &str, key: &str) -> Optio
 }
 
 #[test]
-fn failed_run_exports_error_on_root_and_terminal_span() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("runs-trace-failed-{}", uuid::Uuid::now_v7()));
-    let id = "failed-run";
-    seed_run(&root, id, "failed");
-
-    let payload = trace(&root, id);
-    assert_eq!(span_code(&payload, &format!("run {id}")), 2, "root span");
-    assert_eq!(
-        span_code(&payload, "event run_finished"),
-        2,
-        "terminal span"
-    );
-
+fn trace_command_exports_only_observed_genai_routes() {
+    let root = temp_root("genai");
+    let meta = root.join("runs").join(genai_trace::RUN).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    journal_fixture::write_identity(&meta);
+    let records = genai_trace::records();
+    let mut journal = std::fs::File::create(meta.join("journal.jsonl")).unwrap();
+    for record in &records {
+        writeln!(journal, "{record}").unwrap();
+    }
+    drop(journal);
+    let payload = trace(&root, genai_trace::RUN);
     std::fs::remove_dir_all(root).unwrap();
+    genai_trace::assert_trace(&payload, &records);
 }
 
 #[test]
-fn successful_run_exports_ok_on_root_and_terminal_span() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("runs-trace-success-{}", uuid::Uuid::now_v7()));
-    let id = "success-run";
-    seed_run(&root, id, "success");
+fn run_outcome_exports_on_root_and_terminal_span() {
+    for (status, code, terminal_error) in [
+        ("success", 1_u64, None),
+        ("failed", 2_u64, Some("run_finished")),
+    ] {
+        let root = temp_root("outcome");
+        let id = "outcome-run";
+        seed_run(&root, id, &[run_finished(status)]);
 
-    let payload = trace(&root, id);
-    assert_eq!(span_code(&payload, &format!("run {id}")), 1, "root span");
-    assert_eq!(
-        span_code(&payload, "event run_finished"),
-        1,
-        "terminal span"
-    );
-    assert_eq!(
-        span_string_attribute(&payload, &format!("run {id}"), "error.type"),
-        None
-    );
-    assert_eq!(
-        span_string_attribute(&payload, "event run_finished", "error.type"),
-        None
-    );
+        let payload = trace(&root, id);
+        assert_eq!(
+            span_code(&payload, &format!("run {id}")),
+            code,
+            "{status} root span"
+        );
+        assert_eq!(
+            span_code(&payload, "event run_finished"),
+            code,
+            "{status} terminal span"
+        );
+        assert_eq!(
+            span_string_attribute(&payload, &format!("run {id}"), "error.type"),
+            None,
+            "{status} root span carries no error type"
+        );
+        assert_eq!(
+            span_string_attribute(&payload, "event run_finished", "error.type"),
+            terminal_error,
+            "{status} terminal span error type"
+        );
 
-    std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
 fn unsettled_run_exports_unset_on_root_span() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("runs-trace-unsettled-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("unsettled");
     let id = "unsettled-run";
-    seed_unsettled_run(&root, id);
+    seed_run(&root, id, &[]);
 
     let payload = trace(&root, id);
     assert_eq!(
@@ -370,11 +263,23 @@ fn unsettled_run_exports_unset_on_root_span() {
 
 #[test]
 fn failed_step_exports_error_on_event_and_step_spans() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("runs-trace-step-failed-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("step-failed");
     let id = "step-failed-run";
-    seed_failed_step_run(&root, id);
+    seed_run(
+        &root,
+        id,
+        &[
+            (
+                "step_finished",
+                json!({
+                    "node": "build",
+                    "status": "failed",
+                    "reason": { "code": "execution_failed", "message": "boom" },
+                }),
+            ),
+            run_finished("failed"),
+        ],
+    );
 
     let payload = trace(&root, id);
     assert_eq!(
@@ -393,49 +298,23 @@ fn failed_step_exports_error_on_event_and_step_spans() {
 
 #[test]
 fn failed_hook_exports_error_on_its_step_span() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("runs-trace-hook-failed-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("hook-failed");
     let id = "hook-failed-run";
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "step_started",
-            json!({ "node": "notify", "type": "hook", "attempt": 1 }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "hook_failed",
-            json!({ "hook": "notify", "policy": "warn", "error": "boom" }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "run_finished",
-            json!({ "status": "success", "metrics": {} }),
-        )
-        .unwrap();
-    drop(journal);
+    seed_run(
+        &root,
+        id,
+        &[
+            (
+                "step_started",
+                json!({ "node": "notify", "type": "hook", "attempt": 1 }),
+            ),
+            (
+                "hook_failed",
+                json!({ "hook": "notify", "policy": "warn", "error": "boom" }),
+            ),
+            run_finished("success"),
+        ],
+    );
 
     let payload = trace(&root, id);
     assert_eq!(
@@ -450,52 +329,23 @@ fn failed_hook_exports_error_on_its_step_span() {
 
 #[test]
 fn llm_validation_failure_exports_error_on_event_and_step_spans() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!(
-            "runs-trace-validation-failed-{}",
-            uuid::Uuid::now_v7()
-        ));
+    let root = temp_root("validation-failed");
     let id = "validation-failed-run";
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "step_started",
-            json!({ "node": "build", "type": "llm", "attempt": 1 }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "llm_validation_failed",
-            json!({ "node": "build", "attempt": 1, "message": "bad output" }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "run_finished",
-            json!({ "status": "success", "metrics": {} }),
-        )
-        .unwrap();
-    drop(journal);
+    seed_run(
+        &root,
+        id,
+        &[
+            (
+                "step_started",
+                json!({ "node": "build", "type": "llm", "attempt": 1 }),
+            ),
+            (
+                "llm_validation_failed",
+                json!({ "node": "build", "attempt": 1, "message": "bad output" }),
+            ),
+            run_finished("success"),
+        ],
+    );
 
     let payload = trace(&root, id);
     assert_eq!(
@@ -515,52 +365,23 @@ fn llm_validation_failure_exports_error_on_event_and_step_spans() {
 
 #[test]
 fn recovered_step_uses_its_last_outcome_for_the_step_span() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!(
-            "runs-trace-step-recovered-{}",
-            uuid::Uuid::now_v7()
-        ));
+    let root = temp_root("step-recovered");
     let id = "step-recovered-run";
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "step_finished",
-            json!({ "node": "build", "status": "failed" }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "step_finished",
-            json!({ "node": "build", "status": "success" }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "run_finished",
-            json!({ "status": "success", "metrics": {} }),
-        )
-        .unwrap();
-    drop(journal);
+    seed_run(
+        &root,
+        id,
+        &[
+            (
+                "step_finished",
+                json!({ "node": "build", "status": "failed" }),
+            ),
+            (
+                "step_finished",
+                json!({ "node": "build", "status": "success" }),
+            ),
+            run_finished("success"),
+        ],
+    );
 
     let payload = trace(&root, id);
     assert_eq!(
@@ -574,46 +395,19 @@ fn recovered_step_uses_its_last_outcome_for_the_step_span() {
 
 #[test]
 fn audit_degraded_exports_error_without_affecting_run_status() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!(
-            "runs-trace-audit-degraded-{}",
-            uuid::Uuid::now_v7()
-        ));
+    let root = temp_root("audit-degraded");
     let id = "audit-degraded-run";
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "audit_degraded",
-            json!({ "reason": "write_failure", "record": "llm_delta" }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "run_finished",
-            json!({ "status": "success", "metrics": {} }),
-        )
-        .unwrap();
-    drop(journal);
+    seed_run(
+        &root,
+        id,
+        &[
+            (
+                "audit_degraded",
+                json!({ "reason": "write_failure", "record": "llm_delta" }),
+            ),
+            run_finished("success"),
+        ],
+    );
 
     let payload = trace(&root, id);
     assert_eq!(
@@ -632,52 +426,25 @@ fn audit_degraded_exports_error_without_affecting_run_status() {
 
 #[test]
 fn llm_cost_unresolved_exports_error_without_affecting_run_status() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!(
-            "runs-trace-llm-cost-unresolved-{}",
-            uuid::Uuid::now_v7()
-        ));
+    let root = temp_root("llm-cost-unresolved");
     let id = "llm-cost-unresolved-run";
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "llm_cost_unresolved",
-            json!({
-                "node": "build",
-                "provider": "openai",
-                "model": "gpt-x",
-                "tokens": { "input": 10, "output": 5, "cached_input": 0 },
-                "liability": "actual_cost_unrepresentable",
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
-            "run_finished",
-            json!({ "status": "success", "metrics": {} }),
-        )
-        .unwrap();
-    drop(journal);
+    seed_run(
+        &root,
+        id,
+        &[
+            (
+                "llm_cost_unresolved",
+                json!({
+                    "node": "build",
+                    "provider": "openai",
+                    "model": "gpt-x",
+                    "tokens": { "input": 10, "output": 5, "cached_input": 0 },
+                    "liability": "actual_cost_unrepresentable",
+                }),
+            ),
+            run_finished("success"),
+        ],
+    );
 
     let payload = trace(&root, id);
     assert_eq!(
@@ -698,35 +465,12 @@ fn llm_cost_unresolved_exports_error_without_affecting_run_status() {
 fn elapsed_breach_exports_error_without_terminal_run_span() {
     // The durable marker written when grace delivers a pending interaction:
     // exhaustion facts, no terminal run_finished and no structured reason code.
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!(
-            "runs-trace-elapsed-breach-{}",
-            uuid::Uuid::now_v7()
-        ));
+    let root = temp_root("elapsed-breach");
     let id = "elapsed-breach-run";
-    let meta = root.join("runs").join(id).join("meta");
-    std::fs::create_dir_all(&meta).unwrap();
-    let journal =
-        engine::JournalWriter::create(&meta.join("journal.jsonl"), id, false, None).unwrap();
-    journal
-        .event(
-            "run_started",
-            json!({
-                "generator": "demo@1.0.0",
-                "generator_path": service::DIRECT_FIXTURE.root,
-                "contract_sha256": service::DIRECT_FIXTURE.sha256,
-                "inputs": {},
-                "resource_hashes": [],
-                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-                "schema_version": api::JOURNAL_SCHEMA_VERSION,
-                "elapsed_budget_mode": "wall_clock",
-                "retention_days": 10,
-            }),
-        )
-        .unwrap();
-    journal
-        .event(
+    seed_run(
+        &root,
+        id,
+        &[(
             "elapsed_exceeded",
             json!({
                 "node": "build",
@@ -734,9 +478,8 @@ fn elapsed_breach_exports_error_without_terminal_run_span() {
                 "exhaustion": {"resource": "elapsed_seconds", "used": 1, "allowed": 1},
                 "during": "interaction",
             }),
-        )
-        .unwrap();
-    drop(journal);
+        )],
+    );
 
     let payload = trace(&root, id);
     assert_eq!(
@@ -760,14 +503,27 @@ fn elapsed_breach_exports_error_without_terminal_run_span() {
 
 #[test]
 fn operation_attempts_map_only_their_own_spans() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!(
-            "runs-trace-operation-attempts-{}",
-            uuid::Uuid::now_v7()
-        ));
+    let root = temp_root("operation-attempts");
     let id = "operation-attempts-run";
-    seed_operation_attempts_run(&root, id);
+    seed_run(
+        &root,
+        id,
+        &[
+            (
+                "operation_finished",
+                json!({ "node": "build", "operation_id": "op-0", "status": "success" }),
+            ),
+            (
+                "operation_finished",
+                json!({ "node": "build", "operation_id": "op-1", "status": "clean", "reason": "effect failed" }),
+            ),
+            (
+                "operation_finished",
+                json!({ "node": "build", "operation_id": "op-2", "status": "indeterminate", "reason": "effect failed" }),
+            ),
+            run_finished("success"),
+        ],
+    );
 
     let payload = trace(&root, id);
     let attempts = spans_named(&payload, "event operation_finished");
@@ -802,11 +558,9 @@ fn operation_attempts_map_only_their_own_spans() {
 
 #[test]
 fn otlp_collector_reply_controls_report_and_exit_status() {
-    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-        .unwrap()
-        .join(format!("runs-trace-otlp-result-{}", uuid::Uuid::now_v7()));
+    let root = temp_root("otlp-result");
     let id = "otlp-collector-run";
-    seed_run(&root, id, "success");
+    seed_run(&root, id, &[run_finished("success")]);
     for (status, body, success, expected, forbidden) in [
         (
             "HTTP/1.1 200 OK",
