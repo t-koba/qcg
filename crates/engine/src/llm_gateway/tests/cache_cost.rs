@@ -41,6 +41,68 @@ fn cache_pricing(read: Option<f64>, creation: Option<f64>) -> ModelRef {
     }
 }
 
+fn cost_budget(max_cost_microusd: Option<u64>, require_pricing: bool) -> LlmCostBudget {
+    LlmCostBudget {
+        max_tokens: None,
+        max_cost_microusd,
+        require_pricing,
+    }
+}
+
+fn cache_gateway<'a>(
+    provider: Arc<dyn LlmProvider>,
+    secrets: &'a SecretStore,
+    journal: &'a JournalWriter,
+    budget: LlmCostBudget,
+    pricing: Vec<ModelRef>,
+) -> LlmGateway<'a> {
+    LlmGateway::new(
+        provider,
+        secrets,
+        journal,
+        CancellationToken::new(),
+        budget,
+        pricing,
+    )
+}
+
+/// The gateway shape most cache tests use: the fixed-usage metered
+/// provider with no pricing table of its own.
+fn metered_gateway<'a>(
+    secrets: &'a SecretStore,
+    journal: &'a JournalWriter,
+    budget: LlmCostBudget,
+) -> LlmGateway<'a> {
+    cache_gateway(
+        Arc::new(CacheMeteredProvider),
+        secrets,
+        journal,
+        budget,
+        vec![],
+    )
+}
+
+/// The journal and secret store a cache test asserts against, in a fresh
+/// directory with a unique run id so concurrent runs never share state.
+fn cache_fixture(label: &str) -> (Utf8PathBuf, JournalWriter, SecretStore) {
+    let dir = test_dir(label);
+    let journal = test_journal(&dir, &format!("{label}-{}", uuid::Uuid::now_v7()));
+    (dir, journal, SecretStore::default())
+}
+
+fn cache_request() -> ChatRequest {
+    let mut request = test_request();
+    request.provider = "cache-metered".into();
+    request
+}
+
+fn llm_call_journaled(dir: &Utf8Path) -> bool {
+    std::fs::read_to_string(dir.join("journal.jsonl"))
+        .unwrap()
+        .lines()
+        .any(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["t"] == "llm_call")
+}
+
 #[tokio::test]
 async fn cache_categories_price_once_and_enforce_post_usage_budget() {
     for (read, creation, expected) in [
@@ -51,31 +113,29 @@ async fn cache_categories_price_once_and_enforce_post_usage_budget() {
         (None, Some(0.0), 1_600_030),
     ] {
         for over_budget in [false, true] {
-            let dir = test_dir("cache-budget");
-            let journal = test_journal(&dir, &format!("cache-{}", uuid::Uuid::now_v7()));
-            let secrets = SecretStore::default();
-            let pricing = cache_pricing(read, creation);
-            let gateway = LlmGateway::new(
-                Arc::new(CacheMeteredProvider),
+            let (dir, journal, secrets) = cache_fixture("cache-budget");
+            let gateway = metered_gateway(
                 &secrets,
                 &journal,
-                CancellationToken::new(),
-                LlmCostBudget {
-                    max_tokens: None,
-                    max_cost_microusd: Some(expected - u64::from(over_budget)),
-                    require_pricing: true,
-                },
-                vec![],
+                cost_budget(Some(expected - u64::from(over_budget)), true),
             );
-            let mut request = test_request();
-            request.provider = "cache-metered".into();
             let result = gateway
-                .complete(&test_node(), request, &[pricing], |_| json!({}))
+                .complete(
+                    &test_node(),
+                    cache_request(),
+                    &[cache_pricing(read, creation)],
+                    |_| json!({}),
+                )
                 .await;
             if over_budget {
-                assert!(
-                    matches!(result,Err(StepError::BudgetExceeded {resource:"cost_microusd",used,limit}) if used==expected && limit==expected-1)
-                );
+                assert!(matches!(
+                    result,
+                    Err(StepError::BudgetExceeded {
+                        resource: "cost_microusd",
+                        used,
+                        limit,
+                    }) if used == expected && limit == expected - 1
+                ));
             } else {
                 result.expect("exact budget must pass");
             }
@@ -91,23 +151,9 @@ async fn cache_categories_price_once_and_enforce_post_usage_budget() {
 
 #[tokio::test]
 async fn admission_uses_resolved_route_and_highest_cache_input_rate() {
-    let dir = test_dir("cache-admission");
-    let journal = test_journal(&dir, &format!("cache-admission-{}", uuid::Uuid::now_v7()));
-    let secrets = SecretStore::default();
-    let gateway = LlmGateway::new(
-        Arc::new(CacheMeteredProvider),
-        &secrets,
-        &journal,
-        CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: Some(0),
-            require_pricing: true,
-        },
-        vec![],
-    );
-    let mut request = test_request();
-    request.provider = "cache-metered".into();
+    let (dir, journal, secrets) = cache_fixture("cache-admission");
+    let gateway = metered_gateway(&secrets, &journal, cost_budget(Some(0), true));
+    let request = cache_request();
     let input_est = (serde_json::to_vec(&request).unwrap().len() as u64).div_ceil(4);
     let ordinary_rate_estimate =
         (input_est as f64 * 2.0 + u64::from(request.max_tokens) as f64 * 3.0).ceil() as u64;
@@ -134,19 +180,12 @@ async fn admission_uses_resolved_route_and_highest_cache_input_rate() {
 
 #[test]
 fn cache_cost_validates_counts_and_does_not_mix_pricing_rows() {
-    let dir = test_dir("cache-pricing");
-    let journal = test_journal(&dir, "cache-pricing");
-    let secrets = SecretStore::default();
-    let gateway = LlmGateway::new(
+    let (dir, journal, secrets) = cache_fixture("cache-pricing");
+    let gateway = cache_gateway(
         Arc::new(CacheMeteredProvider),
         &secrets,
         &journal,
-        CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: true,
-        },
+        cost_budget(None, true),
         vec![cache_pricing(Some(0.0), Some(0.0))],
     );
     let usage = TokenUsage {
@@ -193,18 +232,7 @@ fn cache_cost_validates_counts_and_does_not_mix_pricing_rows() {
     }
     let mut incomplete = cache_pricing(Some(0.0), Some(0.0));
     incomplete.output_cost_per_million_usd = None;
-    let no_defaults = LlmGateway::new(
-        Arc::new(CacheMeteredProvider),
-        &secrets,
-        &journal,
-        CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: true,
-        },
-        vec![],
-    );
+    let no_defaults = metered_gateway(&secrets, &journal, cost_budget(None, true));
     assert!(
         no_defaults
             .cost_microusd(
@@ -242,21 +270,8 @@ fn cache_cost_validates_counts_and_does_not_mix_pricing_rows() {
 
 #[test]
 fn unrepresentable_model_and_search_costs_fail_closed() {
-    let dir = test_dir("unrepresentable-cost");
-    let journal = test_journal(&dir, &format!("unrepresentable-{}", uuid::Uuid::now_v7()));
-    let secrets = SecretStore::default();
-    let gateway = LlmGateway::new(
-        Arc::new(CacheMeteredProvider),
-        &secrets,
-        &journal,
-        CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: None,
-            require_pricing: true,
-        },
-        vec![],
-    );
+    let (dir, journal, secrets) = cache_fixture("unrepresentable-cost");
+    let gateway = metered_gateway(&secrets, &journal, cost_budget(None, true));
     let mut model_price = cache_pricing(Some(0.0), Some(0.0));
     model_price.input_cost_per_million_usd = Some(f64::MAX);
     model_price.output_cost_per_million_usd = Some(0.0);
@@ -306,40 +321,24 @@ fn unrepresentable_model_and_search_costs_fail_closed() {
 
 #[tokio::test]
 async fn unrepresentable_cost_estimate_refuses_dispatch() {
-    let dir = test_dir("unrepresentable-estimate");
-    let journal = test_journal(
-        &dir,
-        &format!("unrepresentable-estimate-{}", uuid::Uuid::now_v7()),
-    );
-    let secrets = SecretStore::default();
-    let provider = Arc::new(CountingCacheProvider {
-        calls: Default::default(),
-        usage: TokenUsage::default(),
-    });
-    let gateway = LlmGateway::new(
+    let (dir, journal, secrets) = cache_fixture("unrepresentable-estimate");
+    let provider = counting(TokenUsage::default());
+    let gateway = cache_gateway(
         provider.clone(),
         &secrets,
         &journal,
-        CancellationToken::new(),
-        LlmCostBudget {
-            max_tokens: None,
-            max_cost_microusd: Some(u64::MAX),
-            require_pricing: true,
-        },
+        cost_budget(Some(u64::MAX), true),
         vec![],
     );
-    let mut request = test_request();
-    request.provider = "cache-metered".into();
-    request.model = "test".into();
     let mut pricing = cache_pricing(Some(0.0), Some(0.0));
     pricing.input_cost_per_million_usd = Some(f64::MAX);
     pricing.output_cost_per_million_usd = Some(f64::MAX);
     let error = gateway
-        .complete(&test_node(), request, &[pricing], |_| json!({}))
+        .complete(&test_node(), cache_request(), &[pricing], |_| json!({}))
         .await
         .expect_err("a non-representable reservation must fail before spending");
     assert!(error.to_string().contains("not representable in microusd"));
-    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(provider.calls(), 0);
     assert_eq!(journal.state().budget.llm_calls, 0);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -387,6 +386,19 @@ impl LlmProvider for CountingCacheProvider {
     }
 }
 
+fn counting(usage: TokenUsage) -> Arc<CountingCacheProvider> {
+    Arc::new(CountingCacheProvider {
+        calls: Default::default(),
+        usage,
+    })
+}
+
+impl CountingCacheProvider {
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 fn unrepresentable_usage() -> TokenUsage {
     TokenUsage {
         input: 3_000_000_000,
@@ -401,22 +413,6 @@ fn liability_pricing() -> ModelRef {
     pricing
 }
 
-fn no_budget() -> LlmCostBudget {
-    LlmCostBudget {
-        max_tokens: None,
-        max_cost_microusd: None,
-        require_pricing: false,
-    }
-}
-
-fn wide_budget() -> LlmCostBudget {
-    LlmCostBudget {
-        max_tokens: None,
-        max_cost_microusd: Some(u64::MAX),
-        require_pricing: false,
-    }
-}
-
 #[tokio::test]
 async fn unrepresentable_chat_charge_is_durable_and_blocks_after_reopen() {
     let dir = test_dir("unrepresentable-chat-actual");
@@ -424,20 +420,15 @@ async fn unrepresentable_chat_charge_is_durable_and_blocks_after_reopen() {
     let journal_path = dir.join("journal.jsonl");
     let journal = JournalWriter::create(&journal_path, &run_id, false, None).unwrap();
     let secrets = SecretStore::default();
-    let provider = Arc::new(CountingCacheProvider {
-        calls: Default::default(),
-        usage: unrepresentable_usage(),
-    });
-    let gateway = LlmGateway::new(
+    let provider = counting(unrepresentable_usage());
+    let gateway = cache_gateway(
         provider.clone(),
         &secrets,
         &journal,
-        CancellationToken::new(),
-        wide_budget(),
+        cost_budget(Some(u64::MAX), false),
         vec![],
     );
-    let mut request = test_request();
-    request.provider = "cache-metered".into();
+    let request = cache_request();
     let error = gateway
         .complete(
             &test_node(),
@@ -448,7 +439,7 @@ async fn unrepresentable_chat_charge_is_durable_and_blocks_after_reopen() {
         .await
         .expect_err("billed but unrepresentable actual cost must fail");
     assert!(error.to_string().contains("not representable in microusd"));
-    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(provider.calls(), 1);
     assert!(journal.state().budget.unresolved_llm_cost);
     assert_eq!(journal.state().budget.llm_calls, 1);
     assert_eq!(journal.state().budget.tokens_input, 3_000_000_000);
@@ -478,16 +469,12 @@ async fn unrepresentable_chat_charge_is_durable_and_blocks_after_reopen() {
     let replay = JournalWriter::create(&journal_path, &run_id, false, None).unwrap();
     assert!(replay.state().budget.unresolved_llm_cost);
     assert_eq!(replay.state().budget.tokens_input, 3_000_000_000);
-    let retry_provider = Arc::new(CountingCacheProvider {
-        calls: Default::default(),
-        usage: TokenUsage::default(),
-    });
-    let retry = LlmGateway::new(
+    let retry_provider = counting(TokenUsage::default());
+    let retry = cache_gateway(
         retry_provider.clone(),
         &secrets,
         &replay,
-        CancellationToken::new(),
-        wide_budget(),
+        cost_budget(Some(u64::MAX), false),
         vec![],
     );
     let refused = retry
@@ -499,12 +486,7 @@ async fn unrepresentable_chat_charge_is_durable_and_blocks_after_reopen() {
             .to_string()
             .contains("unresolved LLM cost liability")
     );
-    assert_eq!(
-        retry_provider
-            .calls
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
+    assert_eq!(retry_provider.calls(), 0);
 }
 
 #[tokio::test]
@@ -514,16 +496,12 @@ async fn unrepresentable_decision_charge_is_recorded_and_restores_unknown_budget
     let journal_path = dir.join("journal.jsonl");
     let journal = JournalWriter::create(&journal_path, &run_id, false, None).unwrap();
     let secrets = SecretStore::default();
-    let provider = Arc::new(CountingCacheProvider {
-        calls: Default::default(),
-        usage: unrepresentable_usage(),
-    });
-    let gateway = LlmGateway::new(
+    let provider = counting(unrepresentable_usage());
+    let gateway = cache_gateway(
         provider.clone(),
         &secrets,
         &journal,
-        CancellationToken::new(),
-        wide_budget(),
+        cost_budget(Some(u64::MAX), false),
         vec![],
     );
     let request = serde_json::from_value(json!({
@@ -538,7 +516,7 @@ async fn unrepresentable_decision_charge_is_recorded_and_restores_unknown_budget
         .await
         .expect_err("billed decision with unrepresentable charge must fail");
     assert!(error.to_string().contains("not representable in microusd"));
-    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(provider.calls(), 1);
     assert!(journal.state().budget.unresolved_llm_cost);
     assert_eq!(journal.state().budget.llm_calls, 1);
     assert_eq!(journal.state().budget.tokens_input, 3_000_000_000);
@@ -569,20 +547,15 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
     )
     .unwrap();
     let secrets = SecretStore::default();
-    let provider = Arc::new(CountingCacheProvider {
-        calls: Default::default(),
-        usage: unrepresentable_usage(),
-    });
-    let gateway = LlmGateway::new(
+    let provider = counting(unrepresentable_usage());
+    let gateway = cache_gateway(
         provider.clone(),
         &secrets,
         &journal,
-        CancellationToken::new(),
-        no_budget(),
+        cost_budget(None, false),
         vec![],
     );
-    let mut request = test_request();
-    request.provider = "cache-metered".into();
+    let request = cache_request();
     let error = gateway
         .complete(
             &test_node(),
@@ -598,7 +571,7 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
             .contains("unable to durably record unknown-cost liability")
     );
     assert!(!journal.state().budget.unresolved_llm_cost);
-    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(provider.calls(), 1);
     assert!(
         journal
             .llm_reservations
@@ -622,7 +595,7 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
                 .contains("unresolved LLM cost liability")
         );
     }
-    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(provider.calls(), 1);
     assert!(
         journal
             .llm_reservations
@@ -641,12 +614,11 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
         )
         .unwrap();
 
-    let terminal_gateway = LlmGateway::new(
+    let terminal_gateway = cache_gateway(
         provider.clone(),
         &secrets,
         &terminal,
-        CancellationToken::new(),
-        no_budget(),
+        cost_budget(None, false),
         vec![],
     );
     let terminal_error = terminal_gateway
@@ -654,7 +626,7 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
         .await
         .expect_err("terminal journals must not dispatch further work");
     assert!(terminal_error.to_string().contains("run is terminal"));
-    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(provider.calls(), 1);
 }
 
 fn tier_without_base_input_pricing() -> ModelRef {
@@ -685,16 +657,11 @@ async fn required_cache_pricing_is_checked_per_row_before_dispatch() {
             (false, None),
             (false, Some(10_000_000)),
         ] {
-            let dir = test_dir("unpriced-cache-admission");
-            let journal = test_journal(&dir, &format!("cache-{}", uuid::Uuid::now_v7()));
-            let secrets = SecretStore::default();
-            let provider = Arc::new(CountingCacheProvider {
-                calls: Default::default(),
-                usage: TokenUsage {
-                    input: 100,
-                    output: 10,
-                    ..Default::default()
-                },
+            let (dir, journal, secrets) = cache_fixture("unpriced-cache-admission");
+            let provider = counting(TokenUsage {
+                input: 100,
+                output: 10,
+                ..Default::default()
             });
             let mut route = tier_without_base_input_pricing();
             route.cache_read_input_cost_per_million_usd = read;
@@ -703,22 +670,15 @@ async fn required_cache_pricing_is_checked_per_row_before_dispatch() {
                 route.cost_tiers[0].cache_read_input_cost_per_million_usd = Some(0.5);
                 route.cost_tiers[0].cache_creation_input_cost_per_million_usd = Some(4.0);
             }
-            let gateway = LlmGateway::new(
+            let gateway = cache_gateway(
                 provider.clone(),
                 &secrets,
                 &journal,
-                CancellationToken::new(),
-                LlmCostBudget {
-                    max_tokens: None,
-                    max_cost_microusd: cap,
-                    require_pricing,
-                },
+                cost_budget(cap, require_pricing),
                 vec![],
             );
-            let mut request = test_request();
-            request.provider = "cache-metered".into();
             let result = gateway
-                .complete(&test_node(), request, &[route], |_| json!({}))
+                .complete(&test_node(), cache_request(), &[route], |_| json!({}))
                 .await;
             // A cost cap fails closed on any incomplete selectable row even
             // with optional pricing. The base row here names no ordinary
@@ -744,18 +704,9 @@ async fn required_cache_pricing_is_checked_per_row_before_dispatch() {
                 result
                     .expect("uncapped optional pricing preserves admission using the tier maximum");
             }
-            assert_eq!(
-                provider.calls.load(std::sync::atomic::Ordering::SeqCst),
-                usize::from(admitted)
-            );
+            assert_eq!(provider.calls(), usize::from(admitted));
             assert_eq!(journal.state().budget.llm_calls, u64::from(admitted));
-            let events = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
-            assert_eq!(
-                events.lines().any(|line| {
-                    serde_json::from_str::<serde_json::Value>(line).unwrap()["t"] == "llm_call"
-                }),
-                admitted
-            );
+            assert_eq!(llm_call_journaled(&dir), admitted);
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -766,36 +717,24 @@ async fn required_cache_pricing_preflights_even_unused_categories_without_a_cost
     for (read, creation) in [(40, 0), (0, 20), (40, 20), (0, 0)] {
         for base_input in [None, Some(2.0)] {
             for require_pricing in [true, false] {
-                let dir = test_dir("unpriced-cache-usage");
-                let journal = test_journal(&dir, &format!("cache-{}", uuid::Uuid::now_v7()));
-                let secrets = SecretStore::default();
-                let provider = Arc::new(CountingCacheProvider {
-                    calls: Default::default(),
-                    usage: TokenUsage {
-                        input: 100,
-                        output: 10,
-                        cached_input: read,
-                        cache_creation_input: creation,
-                        reasoning: 0,
-                        ..Default::default()
-                    },
+                let (dir, journal, secrets) = cache_fixture("unpriced-cache-usage");
+                let provider = counting(TokenUsage {
+                    input: 100,
+                    output: 10,
+                    cached_input: read,
+                    cache_creation_input: creation,
+                    reasoning: 0,
+                    ..Default::default()
                 });
                 let mut route = tier_without_base_input_pricing();
                 route.input_cost_per_million_usd = base_input;
-                let gateway = LlmGateway::new(
+                let gateway = cache_gateway(
                     provider.clone(),
                     &secrets,
                     &journal,
-                    CancellationToken::new(),
-                    LlmCostBudget {
-                        max_tokens: None,
-                        max_cost_microusd: None,
-                        require_pricing,
-                    },
+                    cost_budget(None, require_pricing),
                     vec![],
                 );
-                let mut request = test_request();
-                request.provider = "cache-metered".into();
                 let actual_cost = gateway.cost_microusd(
                     &test_node(),
                     &[route.clone()],
@@ -810,7 +749,7 @@ async fn required_cache_pricing_preflights_even_unused_categories_without_a_cost
                     require_pricing && base_input.is_none() && read + creation > 0
                 );
                 let result = gateway
-                    .complete(&test_node(), request, &[route], |_| json!({}))
+                    .complete(&test_node(), cache_request(), &[route], |_| json!({}))
                     .await;
                 let unpriced_route = require_pricing && base_input.is_none();
                 let budget = journal.state().budget;
@@ -826,13 +765,7 @@ async fn required_cache_pricing_preflights_even_unused_categories_without_a_cost
                         "unpriced usage must not be journaled as free"
                     );
                     assert_eq!(budget.cost_microusd, 0);
-                    let events = std::fs::read_to_string(dir.join("journal.jsonl")).unwrap();
-                    assert!(
-                        !events
-                            .lines()
-                            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-                            .any(|event| event["t"] == "llm_call")
-                    );
+                    assert!(!llm_call_journaled(&dir));
                 } else {
                     result.expect("base-input fallback and optional pricing remain supported");
                     assert_eq!(budget.llm_calls, 1);
@@ -842,10 +775,7 @@ async fn required_cache_pricing_preflights_even_unused_categories_without_a_cost
                         + (read + creation) * if base_input.is_some() { 2 } else { 0 };
                     assert_eq!(budget.cost_microusd, expected);
                 }
-                assert_eq!(
-                    provider.calls.load(std::sync::atomic::Ordering::SeqCst),
-                    usize::from(!unpriced_route)
-                );
+                assert_eq!(provider.calls(), usize::from(!unpriced_route));
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
@@ -856,36 +786,25 @@ async fn required_cache_pricing_preflights_even_unused_categories_without_a_cost
 async fn required_cache_pricing_preflights_fallback_before_dispatch() {
     for require_pricing in [true, false] {
         for cap in [None, Some(10_000_000)] {
-            let dir = test_dir("unpriced-fallback-cache");
-            let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
-            let secrets = SecretStore::default();
-            let provider = Arc::new(CountingCacheProvider {
-                calls: Default::default(),
-                usage: TokenUsage {
-                    input: 100,
-                    output: 10,
-                    cached_input: 40,
-                    cache_creation_input: 20,
-                    reasoning: 0,
-                    ..Default::default()
-                },
+            let (dir, journal, secrets) = cache_fixture("unpriced-fallback-cache");
+            let provider = counting(TokenUsage {
+                input: 100,
+                output: 10,
+                cached_input: 40,
+                cache_creation_input: 20,
+                reasoning: 0,
+                ..Default::default()
             });
-            let gateway = LlmGateway::new(
+            let gateway = cache_gateway(
                 provider.clone(),
                 &secrets,
                 &journal,
-                CancellationToken::new(),
-                LlmCostBudget {
-                    max_tokens: None,
-                    max_cost_microusd: cap,
-                    require_pricing,
-                },
+                cost_budget(cap, require_pricing),
                 vec![],
             );
             let mut primary = cache_pricing(None, None);
             primary.model = "unavailable".into();
-            let mut request = test_request();
-            request.provider = primary.provider.clone();
+            let mut request = cache_request();
             request.model = primary.model.clone();
             let result = gateway
                 .complete(
@@ -905,10 +824,7 @@ async fn required_cache_pricing_preflights_fallback_before_dispatch() {
             } else {
                 result.expect("optional pricing still dispatches the fallback");
             }
-            assert_eq!(
-                provider.calls.load(std::sync::atomic::Ordering::SeqCst),
-                if require_pricing { 1 } else { 2 }
-            );
+            assert_eq!(provider.calls(), if require_pricing { 1 } else { 2 });
             assert_eq!(
                 journal.state().budget.llm_calls,
                 u64::from(!require_pricing)
