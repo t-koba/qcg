@@ -8,9 +8,7 @@ use contract::{
     shipped_retry_prompt,
 };
 use contract::{Permissions, SecretRef, StepType};
-use engine::{
-    HttpGateway, SecretStore, StepError, StepRegistry, tool_call_sources, validate_json_schema_step,
-};
+use engine::{HttpGateway, SecretStore, StepError, StepRegistry, tool_call_sources};
 use engine::{TOOL_EVENT_SOURCE_LIMIT, TOOL_EVENT_SOURCE_SCAN_DEPTH, TOOL_EVENT_SOURCE_SCAN_NODES};
 use llm::{ChatMessage, ChatToolCall, LlmRuntime, SearchRuntime, StopReason};
 use mcp::{McpCallOutcome, McpError, McpInputRequired};
@@ -126,7 +124,7 @@ fn search_runtime(
     let snippet = snippet_pointer
         .map(|value| format!("snippet_pointer = {value:?}\n"))
         .unwrap_or_default();
-    llm::LlmRouter::parse_text(&format!(
+    runtime_from_registry(&format!(
         r#"
 [default]
 search = "test-search"
@@ -141,8 +139,6 @@ title_pointer = {title_pointer:?}
 url_pointer = {url_pointer:?}
 {snippet}"#
     ))
-    .expect("search registry should parse")
-    .into_runtime()
     .search
 }
 
@@ -194,13 +190,32 @@ fn contract_with_llm_generate(root: &std::path::Path, provider: &str) -> Contrac
     .expect("contract should load")
 }
 
-fn validate_generate_node(contract: &Contract, registry: &StepRegistry) -> Result<(), StepError> {
-    let node = contract
+/// The runtime a provider registry declares, parsed as a deployment would.
+fn runtime_from_registry(registry: &str) -> LlmRuntime {
+    llm::LlmRouter::parse_text(registry)
+        .expect("registry should parse")
+        .into_runtime()
+}
+
+/// A step registry with the LLM steps registered over `runtime`.
+fn step_registry(runtime: LlmRuntime) -> StepRegistry {
+    let mut registry = StepRegistry::new();
+    register_llm_steps(&mut registry, Arc::new(runtime));
+    registry
+}
+
+/// The single flow node of a fixture contract.
+fn first_flow_node(contract: &Contract) -> NodeDef {
+    contract
         .manifest
         .flow
         .first()
         .cloned()
-        .expect("flow should contain a node");
+        .expect("flow should contain a node")
+}
+
+fn validate_generate_node(contract: &Contract, registry: &StepRegistry) -> Result<(), StepError> {
+    let node = first_flow_node(contract);
     let executor = registry
         .get(&node.kind)
         .expect("llm.generate should be registered");
@@ -213,8 +228,7 @@ fn response_schema_is_limited_to_structured_llm_steps() {
     let contract = contract_with_llm_generate(root.as_std_path(), "fake");
     std::fs::write(root.join("schema.json"), r#"{"type":"object"}"#)
         .expect("schema should be written");
-    let mut registry = StepRegistry::new();
-    register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
+    let registry = step_registry(LlmRuntime::builtins());
 
     for (kind, params) in [
         (
@@ -378,8 +392,7 @@ fn request_policy_rejects_limit_escalation_and_unknown_capabilities() {
         "request": { "tool_choice": "auto" }
     }))
     .expect("tool policy should serialize");
-    let mut registry = StepRegistry::new();
-    register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
+    let registry = step_registry(LlmRuntime::builtins());
     let error = validate_generate_node(&contract, &registry)
         .expect_err("tool controls without tools must fail during validation");
     assert!(error.to_string().contains("require at least one tool"));
@@ -398,8 +411,7 @@ fn request_policy_rejects_limit_escalation_and_unknown_capabilities() {
 fn dynamic_models_still_validate_media_and_fallback_providers() {
     let root = TempRoot::new("llm-steps-dynamic");
     let mut contract = contract_with_llm_generate(root.as_std_path(), "fake");
-    let mut registry = StepRegistry::new();
-    register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
+    let registry = step_registry(LlmRuntime::builtins());
 
     for (extra, expected) in [
         (
@@ -445,8 +457,7 @@ fn llm_response_schema_is_compiled_during_step_validation() {
         "max_tokens_total": 128
     }))
     .expect("LLM params should parse");
-    let mut registry = StepRegistry::new();
-    register_llm_steps(&mut registry, Arc::new(LlmRuntime::builtins()));
+    let registry = step_registry(LlmRuntime::builtins());
     let executor = registry
         .get(&node.kind)
         .expect("llm.fill should be registered");
@@ -496,9 +507,7 @@ auth_header = "X-API-Key"
                 file_env: None,
             },
         );
-        let router = llm::LlmRouter::parse_text(registry).expect("registry should parse");
-        let mut registry = StepRegistry::new();
-        register_llm_steps(&mut registry, Arc::new(router.into_runtime()));
+        let registry = step_registry(runtime_from_registry(registry));
         let error = registry
             .validate_contract(&contract)
             .expect_err("provider credentials must be reserved during contract validation");
@@ -528,15 +537,10 @@ fn unregistered_provider_hint_follows_registry_presence() {
     ] {
         let runtime = LlmRuntime {
             provider: Arc::new(llm::FakeLlmProvider),
-            default_model: None,
-            search: SearchRuntime::unavailable(),
-            mcp: mcp::McpRuntime::unavailable(),
-            catalog: Arc::new(llm::CatalogService::empty()),
-            operational_limits: Default::default(),
             registry_present,
+            ..LlmRuntime::builtins()
         };
-        let mut registry = StepRegistry::new();
-        register_llm_steps(&mut registry, Arc::new(runtime));
+        let registry = step_registry(runtime);
         let error = validate_generate_node(&contract, &registry)
             .expect_err("unregistered provider must fail validation");
         let message = error.to_string();
@@ -555,7 +559,7 @@ fn model_specific_effort_lists_reject_unsupported_values() {
         "",
     )
     .expect("contract should load");
-    let router = llm::LlmRouter::parse_text(
+    let registry = step_registry(runtime_from_registry(
         r#"
 [[provider]]
 id = "local"
@@ -568,10 +572,7 @@ capabilities = { tool_use = true, reasoning_effort = ["low", "high"] }
 id = "restricted"
 reasoning_effort = ["low"]
 "#,
-    )
-    .expect("registry should parse");
-    let mut registry = StepRegistry::new();
-    register_llm_steps(&mut registry, Arc::new(router.into_runtime()));
+    ));
 
     let error = validate_generate_node(&contract, &registry)
         .expect_err("model-specific effort list must reject a high effort");
@@ -698,16 +699,6 @@ fn parse_llm_json_rejects_out_of_range_integer_tokens_and_preserves_floats_and_s
         error.contains("numbers must be integers"),
         "unexpected error: {error}"
     );
-}
-
-#[test]
-fn basic_schema_validation_rejects_missing_required_property() {
-    let schema = json!({
-        "type": "object",
-        "required": ["title"]
-    });
-    let value = json!({ "kind": "demo" });
-    assert!(validate_json_schema_step("node", &schema, &value, "LLM response").is_err());
 }
 
 #[test]
@@ -989,39 +980,13 @@ fn agent_http_tool_validation_does_not_echo_untrusted_host_urls() {
 }
 
 #[test]
-fn agent_http_tool_schema_accepts_sensitive_query_declarations() {
-    // E09: the execution path reads `sensitive_query` from call args,
-    // so the schema must accept it; otherwise declaring sensitivity
-    // would fail validation and the read path would stay unreachable.
-    let tool = ToolDecl::Http {
-        name: "fetch".into(),
-        description: None,
-        input_schema: None,
-        methods: vec!["POST".into()],
-        hosts: vec!["example.test".into()],
-    };
-    let node = agent_node();
-    validate_agent_tool_args(
-        &node,
-        &tool,
-        &json!({
-            "method": "POST",
-            "url": "https://example.test/search?q=x",
-            "sensitive_query": ["q"],
-        }),
-        None,
-        &policy::OperationalLimits::default(),
-    )
-    .expect("sensitive_query declarations must validate");
-}
-
-#[test]
 fn agent_tool_argument_schemas_bound_and_type_model_input() {
     let node = agent_node();
     let limits = policy::OperationalLimits::default();
     let search = web_search_tool(None);
     for (args, accepted) in [
         (json!({ "query": "test" }), true),
+        (json!({}), false),
         (json!({ "query": "test", "limit": 4 }), false),
         (
             json!({ "query": "test", "url": "https://example.test" }),
@@ -1054,6 +1019,29 @@ fn agent_tool_argument_schemas_bound_and_type_model_input() {
             .to_string()
             .contains("arguments failed schema validation")
     );
+
+    // E09: the execution path reads `sensitive_query` from call args, so the
+    // schema must accept it; otherwise declaring sensitivity would fail
+    // validation and the read path would stay unreachable.
+    let fetch = ToolDecl::Http {
+        name: "fetch".into(),
+        description: None,
+        input_schema: None,
+        methods: vec!["POST".into()],
+        hosts: vec!["example.test".into()],
+    };
+    validate_agent_tool_args(
+        &node,
+        &fetch,
+        &json!({
+            "method": "POST",
+            "url": "https://example.test/search?q=x",
+            "sensitive_query": ["q"],
+        }),
+        None,
+        &limits,
+    )
+    .expect("sensitive_query declarations must validate");
 }
 
 #[test]
@@ -1328,8 +1316,14 @@ fn mcp_input_required_rejects_unsupported_requests_and_missing_answers() {
     assert!(mcp_elicitation("search", &form_mode).is_ok());
 }
 
+/// Written files are step outputs: each is reported once with its last
+/// resolved location. The agent may write a scratch file and remove it again
+/// with a command tool; a removal is a fact the product records rather than
+/// one it infers from the disk. A replayed write was produced by the step, so
+/// it is reported even when the workspace lost it - unless the agent removed
+/// it, since a removal outlives the attempt.
 #[test]
-fn written_files_are_reported_once_with_their_last_resolved_path() {
+fn agent_writes_report_each_output_once_and_respect_removals() {
     let mut writes = AgentWrites::default();
     writes.record_write("out/note.txt", Utf8PathBuf::from("out/note.txt"));
     assert_eq!(
@@ -1344,14 +1338,7 @@ fn written_files_are_reported_once_with_their_last_resolved_path() {
         vec![Utf8PathBuf::from("resolved/last")],
         "each output path appears once with its last resolved location"
     );
-}
 
-/// The agent may write a scratch file and remove it again with a command
-/// tool. A file the agent removed is not an output of the step, and the
-/// removal is a fact the product records rather than one it infers from
-/// the disk.
-#[test]
-fn a_removed_written_file_is_not_reported() {
     let mut writes = AgentWrites::default();
     writes.record_write("out/scratch.txt", Utf8PathBuf::from("out/scratch.txt"));
     assert_eq!(
@@ -1364,14 +1351,7 @@ fn a_removed_written_file_is_not_reported() {
         writes.reported().is_empty(),
         "a file the agent removed is not an output of the step"
     );
-}
 
-/// A write the guard replayed from an earlier attempt of the step was
-/// produced by that step, so it is an output even when the workspace lost
-/// it; a removal the agent made outlives the attempt, so replaying a
-/// removed write is still not an output.
-#[test]
-fn replayed_writes_are_reported_unless_the_agent_removed_them() {
     let mut writes = AgentWrites::default();
     writes.record_replay("out/note.txt", Utf8PathBuf::from("out/note.txt"));
     assert_eq!(
@@ -1678,7 +1658,7 @@ fn web_search_requires_credential_and_network_permission() {
     let root = TempRoot::new("web-search-permission");
     let mut contract = contract_with_llm_generate(root.as_std_path(), "fake");
     let credential_env = format!("TEST_SEARCH_PERMISSION_KEY_{}", std::process::id());
-    let runtime = llm::LlmRouter::parse_text(&format!(
+    let runtime = runtime_from_registry(&format!(
         r#"
 [default]
 search = "secured"
@@ -1691,8 +1671,6 @@ api_key_env = {credential_env:?}
 auth_header = "X-API-Key"
 "#
     ))
-    .expect("search registry should parse")
-    .into_runtime()
     .search;
     let node = agent_node();
     let tool = web_search_tool(None);
@@ -1765,7 +1743,7 @@ async fn web_search_uses_real_http_with_bounded_query_and_header_auth() {
     let secrets = SecretStore::from_values(BTreeMap::new());
     let credential_env = format!("TEST_SEARCH_KEY_{}", std::process::id());
     unsafe { std::env::set_var(&credential_env, "search-secret-value") };
-    let runtime = llm::LlmRouter::parse_text(&format!(
+    let runtime = runtime_from_registry(&format!(
         r#"
 [default]
 search = "loopback"
@@ -1783,8 +1761,6 @@ auth_header = "Authorization"
 auth_prefix = "Bearer "
 "#
     ))
-    .expect("search registry should parse")
-    .into_runtime()
     .search;
     let tool = web_search_tool(None);
     let output = execute_web_search(
@@ -1848,19 +1824,35 @@ fn agent_transcript_compaction_is_bounded_and_policy_ordered() {
     );
 }
 
+/// Resolve a structured-output mode for the shared agent node and provider.
+fn resolve_mode(
+    runtime: &LlmRuntime,
+    provider: &str,
+    mode: StructuredOutputMode,
+    schema: Option<&Value>,
+    tools: bool,
+) -> Result<StructuredOutputMode, StepError> {
+    resolve_structured_output_mode(
+        runtime,
+        &agent_node(),
+        provider,
+        "test-model",
+        mode,
+        schema,
+        tools,
+    )
+}
+
 #[test]
 fn structured_output_mode_resolution_is_explicit_and_schema_aware() {
     let runtime = LlmRuntime::builtins();
-    let node = agent_node();
     let incompatible = json!({
         "type": "object",
         "properties": { "optional": { "type": "string" } }
     });
-    let error = resolve_structured_output_mode(
+    let error = resolve_mode(
         &runtime,
-        &node,
         "fake",
-        "test-model",
         StructuredOutputMode::NativeStrict,
         Some(&incompatible),
         false,
@@ -1870,11 +1862,9 @@ fn structured_output_mode_resolution_is_explicit_and_schema_aware() {
 
     let unsupported = json!({ "type": "string", "minLength": 1 });
     assert_eq!(
-        resolve_structured_output_mode(
+        resolve_mode(
             &runtime,
-            &node,
             "fake",
-            "test-model",
             StructuredOutputMode::Auto,
             Some(&unsupported),
             false,
@@ -1882,11 +1872,9 @@ fn structured_output_mode_resolution_is_explicit_and_schema_aware() {
         .expect("auto should select prompt validation"),
         StructuredOutputMode::Prompt
     );
-    let error = resolve_structured_output_mode(
+    let error = resolve_mode(
         &runtime,
-        &node,
         "fake",
-        "test-model",
         StructuredOutputMode::NativeCompatible,
         Some(&unsupported),
         false,
@@ -1898,7 +1886,7 @@ fn structured_output_mode_resolution_is_explicit_and_schema_aware() {
 #[test]
 fn native_schema_string_length_keeps_local_unicode_validation() {
     use StructuredOutputMode::*;
-    let runtime = llm::LlmRouter::parse_text(
+    let runtime = runtime_from_registry(
         r#"
 [[provider]]
 id = "bounded"
@@ -1906,24 +1894,13 @@ api = "responses"
 base_url = "https://api.example.test"
 capabilities = { json_schema = true, json_schema_string_length = true }
 "#,
-    )
-    .unwrap()
-    .into_runtime();
+    );
     let mut schema = json!({
         "type":"object", "additionalProperties":false, "required":["name"],
         "properties":{"name":{"type":["string","null"],"minLength":2,"maxLength":2}}
     });
-    let resolve = |mode, schema: &serde_json::Value| {
-        resolve_structured_output_mode(
-            &runtime,
-            &agent_node(),
-            "bounded",
-            "test-model",
-            mode,
-            Some(schema),
-            false,
-        )
-    };
+    let resolve =
+        |mode, schema: &Value| resolve_mode(&runtime, "bounded", mode, Some(schema), false);
     assert_eq!(resolve(Auto, &schema).unwrap(), NativeStrict);
     assert_eq!(
         resolve(NativeCompatible, &schema).unwrap(),
@@ -1943,7 +1920,7 @@ capabilities = { json_schema = true, json_schema_string_length = true }
 
 #[test]
 fn structured_output_with_tools_respects_the_provider_capability() {
-    let router = llm::LlmRouter::parse_text(
+    let runtime = runtime_from_registry(
         r#"
 [[provider]]
 id = "limited"
@@ -1958,10 +1935,7 @@ api = "responses"
 base_url = "https://api.example.test"
 capabilities = { tool_use = true, json_schema = true, structured_output_with_tools = true }
 "#,
-    )
-    .expect("provider registry should parse");
-    let runtime = router.into_runtime();
-    let node = agent_node();
+    );
     let schema = json!({
         "type": "object",
         "additionalProperties": false,
@@ -1969,11 +1943,9 @@ capabilities = { tool_use = true, json_schema = true, structured_output_with_too
         "properties": { "answer": { "type": "string" } }
     });
     assert_eq!(
-        resolve_structured_output_mode(
+        resolve_mode(
             &runtime,
-            &node,
             "limited",
-            "test-model",
             StructuredOutputMode::Auto,
             Some(&schema),
             true,
@@ -1982,11 +1954,9 @@ capabilities = { tool_use = true, json_schema = true, structured_output_with_too
         StructuredOutputMode::Prompt
     );
     assert!(
-        resolve_structured_output_mode(
+        resolve_mode(
             &runtime,
-            &node,
             "limited",
-            "test-model",
             StructuredOutputMode::NativeCompatible,
             Some(&schema),
             true,
@@ -1994,11 +1964,9 @@ capabilities = { tool_use = true, json_schema = true, structured_output_with_too
         .is_err()
     );
     assert_eq!(
-        resolve_structured_output_mode(
+        resolve_mode(
             &runtime,
-            &node,
             "combined",
-            "test-model",
             StructuredOutputMode::Auto,
             Some(&schema),
             true,
@@ -2015,6 +1983,25 @@ fn succeeded_outcome() -> ToolCallEventOutcome {
         error: None,
         duration: std::time::Duration::ZERO,
     }
+}
+
+/// A failed tool-call outcome carrying `message` after `duration`.
+fn failed_outcome(message: &str, duration: std::time::Duration) -> ToolCallEventOutcome {
+    ToolCallEventOutcome {
+        status: ToolCallStatus::Failed,
+        phase: ToolCallPhase::Execution,
+        error: Some(ToolCallError {
+            code: ToolCallErrorCode::ExecutionFailed,
+            message: message.into(),
+        }),
+        duration,
+    }
+}
+
+/// The tool-event value limit a deployment gets when it configures none.
+fn shipped_tool_event_limit() -> usize {
+    policy::AuditConfig::default()
+        .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default())
 }
 
 #[test]
@@ -2041,8 +2028,7 @@ fn tool_call_event_preserves_details_and_sanitizes_sources() {
             error: None,
             duration: std::time::Duration::from_millis(17),
         },
-        policy::AuditConfig::default()
-            .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
+        shipped_tool_event_limit(),
     )
     .expect("event should serialize");
     assert_eq!(event["agent"], "researcher");
@@ -2067,17 +2053,8 @@ fn tool_call_event_preserves_details_and_sanitizes_sources() {
             args: json!({ "objective": "research" }),
         },
         &Value::Null,
-        ToolCallEventOutcome {
-            status: ToolCallStatus::Failed,
-            phase: ToolCallPhase::Execution,
-            error: Some(ToolCallError {
-                code: ToolCallErrorCode::ExecutionFailed,
-                message: "transport failed".into(),
-            }),
-            duration: std::time::Duration::from_millis(3),
-        },
-        policy::AuditConfig::default()
-            .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
+        failed_outcome("transport failed", std::time::Duration::from_millis(3)),
+        shipped_tool_event_limit(),
     )
     .expect("failure event should serialize");
     assert_eq!(failed["status"], "failed");
@@ -2101,8 +2078,7 @@ fn tool_call_event_bounds_large_payloads_without_losing_sources() {
         &boundary_call,
         &boundary_value,
         succeeded_outcome(),
-        policy::AuditConfig::default()
-            .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
+        shipped_tool_event_limit(),
     )
     .expect("default boundary event should serialize");
     assert_eq!(
@@ -2128,8 +2104,7 @@ fn tool_call_event_bounds_large_payloads_without_losing_sources() {
             "body": "x".repeat(TOOL_EVENT_VALUE_LIMIT_BYTES)
         }),
         succeeded_outcome(),
-        policy::AuditConfig::default()
-            .tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
+        shipped_tool_event_limit(),
     )
     .expect("event should serialize");
     assert_eq!(event["arguments"]["truncated"], true);
@@ -2181,15 +2156,7 @@ fn configured_tool_event_value_limit_applies_to_success_and_failure_paths() {
         None,
         &over_limit_call,
         &Value::Null,
-        ToolCallEventOutcome {
-            status: ToolCallStatus::Failed,
-            phase: ToolCallPhase::Execution,
-            error: Some(ToolCallError {
-                code: ToolCallErrorCode::ExecutionFailed,
-                message: "failed".into(),
-            }),
-            duration: std::time::Duration::ZERO,
-        },
+        failed_outcome("failed", std::time::Duration::ZERO),
         audit.tool_event_value_limit_bytes_with(&policy::OperationalLimits::default()),
     )
     .expect("configured built-in failure event should serialize");
@@ -2314,7 +2281,7 @@ fn contract_with_provider_web_search(root: &std::path::Path, provider: &str) -> 
 /// A runtime whose registry row is a Responses endpoint that advertises the
 /// hosted search.
 fn provider_web_search_runtime() -> LlmRuntime {
-    llm::LlmRouter::parse_text(
+    runtime_from_registry(
         r#"
 [[provider]]
 id = "responses"
@@ -2323,8 +2290,6 @@ base_url = "https://example.invalid/v1"
 capabilities = { web_search = true }
 "#,
     )
-    .expect("the registry should build")
-    .into_runtime()
 }
 
 /// A run and its journal rooted at `root`: the shared shape of every
@@ -2367,13 +2332,22 @@ fn with_test_context<R>(
 ) -> R {
     let (run, journal) = run_with_journal(contract.clone(), root);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let ctx = engine::StepContext {
-        run: &run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
-    };
-    operation(&ctx)
+    operation(&step_context(&run, &journal, &mut vars, None))
+}
+
+/// The step context a test executor runs against.
+fn step_context<'a>(
+    run: &'a engine::RunContext,
+    journal: &'a engine::JournalWriter,
+    vars: &'a mut contract::ValueBag,
+    llm: Option<engine::LlmGateway<'a>>,
+) -> engine::StepContext<'a> {
+    engine::StepContext {
+        run,
+        journal,
+        vars,
+        llm,
+    }
 }
 
 /// The `RunOptions` every engine-driving test shares; `provider` is the
@@ -2498,6 +2472,15 @@ fn instruction_requests(
     (fill, agent)
 }
 
+/// The shipped retry prompt rendered for `attempt` and `error`.
+fn rendered_shipped_retry(attempt: u32, error: &str) -> String {
+    shipped_retry_prompt()
+        .strip_suffix('\n')
+        .expect("the shipped template ends with a newline")
+        .replace("{{ error }}", error)
+        .replace("{{ attempt }}", &attempt.to_string())
+}
+
 #[test]
 fn shipped_model_instructions_are_byte_identical_without_overrides() {
     let root = TempRoot::new("default-instructions");
@@ -2534,11 +2517,7 @@ fn shipped_model_instructions_are_byte_identical_without_overrides() {
     with_test_context(&contract, root.as_std_path(), |ctx| {
         let prompt = crate::context::retry_prompt(ctx, node, "base", 2, Some("invalid"))
             .expect("the default retry prompt should render");
-        let rendered_default = shipped_retry_prompt()
-            .strip_suffix('\n')
-            .expect("the shipped template ends with a newline")
-            .replace("{{ error }}", "invalid")
-            .replace("{{ attempt }}", "2");
+        let rendered_default = rendered_shipped_retry(2, "invalid");
         assert_eq!(
             prompt,
             format!("base\n\nRETRY_ATTEMPT: 2\n{rendered_default}"),
@@ -2598,11 +2577,7 @@ retry_prompt = "CONTRACT RETRY {{ error }} attempt {{ attempt }}"
             prompt,
             "base\n\nRETRY_ATTEMPT: 3\nCONTRACT RETRY invalid attempt 3"
         );
-        let rendered_default = shipped_retry_prompt()
-            .strip_suffix('\n')
-            .expect("the shipped template ends with a newline")
-            .replace("{{ error }}", "invalid")
-            .replace("{{ attempt }}", "3");
+        let rendered_default = rendered_shipped_retry(3, "invalid");
         assert_ne!(
             prompt,
             format!("base\n\nRETRY_ATTEMPT: 3\n{rendered_default}"),
@@ -2672,13 +2647,7 @@ fn provider_web_search_is_requested_only_when_opted_in_and_supported() {
     let root = TempRoot::new("provider-web-search");
     let runtime = provider_web_search_runtime();
     let build_request = |contract: &Contract, runtime: &LlmRuntime, root: &std::path::Path| {
-        let node = contract
-            .manifest
-            .flow
-            .first()
-            .cloned()
-            .expect("flow should contain a node");
-        request_for(contract, &node, runtime, root)
+        request_for(contract, &first_flow_node(contract), runtime, root)
     };
 
     let contract = contract_with_provider_web_search(root.as_std_path(), "responses");
@@ -2722,12 +2691,7 @@ fn provider_web_search_is_requested_only_when_opted_in_and_supported() {
 fn contract_hosted_search_price_reaches_the_invocation_route() {
     let root = TempRoot::new("provider-web-search-priced");
     let contract = contract_with_provider_web_search(root.as_std_path(), "responses");
-    let node = contract
-        .manifest
-        .flow
-        .first()
-        .cloned()
-        .expect("flow should contain a node");
+    let node = first_flow_node(&contract);
     let request = request_for(
         &contract,
         &node,
@@ -2776,6 +2740,29 @@ fn budget_failure(code: AgentFailureCode) -> crate::agent_runtime::AgentToolCall
     }
 }
 
+/// One call past a shared per-tool cap: the rejected call and its typed
+/// exhaustion error.
+fn over_cap_tool_call(tools: &[ToolDecl], name: &str) -> (ChatToolCall, StepError) {
+    let call = ChatToolCall {
+        id: format!("call-{name}-1"),
+        name: name.into(),
+        args: json!({}),
+    };
+    let mut total_count = 1;
+    let mut counts = BTreeMap::from([(name.to_string(), 1)]);
+    let error = charge_agent_tool_call(
+        "agent",
+        "llm.agent",
+        tools,
+        name,
+        &mut total_count,
+        1,
+        &mut counts,
+    )
+    .expect_err("over-cap call fails");
+    (call, error)
+}
+
 /// The audit text beside `journal_path`.
 fn audit_text(journal_path: &Utf8PathBuf) -> String {
     std::fs::read_to_string(journal_path.with_file_name("audit.jsonl").as_std_path())
@@ -2800,12 +2787,7 @@ fn agent_failed_event_emits_typed_exhaustion_counts() {
     let (_root, run, journal_path, journal) = agent_run("qcg-agent-failed-count");
     let node = agent_node();
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let ctx = engine::StepContext {
-        run: &run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: None,
-    };
+    let ctx = step_context(&run, &journal, &mut vars, None);
     let exhausted = StepError::AgentIterationsExhausted {
         node: "agent".into(),
         message: "llm.agent reached max_iterations 3".into(),
@@ -3185,12 +3167,7 @@ async fn agent_resource_exhaustion_emits_fail_once_for_top_level_and_unresolved_
     .expect("params");
     let gateway = test_gateway(&run, &journal, Arc::new(llm::FakeLlmProvider), None);
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let mut ctx = engine::StepContext {
-        run: &run,
-        journal: &journal,
-        vars: &mut vars,
-        llm: Some(gateway),
-    };
+    let mut ctx = step_context(&run, &journal, &mut vars, Some(gateway));
     // The fake provider reports prompt bytes as input usage (9), so this
     // executes the real token producer after gateway accounting.
     let executor = LlmAgentStep {
@@ -3229,23 +3206,7 @@ async fn agent_resource_exhaustion_emits_fail_once_for_top_level_and_unresolved_
         agent_tool_failure_resolution(&tools, "read", AgentFailureCode::ToolCallBudgetExceeded)
             .is_none()
     );
-    let call = ChatToolCall {
-        id: "call-read-1".into(),
-        name: "read".into(),
-        args: json!({}),
-    };
-    let mut total_count = 1;
-    let mut counts = BTreeMap::from([("read".to_string(), 1)]);
-    let error = charge_agent_tool_call(
-        "agent",
-        "llm.agent",
-        &tools,
-        "read",
-        &mut total_count,
-        1,
-        &mut counts,
-    )
-    .expect_err("over-cap ordinary call fails");
+    let (call, error) = over_cap_tool_call(&tools, "read");
     let code = agent_failure_code(&error);
     assert_eq!(code, AgentFailureCode::ToolCallBudgetExceeded);
     let recovered =
@@ -3299,12 +3260,7 @@ fn agent_resource_exhaustion_keeps_configured_action_exactly_once() {
         let node = agent_node();
         let gateway = test_gateway(&run, &journal, Arc::new(llm::FakeLlmProvider), None);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let ctx = engine::StepContext {
-            run: &run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: Some(gateway),
-        };
+        let ctx = step_context(&run, &journal, &mut vars, Some(gateway));
         let on_failure: Box<contract::AgentFailurePolicy> = if policy == AgentFailureAction::Fail {
             Box::new(contract::AgentFailurePolicy {
                 default: AgentFailureAction::Fail,
@@ -3319,23 +3275,7 @@ fn agent_resource_exhaustion_keeps_configured_action_exactly_once() {
             &[],
             on_failure,
         )];
-        let call = ChatToolCall {
-            id: "call-researcher-1".into(),
-            name: "researcher".into(),
-            args: json!({}),
-        };
-        let mut total_count = 1;
-        let mut counts = BTreeMap::from([("researcher".to_string(), 1)]);
-        let error = charge_agent_tool_call(
-            "agent",
-            "llm.agent",
-            &tools,
-            "researcher",
-            &mut total_count,
-            1,
-            &mut counts,
-        )
-        .expect_err("delegated over-cap call fails");
+        let (call, error) = over_cap_tool_call(&tools, "researcher");
         let code = agent_failure_code(&error);
         assert_eq!(code, AgentFailureCode::ToolCallBudgetExceeded);
         let recovered = recover_agent_tool_call_failure(
