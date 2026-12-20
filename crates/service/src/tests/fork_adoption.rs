@@ -15,6 +15,55 @@ fn write_history(meta: &Utf8Path, events: &[Value]) {
     write_fixture_journal(meta, &lines);
 }
 
+/// Stages a source run whose `out.txt` is pinned by `z_first` and then
+/// overwritten by the journal-later `a_second`, returning the source
+/// directory. The node names are deliberately in reverse dictionary order.
+fn stage_overwritten_revisions(runs: &Utf8Path, v1: &[u8], v2: &[u8]) -> Utf8PathBuf {
+    use sha2::{Digest as _, Sha256};
+    let source_dir = runs.join("source");
+    let source_meta = run_meta_dir(&source_dir);
+    std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source meta");
+    std::fs::create_dir_all(run_workspace_dir(&source_dir)).expect("source workspace");
+    let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    for revision in [v1, v2] {
+        std::fs::write(
+            source_meta.join("checkpoint-blobs").join(sha(revision)),
+            revision,
+        )
+        .expect("checkpoint blob");
+    }
+    std::fs::write(run_workspace_dir(&source_dir).join("out.txt"), v2).expect("workspace v2");
+    let events = [
+        queued_event(
+            "source",
+            "g@1.0.0",
+            crate::DIRECT_FIXTURE.root.as_str(),
+            &crate::DIRECT_FIXTURE.sha256,
+            None,
+        ),
+        json!({
+            "t": "step_finished",
+            "ts": "2026-01-01T00:00:01Z",
+            "seq": 2,
+            "run_id": "source",
+            "node": "z_first",
+            "status": "success",
+            "files": [{"path": "out.txt", "sha256": sha(v1)}],
+        }),
+        json!({
+            "t": "step_finished",
+            "ts": "2026-01-01T00:00:02Z",
+            "seq": 3,
+            "run_id": "source",
+            "node": "a_second",
+            "status": "success",
+            "files": [{"path": "out.txt", "sha256": sha(v2)}],
+        }),
+    ];
+    write_history(&source_meta, &events);
+    source_dir
+}
+
 fn fixture_generators() -> Utf8PathBuf {
     Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators")
 }
@@ -126,6 +175,28 @@ fn rehydrate(runs: &Utf8Path) -> BTreeMap<String, RunRecord> {
     .expect("recovery should succeed")
 }
 
+fn rehydrate_error(runs: &Utf8Path) -> crate::ServiceError {
+    crate::summaries::rehydrate_runs(
+        runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .expect_err("recovery should fail")
+}
+
+fn refresh(runs: &Utf8Path) -> (BTreeMap<String, RunRecord>, usize) {
+    crate::summaries::refresh_runs(
+        runs,
+        8,
+        8,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY,
+        &policy::OperationalLimits::default(),
+    )
+    .expect("recovery scan should succeed")
+}
+
 fn prepare_fork_checkpoint(
     source_dir: &Utf8Path,
     source_id: &str,
@@ -144,6 +215,29 @@ fn prepare_fork_checkpoint(
     .expect("checkpoint fork should succeed");
 }
 
+/// The answer payload every interactive fixture submits.
+fn answer(value: &str) -> AnswerPayload {
+    AnswerPayload {
+        values: BTreeMap::from([("answer".into(), json!(value))]),
+    }
+}
+
+/// A start request for `generator_id` with every other field defaulted.
+fn start(generator_id: &str) -> StartRun {
+    StartRun {
+        generator_id: generator_id.into(),
+        ..Default::default()
+    }
+}
+
+/// A fork request at `at_seq` with every other field defaulted.
+fn fork_at(at_seq: u64) -> ForkRun {
+    ForkRun {
+        at_seq,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn failed_engine_terminal_is_reconciled_before_fork() {
     let root = temp_run_dir("failed-run-fork-without-restart");
@@ -152,11 +246,7 @@ async fn failed_engine_terminal_is_reconciled_before_fork() {
     let runs = root.join("runs");
     let service = test_service(vec![generators], runs.clone());
     let source_id = service
-        .start_run(StartRun {
-            generator_id: "out-of-contract-reject".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
+        .start_run(start("out-of-contract-reject"))
         .await
         .expect("failing source should start");
     assert_eq!(
@@ -186,14 +276,7 @@ async fn failed_engine_terminal_is_reconciled_before_fork() {
         .and_then(|event| event.get("seq").and_then(Value::as_u64))
         .expect("source should have started the engine");
     let fork_id = service
-        .fork_run(
-            &source_id,
-            ForkRun {
-                at_seq: run_started_seq,
-                state_patch: ForkStatePatch::default(),
-                ..Default::default()
-            },
-        )
+        .fork_run(&source_id, fork_at(run_started_seq))
         .await
         .expect("failed run should be forkable without restarting the service");
     assert_eq!(
@@ -259,10 +342,7 @@ content = "fourth"
     );
     let service = test_service(vec![root], runs.clone());
     let source = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            ..Default::default()
-        })
+        .start_run(start("generator"))
         .await
         .expect("source run should start");
     wait_for_snapshot(&service, &source, RunStatus::Waiting).await;
@@ -280,13 +360,7 @@ content = "fourth"
         .expect("source waiting checkpoint should exist");
 
     let fork = service
-        .fork_run(
-            &source,
-            ForkRun {
-                at_seq: waiting_seq,
-                ..Default::default()
-            },
-        )
+        .fork_run(&source, fork_at(waiting_seq))
         .await
         .expect("fork should inherit the checkpoint budget");
     let waiting = wait_for_snapshot(&service, &fork, RunStatus::Waiting).await;
@@ -303,9 +377,7 @@ content = "fourth"
         .answer(
             fork.clone(),
             waiting.question.expect("fork question should exist").id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("yes"))]),
-            },
+            answer("yes"),
         )
         .await
         .expect("fork answer should be accepted");
@@ -347,24 +419,9 @@ async fn terminal_fork_checks_current_source_operations_before_copy() {
         let _guard = TempGuard(root.clone());
         let generators = fixture_generators();
         let runs = root.join("runs");
-        let service = LocalService::with_generator_roots_policy_and_store_mode(
-            vec![generators],
-            runs.clone(),
-            None,
-            policy::DEFAULT_MAX_ACTIVE_RUNS,
-            DEFAULT_MAX_TRACKED_RUNS,
-            mode,
-            ServiceDeploymentPolicy::default(),
-        )
-        .unwrap();
+        let service = fork_service(generators, runs.clone(), mode);
         for policy in [None, Some("fail"), Some("repeat")] {
-            let source = service
-                .start_run(StartRun {
-                    generator_id: "ask-user".into(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
+            let source = service.start_run(start("ask-user")).await.unwrap();
             wait_for_snapshot(&service, &source, RunStatus::Waiting).await;
             let source_dir = runs.join(&source);
             wait_for_run_execution_lease(&source_dir).await;
@@ -399,14 +456,7 @@ async fn terminal_fork_checks_current_source_operations_before_copy() {
             assert!(before.last().unwrap()["seq"].as_u64().unwrap() > at_seq);
             let child = format!("fork-{}", policy.unwrap_or("no-started"));
             let result = service
-                .fork_run_with_id(
-                    &source,
-                    ForkRun {
-                        at_seq,
-                        ..Default::default()
-                    },
-                    Some(child.clone()),
-                )
+                .fork_run_with_id(&source, fork_at(at_seq), Some(child.clone()))
                 .await;
             if policy == Some("fail") {
                 let error =
@@ -469,11 +519,7 @@ options = ["yes"]
     );
     let service = test_service(vec![root.clone()], runs.clone());
     let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
+        .start_run(start("generator"))
         .await
         .expect("run should start");
     let waiting = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
@@ -486,25 +532,9 @@ options = ["yes"]
         "journal order must project v2 before the question"
     );
     // Fork from the waiting checkpoint before answering.
-    let waiting_seq = crate::summaries::read_journal_events(&run_dir)
-        .expect("journal should read")
-        .iter()
-        .filter_map(|event| {
-            (event.get("t").and_then(Value::as_str) == Some("run_waiting"))
-                .then(|| event.get("seq").and_then(Value::as_u64))
-                .flatten()
-        })
-        .max()
-        .expect("waiting checkpoint should exist");
+    let waiting_seq = latest_event_seq(&run_dir, "run_waiting");
     let fork_id = service
-        .fork_run(
-            &id,
-            ForkRun {
-                at_seq: waiting_seq,
-                state_patch: ForkStatePatch::default(),
-                ..Default::default()
-            },
-        )
+        .fork_run(&id, fork_at(waiting_seq))
         .await
         .expect("fork should succeed");
     let fork_waiting = wait_for_snapshot(&service, &fork_id, RunStatus::Waiting).await;
@@ -515,21 +545,13 @@ options = ["yes"]
                 .question
                 .expect("fork should expose its question")
                 .id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("yes"))]),
-            },
+            answer("yes"),
         )
         .await
         .expect("fork answer should be accepted");
     // Answer the source run too.
     service
-        .answer(
-            id.clone(),
-            question.id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("yes"))]),
-            },
-        )
+        .answer(id.clone(), question.id, answer("yes"))
         .await
         .expect("answer should be accepted");
     assert_eq!(
@@ -587,13 +609,7 @@ async fn a_late_spawn_for_a_nonqueued_run_releases_its_lease_and_store() {
         let runs = root.join("runs");
         let generators = fixture_generators();
         let service = test_service(vec![generators], runs.clone());
-        let id = service
-            .start_run(StartRun {
-                generator_id: "ask-user".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let id = service.start_run(start("ask-user")).await.unwrap();
         let waiting = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
         let record = service.inner.runs.read().await.get(&id).unwrap().clone();
         join_driver(&record.task).await;
@@ -613,13 +629,7 @@ async fn a_late_spawn_for_a_nonqueued_run_releases_its_lease_and_store() {
         };
         if settled {
             service
-                .answer(
-                    id.clone(),
-                    waiting.question.unwrap().id,
-                    AnswerPayload {
-                        values: BTreeMap::from([("answer".into(), json!("brief"))]),
-                    },
-                )
+                .answer(id.clone(), waiting.question.unwrap().id, answer("brief"))
                 .await
                 .unwrap();
             assert_eq!(
@@ -677,11 +687,7 @@ options = ["yes"]
 "#,
     );
     let service = test_service(vec![root], runs.clone());
-    let request = || StartRun {
-        generator_id: "generator".into(),
-        inputs: BTreeMap::new(),
-        ..Default::default()
-    };
+    let request = || start("generator");
     let reserved = "generator-adopt-1".to_string();
     let id = service
         .start_run_with_id(request(), Some(reserved.clone()))
@@ -726,13 +732,7 @@ options = ["yes"]
     // of time, so the test does not depend on the machine's speed.
     wait_for_run_execution_lease(&runs.join(&id)).await;
     service
-        .answer(
-            id.clone(),
-            question.id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("yes"))]),
-            },
-        )
+        .answer(id.clone(), question.id, answer("yes"))
         .await
         .expect("answer should resume the adopted run");
     let terminal = wait_for_terminal_snapshot(&service, &id).await;
@@ -854,16 +854,7 @@ options = ["yes"]
     let runs = root.join("runs");
     write_manifest(&primary.join("generator"), "generator", "Continue");
     write_manifest(&secondary.join("generator2"), "generator2", "Proceed");
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![primary, secondary],
-        runs,
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("service should initialize");
+    let service = test_service(vec![primary, secondary], runs);
     let reserved = "generator-adopt-identity-1".to_string();
     let request = |generator: &str, name: &str| StartRun {
         generator_id: generator.into(),
@@ -943,26 +934,12 @@ async fn fork_adoption_requires_the_same_source() {
     let checkpoint = latest_event_seq(&source_dir, "step_finished");
     let reserved = "ask-user-fork-adopt-1".to_string();
     let fork = service
-        .fork_run_with_id(
-            &source,
-            ForkRun {
-                at_seq: checkpoint,
-                ..Default::default()
-            },
-            Some(reserved.clone()),
-        )
+        .fork_run_with_id(&source, fork_at(checkpoint), Some(reserved.clone()))
         .await
         .expect("fork admission should succeed");
     service.inner.runs.write().await.remove(&fork);
     let adopted = service
-        .fork_run_with_id(
-            &source,
-            ForkRun {
-                at_seq: checkpoint,
-                ..Default::default()
-            },
-            Some(reserved),
-        )
+        .fork_run_with_id(&source, fork_at(checkpoint), Some(reserved))
         .await
         .expect("identical fork should adopt");
     assert_eq!(adopted, fork);
@@ -1175,11 +1152,7 @@ content = "done"
 "#,
     );
     let service = test_service(vec![root], runs);
-    let request = || StartRun {
-        generator_id: "generator".into(),
-        inputs: BTreeMap::new(),
-        ..Default::default()
-    };
+    let request = || start("generator");
     let reserved = "generator-terminal-1".to_string();
     let id = service
         .start_run_with_id(request(), Some(reserved.clone()))
@@ -1221,13 +1194,7 @@ async fn fork_snapshot_carries_parent_link() {
     let source_dir = service.run_dir_for(&source).await.expect("source dir");
     let checkpoint = latest_event_seq(&source_dir, "step_finished");
     let fork = service
-        .fork_run(
-            &source,
-            ForkRun {
-                at_seq: checkpoint,
-                ..Default::default()
-            },
-        )
+        .fork_run(&source, fork_at(checkpoint))
         .await
         .expect("fork should start");
     let snapshot = wait_for_terminal_snapshot(&service, &fork).await;
@@ -1259,59 +1226,28 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
     // `a_second`): only journal order may project the later revision.
     use sha2::{Digest as _, Sha256};
     let runs = temp_run_dir("fork-all-revisions");
-    let source_dir = runs.join("source");
-    let source_meta = run_meta_dir(&source_dir);
-    std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source meta");
-    std::fs::create_dir_all(run_workspace_dir(&source_dir)).expect("source workspace");
     let v1 = b"first revision";
     let v2 = b"second revision";
     let failed = b"failed revision";
     let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
-    std::fs::write(source_meta.join("checkpoint-blobs").join(sha(v1)), v1).expect("v1 blob");
-    std::fs::write(source_meta.join("checkpoint-blobs").join(sha(v2)), v2).expect("v2 blob");
+    let source_dir = stage_overwritten_revisions(&runs, v1, v2);
+    let source_meta = run_meta_dir(&source_dir);
     std::fs::write(
         source_meta.join("checkpoint-blobs").join(sha(failed)),
         failed,
     )
     .expect("failed blob");
-    std::fs::write(run_workspace_dir(&source_dir).join("out.txt"), v2).expect("workspace v2");
-    let events = [
-        queued_event(
-            "source",
-            "g@1.0.0",
-            crate::DIRECT_FIXTURE.root.as_str(),
-            &crate::DIRECT_FIXTURE.sha256,
-            None,
-        ),
-        json!({
-            "t": "step_finished",
-            "ts": "2026-01-01T00:00:01Z",
-            "seq": 2,
-            "run_id": "source",
-            "node": "z_first",
-            "status": "success",
-            "files": [{"path": "out.txt", "sha256": sha(v1)}],
-        }),
-        json!({
-            "t": "step_finished",
-            "ts": "2026-01-01T00:00:02Z",
-            "seq": 3,
-            "run_id": "source",
-            "node": "a_second",
-            "status": "success",
-            "files": [{"path": "out.txt", "sha256": sha(v2)}],
-        }),
-        json!({
-            "t": "step_finished",
-            "ts": "2026-01-01T00:00:03Z",
-            "seq": 4,
-            "run_id": "source",
-            "node": "m_failed",
-            "status": "check_failed",
-            "reason": {"code": "check_failed", "message": "late failure"},
-            "files": [{"path": "out.txt", "sha256": sha(failed)}],
-        }),
-    ];
+    let mut events = read_journal_events(&source_dir).expect("source journal should read");
+    events.push(json!({
+        "t": "step_finished",
+        "ts": "2026-01-01T00:00:03Z",
+        "seq": 4,
+        "run_id": "source",
+        "node": "m_failed",
+        "status": "check_failed",
+        "reason": {"code": "check_failed", "message": "late failure"},
+        "files": [{"path": "out.txt", "sha256": sha(failed)}],
+    }));
     write_history(&source_meta, &events);
     // Scope metadata is an ownership capability, not checkpoint data.
     std::fs::write(
@@ -1372,47 +1308,10 @@ async fn fork_reverse_name_order_projects_journal_later_revision() {
     // E06: `z_first` writes v1 and `a_second` overwrites with v2.
     // Dictionary order would project v1; the fork must project the
     // journal-later v2 with identical workspace bytes.
-    use sha2::{Digest as _, Sha256};
     let runs = temp_run_dir("fork-reverse-order");
     let _temp_guard = TempGuard(runs.clone());
-    let source_dir = runs.join("source");
-    let source_meta = run_meta_dir(&source_dir);
-    std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source meta");
-    std::fs::create_dir_all(run_workspace_dir(&source_dir)).expect("source workspace");
-    let v1 = b"first revision";
     let v2 = b"second revision";
-    let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
-    std::fs::write(source_meta.join("checkpoint-blobs").join(sha(v1)), v1).expect("v1 blob");
-    std::fs::write(source_meta.join("checkpoint-blobs").join(sha(v2)), v2).expect("v2 blob");
-    std::fs::write(run_workspace_dir(&source_dir).join("out.txt"), v2).expect("workspace v2");
-    let events = [
-        queued_event(
-            "source",
-            "g@1.0.0",
-            crate::DIRECT_FIXTURE.root.as_str(),
-            &crate::DIRECT_FIXTURE.sha256,
-            None,
-        ),
-        json!({
-            "t": "step_finished",
-            "ts": "2026-01-01T00:00:01Z",
-            "seq": 2,
-            "run_id": "source",
-            "node": "z_first",
-            "status": "success",
-            "files": [{"path": "out.txt", "sha256": sha(v1)}],
-        }),
-        json!({
-            "t": "step_finished",
-            "ts": "2026-01-01T00:00:02Z",
-            "seq": 3,
-            "run_id": "source",
-            "node": "a_second",
-            "status": "success",
-            "files": [{"path": "out.txt", "sha256": sha(v2)}],
-        }),
-    ];
-    write_history(&source_meta, &events);
+    let source_dir = stage_overwritten_revisions(&runs, b"first revision", v2);
     let fork_id = "g-fork-rev-1".to_string();
     let fork_dir = runs.join(&fork_id);
     prepare_fork_checkpoint(&source_dir, "source", &fork_dir, &fork_id, 3);
@@ -1647,26 +1546,12 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
     // never schedules it, and leaves all evidence for exclusive reconciliation.
     let binding = engine::host_cgroup::binding_path(&run_meta_dir(&child.run_dir));
     std::fs::write(&binding, b"unreconciled host evidence").unwrap();
-    let error = crate::summaries::rehydrate_runs(
-        &runs,
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap_err();
+    let error = rehydrate_error(&runs);
     assert!(
         error.to_string().contains("host-cgroup evidence"),
         "{error}"
     );
-    let (recovered, failures) = crate::summaries::refresh_runs(
-        &runs,
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
+    let (recovered, failures) = refresh(&runs);
     assert_eq!(failures, 1);
     assert!(!recovered.contains_key("child"));
     assert_eq!(read_journal_events(&child.run_dir).unwrap(), prefix);
@@ -1835,14 +1720,7 @@ fn fork_recovery_does_not_settle_corrupt_non_manifest_evidence() {
     let mut torn = durable.clone();
     torn.extend_from_slice(b"{\"t\":");
     std::fs::write(&journal, &torn).unwrap();
-    let error = crate::summaries::rehydrate_runs(
-        &runs,
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap_err();
+    let error = rehydrate_error(&runs);
     assert!(error.to_string().contains("unterminated tail"), "{error}");
     assert_eq!(std::fs::read(&journal).unwrap(), torn);
     std::fs::write(&journal, &durable).unwrap();
@@ -1860,14 +1738,7 @@ fn fork_recovery_does_not_settle_corrupt_non_manifest_evidence() {
         b"changed",
     )
     .unwrap();
-    let error = crate::summaries::rehydrate_runs(
-        &runs,
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap_err();
+    let error = rehydrate_error(&runs);
     assert!(
         error.to_string().contains("staged tree mismatch"),
         "{error}"
@@ -1910,14 +1781,7 @@ fn incomplete_fork_with_post_marker_effect_evidence_is_preserved() {
     )
     .unwrap();
 
-    let error = crate::summaries::rehydrate_runs(
-        &runs,
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap_err();
+    let error = rehydrate_error(&runs);
     assert!(error.to_string().contains("post-marker history"), "{error}");
     assert_eq!(read_journal_events(&child_dir).unwrap(), before);
     assert!(crate::run_package::package_dir(&child_dir).exists());
@@ -1933,14 +1797,7 @@ fn incomplete_fork_with_post_marker_effect_evidence_is_preserved() {
         cancel,
         "refusing cleanup must preserve the cancel mailbox"
     );
-    let (recovered, failures) = crate::summaries::refresh_runs(
-        &runs,
-        8,
-        8,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
+    let (recovered, failures) = refresh(&runs);
     assert_eq!(failures, 1);
     assert!(!recovered.contains_key("child"));
     assert_eq!(read_journal_events(&child_dir).unwrap(), before);
@@ -1982,14 +1839,7 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
     );
     // The same reserved id now converges through a fresh fork.
     let fork = service
-        .fork_run_with_id(
-            &source,
-            ForkRun {
-                at_seq: checkpoint,
-                ..Default::default()
-            },
-            Some(fork_id.clone()),
-        )
+        .fork_run_with_id(&source, fork_at(checkpoint), Some(fork_id.clone()))
         .await
         .expect("fork redo should start");
     assert_eq!(fork, fork_id);
@@ -2055,9 +1905,8 @@ content = "{{ inputs.marker }}"
     let service = test_service(vec![root.clone()], runs.clone());
     let source_id = service
         .start_run(StartRun {
-            generator_id: "generator".into(),
             inputs: BTreeMap::from([("marker".into(), json!("source"))]),
-            ..Default::default()
+            ..start("generator")
         })
         .await
         .expect("source run should start");
@@ -2099,9 +1948,8 @@ content = "{{ inputs.marker }}"
     .expect("tightened service should initialize");
     let error = service
         .start_run(StartRun {
-            generator_id: "generator".into(),
             inputs: BTreeMap::from([("marker".into(), json!("source"))]),
-            ..Default::default()
+            ..start("generator")
         })
         .await
         .unwrap_err();
@@ -2119,12 +1967,11 @@ content = "{{ inputs.marker }}"
         .fork_run(
             &source_id,
             ForkRun {
-                at_seq: checkpoint_seq,
                 state_patch: ForkStatePatch {
                     inputs: BTreeMap::from([("marker".into(), json!("fork"))]),
                     ..ForkStatePatch::default()
                 },
-                ..Default::default()
+                ..fork_at(checkpoint_seq)
             },
         )
         .await
@@ -2286,16 +2133,7 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
     let generators = fixture_generators();
     let runs = root.join("runs");
     let probe = super::support::SpawnJournalProbe::new(runs.clone());
-    let service = LocalService::with_generator_roots_policy_and_store_mode(
-        vec![generators],
-        runs.clone(),
-        None,
-        policy::DEFAULT_MAX_ACTIVE_RUNS,
-        DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::Exclusive,
-        ServiceDeploymentPolicy::default(),
-    )
-    .expect("service should initialize");
+    let service = test_service(vec![generators], runs.clone());
     let source = start_ask_user_and_answer(&service, "brief").await;
     assert_eq!(
         wait_for_terminal_snapshot(&service, &source).await.state,
@@ -2309,13 +2147,7 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
     let source_dir = service.run_dir_for(&source).await.expect("source dir");
     let checkpoint = latest_event_seq(&source_dir, "step_finished");
     let fork = service
-        .fork_run(
-            &source,
-            ForkRun {
-                at_seq: checkpoint,
-                ..Default::default()
-            },
-        )
+        .fork_run(&source, fork_at(checkpoint))
         .await
         .expect("fork should admit");
     let fork_dir = service
@@ -2378,11 +2210,7 @@ async fn waiting_run_survives_gc_and_rehydrates_after_restart() {
     let runs = root.join("runs");
     let service = test_service(vec![generators.clone()], runs.clone());
     let id = service
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
+        .start_run(start("ask-user"))
         .await
         .expect("interactive run should start");
     let snapshot = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
@@ -2425,30 +2253,24 @@ async fn waiting_run_survives_gc_and_rehydrates_after_restart() {
         Some(&question.id)
     );
     restored
-        .answer(
-            id.clone(),
-            question.id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("brief"))]),
-            },
-        )
+        .answer(id.clone(), question.id, answer("brief"))
         .await
         .expect("rehydrated run should accept its answer");
     let snapshot = wait_for_terminal_snapshot(&restored, &id).await;
     assert_eq!(snapshot.state, RunStatus::Succeeded);
 }
 
-fn shared_fork_service(generators: Utf8PathBuf, runs: Utf8PathBuf) -> LocalService {
+fn fork_service(generators: Utf8PathBuf, runs: Utf8PathBuf, mode: RunStoreMode) -> LocalService {
     LocalService::with_generator_roots_policy_and_store_mode(
         vec![generators],
         runs,
         None,
         policy::DEFAULT_MAX_ACTIVE_RUNS,
         DEFAULT_MAX_TRACKED_RUNS,
-        RunStoreMode::SharedFilesystem,
+        mode,
         ServiceDeploymentPolicy::default(),
     )
-    .expect("shared service should initialize")
+    .expect("fork service should initialize")
 }
 
 /// Starts an interactive ask-user run in a shared-store service and waits
@@ -2457,13 +2279,9 @@ async fn waiting_shared_source(
     generators: Utf8PathBuf,
     runs: Utf8PathBuf,
 ) -> (LocalService, String, api::RunSnapshot, Utf8PathBuf) {
-    let owner = shared_fork_service(generators, runs);
+    let owner = fork_service(generators, runs, RunStoreMode::SharedFilesystem);
     let source = owner
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
+        .start_run(start("ask-user"))
         .await
         .expect("source should start");
     let waiting = wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
@@ -2493,7 +2311,7 @@ async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cach
 
     // This peer sees the source while it is waiting, then its cache remains
     // stale at Running as the owner durably settles the source.
-    let peer = shared_fork_service(generators, runs.clone());
+    let peer = fork_service(generators, runs.clone(), RunStoreMode::SharedFilesystem);
     peer.inner
         .runs
         .write()
@@ -2505,9 +2323,7 @@ async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cach
         .answer(
             source.clone(),
             waiting.question.expect("source question").id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("brief"))]),
-            },
+            answer("brief"),
         )
         .await
         .expect("owner should accept answer");
@@ -2534,10 +2350,7 @@ async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cach
         .expect("unrelated corrupt journal");
 
     let child = "ask-user-fork-shared-terminal";
-    let request = ForkRun {
-        at_seq: checkpoint,
-        ..Default::default()
-    };
+    let request = fork_at(checkpoint);
     let error = peer
         .fork_run_with_id(&source, request.clone(), Some(child.into()))
         .await
@@ -2571,7 +2384,7 @@ async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_iden
     let runs = root.join("runs");
     let (_owner, source, _, source_dir) =
         waiting_shared_source(generators.clone(), runs.clone()).await;
-    let peer = shared_fork_service(generators, runs.clone());
+    let peer = fork_service(generators, runs.clone(), RunStoreMode::SharedFilesystem);
     // Deliberately stale terminal cache: durable nonterminal state plus a
     // busy lease must still reject rather than trusting peer memory.
     peer.inner
@@ -2588,10 +2401,7 @@ async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_iden
     let error = peer
         .fork_run_with_id(
             &source,
-            ForkRun {
-                at_seq: latest_event_seq(&source_dir, "run_waiting"),
-                ..Default::default()
-            },
+            fork_at(latest_event_seq(&source_dir, "run_waiting")),
             Some(busy_child.into()),
         )
         .await
@@ -2612,14 +2422,7 @@ async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_iden
     std::fs::write(&journal, "").expect("source journal should be emptied");
     let unknown_child = "ask-user-fork-shared-unknown";
     let error = peer
-        .fork_run_with_id(
-            &source,
-            ForkRun {
-                at_seq: 1,
-                ..Default::default()
-            },
-            Some(unknown_child.into()),
-        )
+        .fork_run_with_id(&source, fork_at(1), Some(unknown_child.into()))
         .await
         .expect_err("empty source identity must fail explicitly");
     assert!(
@@ -2631,14 +2434,7 @@ async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_iden
     std::fs::write(&journal, b"{corrupt-json\n").expect("corrupt source journal");
     let corrupt_child = "ask-user-fork-shared-corrupt";
     let error = peer
-        .fork_run_with_id(
-            &source,
-            ForkRun {
-                at_seq: 1,
-                ..Default::default()
-            },
-            Some(corrupt_child.into()),
-        )
+        .fork_run_with_id(&source, fork_at(1), Some(corrupt_child.into()))
         .await
         .expect_err("corrupt source journal must fail explicitly");
     assert!(
@@ -2656,14 +2452,11 @@ async fn shared_fork_allows_settled_waiting_source_when_execution_lease_is_free(
     let runs = root.join("runs");
     let (_owner, source, _, source_dir) =
         waiting_shared_source(generators.clone(), runs.clone()).await;
-    let peer = shared_fork_service(generators, runs);
+    let peer = fork_service(generators, runs, RunStoreMode::SharedFilesystem);
     let fork = peer
         .fork_run(
             &source,
-            ForkRun {
-                at_seq: latest_event_seq(&source_dir, "run_waiting"),
-                ..Default::default()
-            },
+            fork_at(latest_event_seq(&source_dir, "run_waiting")),
         )
         .await
         .expect("a genuinely pending source should fork once its lease is free");
@@ -2683,12 +2476,9 @@ async fn shared_fork_adoption_converges_after_source_settles() {
     let runs = root.join("runs");
     let (owner, source, waiting, source_dir) =
         waiting_shared_source(generators.clone(), runs.clone()).await;
-    let peer = shared_fork_service(generators, runs.clone());
+    let peer = fork_service(generators, runs.clone(), RunStoreMode::SharedFilesystem);
     let fork_id = "ask-user-fork-adopt-after-source-settles";
-    let request = ForkRun {
-        at_seq: latest_event_seq(&source_dir, "run_waiting"),
-        ..Default::default()
-    };
+    let request = fork_at(latest_event_seq(&source_dir, "run_waiting"));
     assert_eq!(
         peer.fork_run_with_id(&source, request.clone(), Some(fork_id.into()))
             .await
@@ -2711,9 +2501,7 @@ async fn shared_fork_adoption_converges_after_source_settles() {
         .answer(
             source.clone(),
             waiting.question.expect("source question").id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("brief"))]),
-            },
+            answer("brief"),
         )
         .await
         .expect("source answer should be accepted");
@@ -2777,9 +2565,8 @@ async fn fork_does_not_inherit_source_audit_raise_after_recovery() {
     let service = build_service();
     let source = service
         .start_run(StartRun {
-            generator_id: "ask-user".into(),
             audit_level: Some(policy::AuditLevel::Standard),
-            ..Default::default()
+            ..start("ask-user")
         })
         .await
         .expect("raised source should start");
@@ -2797,13 +2584,7 @@ async fn fork_does_not_inherit_source_audit_raise_after_recovery() {
         .as_u64()
         .expect("checkpoint sequence");
     let fork = service
-        .fork_run(
-            &source,
-            ForkRun {
-                at_seq,
-                ..Default::default()
-            },
-        )
+        .fork_run(&source, fork_at(at_seq))
         .await
         .expect("fork should start");
     wait_for_snapshot(&service, &fork, RunStatus::Waiting).await;
@@ -2877,9 +2658,7 @@ async fn fork_does_not_inherit_source_audit_raise_after_recovery() {
         .answer(
             fork.clone(),
             waiting.question.expect("fork question").id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("brief"))]),
-            },
+            answer("brief"),
         )
         .await
         .expect("fork answer should be accepted");
