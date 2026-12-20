@@ -21,6 +21,17 @@ use super::types::{
     RunReadBounds, WriterResult,
 };
 
+/// Kinds that establish a run's identity: the first admission seeds the
+/// journal-identity sidecar and the run's own span.
+fn is_admission_kind(kind: &str) -> bool {
+    matches!(kind, "run_queued" | "run_started")
+}
+
+/// The journal's directory, where every sibling artifact lives.
+fn journal_dir(journal_path: &Utf8Path) -> &Utf8Path {
+    journal_path.parent().unwrap_or(Utf8Path::new(""))
+}
+
 /// Both durable append paths hold the journal lock and have refreshed the
 /// durable byte count. A later admission must not replace the first identity.
 fn record_initial_identity(
@@ -30,7 +41,7 @@ fn record_initial_identity(
     event: &Value,
     bounds: RunReadBounds,
 ) -> Result<(), JournalError> {
-    if stats.bytes != 0 || !matches!(kind, "run_queued" | "run_started") {
+    if stats.bytes != 0 || !is_admission_kind(kind) {
         return Ok(());
     }
     let identity = super::JournalIdentity {
@@ -287,22 +298,12 @@ pub(crate) fn read_state_file(
     let Some(limit) = max_state_bytes else {
         return std::fs::read(path).map_err(JournalError::Io);
     };
-    let mut file = File::open(path)?;
-    let Some(read_limit) = limit.checked_add(1) else {
-        // `usize::MAX` is the maximum representable policy limit; the
-        // detection byte cannot be represented. Preserve the previous
-        // read-to-end behavior instead of rejecting even a missing cache.
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        return Ok(bytes);
-    };
-    let read_limit_u64 = u64::try_from(read_limit).map_err(|_| JournalError::LimitExceeded {
-        resource: "state",
-        actual: usize::MAX,
-        limit,
-    })?;
+    let file = File::open(path)?;
+    // At `usize::MAX`, the maximum representable policy limit, the detection
+    // byte saturates: the take reads to end and nothing can exceed the limit.
+    let read_limit = limit.saturating_add(1);
     let mut bytes = Vec::new();
-    file.take(read_limit_u64).read_to_end(&mut bytes)?;
+    file.take(read_limit as u64).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(JournalError::LimitExceeded {
             resource: "state",
@@ -353,6 +354,20 @@ fn stamp_event(object: &mut serde_json::Map<String, Value>, kind: &str, seq: u64
     object.insert("span_id".into(), Value::String(api::span_id_for_seq(seq)));
 }
 
+/// Stamps the span that scopes this record: a node's step span when the
+/// payload names a node, else the run span.
+fn stamp_parent_span(object: &mut serde_json::Map<String, Value>, run_id: &str) {
+    let parent_scope = object
+        .get("node")
+        .and_then(Value::as_str)
+        .map(|node| format!("step:{node}"))
+        .unwrap_or_else(|| "run".to_string());
+    object.insert(
+        "parent_span_id".into(),
+        Value::String(api::span_id_for_scope(run_id, &parent_scope)),
+    );
+}
+
 /// Emits the `audit_write_failed` operator warning for a journal I/O
 /// context. `cause` goes through `JournalIo::safe_cause` so a custom error
 /// source (which may embed paths or secrets) never reaches the log; the
@@ -365,6 +380,97 @@ fn warn_audit_write_failed(run_id: &str, error: &std::io::Error, io: &JournalIo)
         failure_kind = ?error.kind(), os_code = ?io.source.raw_os_error(),
         cause = %io.safe_cause(),
         "audit write failed; degrading observation records");
+}
+
+/// A poisoned lock still guards consistent data: recover it instead of
+/// failing the journal.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One run id names every artifact of a journal; an empty id names nothing.
+fn validate_run_id(run_id: &str) -> Result<(), JournalError> {
+    if run_id.trim().is_empty() {
+        return Err(JournalError::InvalidEvent(
+            "journal run_id must be non-empty".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The folded journal state must belong to the run being opened or appended.
+fn ensure_state_run_id(state: &crate::RunState, run_id: &str) -> Result<(), JournalError> {
+    if let Some(existing) = state.run_id.as_deref()
+        && existing != run_id
+    {
+        return Err(JournalError::InvalidEvent(format!(
+            "journal run_id mismatch: expected `{run_id}`, found `{existing}`"
+        )));
+    }
+    Ok(())
+}
+
+/// A payload carrying its own run id must agree with the writer's run.
+fn ensure_payload_run_id(
+    object: &serde_json::Map<String, Value>,
+    run_id: &str,
+) -> Result<(), JournalError> {
+    if let Some(payload_run_id) = object.get("run_id").and_then(Value::as_str)
+        && payload_run_id != run_id
+    {
+        return Err(JournalError::InvalidEvent(format!(
+            "journal event run_id mismatch: expected `{run_id}`, found `{payload_run_id}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Next sequence value shared by durable and observation records. Overflow
+/// fails closed: wrapping would duplicate seq values and fork journal state.
+fn next_seq(base: u64) -> Result<u64, JournalError> {
+    base.checked_add(1)
+        .ok_or_else(|| JournalError::InvalidEvent("journal seq overflowed".into()))
+}
+
+/// Wraps a non-object payload under `value`, the shape every journal record
+/// uses.
+fn ensure_object(value: &mut Value) {
+    if !value.is_object() {
+        *value = json!({ "value": value.take() });
+    }
+}
+
+/// Decodes one serialized event payload into an object record.
+fn event_value(payload: &[u8]) -> Result<Value, JournalError> {
+    let mut value = serde_json::from_slice::<Value>(payload)?;
+    ensure_object(&mut value);
+    Ok(value)
+}
+
+/// Metrics lease for one append: only kinds the exporter indexes need it.
+fn metrics_guard<'a>(kind: &str, journal_path: &'a Utf8Path, run_id: &str) -> WriteGuard<'a> {
+    if metrics_index::relevant(kind) {
+        WriteGuard::acquire(journal_path, run_id)
+    } else {
+        WriteGuard::Unindexed
+    }
+}
+
+/// Creates the journal's parent directory before any artifact is opened.
+fn ensure_journal_directory(journal_path: &Utf8Path) -> Result<(), JournalError> {
+    if let Some(parent) = journal_path.parent() {
+        std::fs::create_dir_all(parent).at("create_journal_directory", parent)?;
+    }
+    Ok(())
+}
+
+/// Opens the durable journal for appending, creating it when absent.
+fn open_journal(journal_path: &Utf8Path) -> Result<File, JournalError> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal_path)
+        .at("open_journal", journal_path)
 }
 
 impl JournalWriter {
@@ -423,14 +529,8 @@ impl JournalWriter {
         }
         bounds.set_audit_limits(audit_limits)?;
         let run_id = run_id.into();
-        if run_id.trim().is_empty() {
-            return Err(JournalError::InvalidEvent(
-                "journal run_id must be non-empty".into(),
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).at("create_journal_directory", parent)?;
-        }
+        validate_run_id(&run_id)?;
+        ensure_journal_directory(path)?;
         let audit_path = audit_path_for(path);
         // Repair and initial fold hold the cross-process journal lock so a
         // live writer can never race with torn-tail truncation.
@@ -446,11 +546,7 @@ impl JournalWriter {
         // and degrades independently of the durable journal.
         let mut audit_seed_failed =
             repair_truncated_tail_locked(&audit_path, audit_read_limits(audit_limits)).is_err();
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .at("open_journal", path)?;
+        let file = open_journal(path)?;
         // Single scan feeds both stats and the fold; a second full read
         // would double I/O on every open.
         let scan = read_journal_values(path, limits).at("read_journal", path)?;
@@ -459,13 +555,7 @@ impl JournalWriter {
         // from, so it carries no information here: the journal's own
         // schema version is checked by the fold, and a persisted state
         // file's version is checked where the file is read.
-        if let Some(existing) = state.run_id.as_deref()
-            && existing != run_id
-        {
-            return Err(JournalError::InvalidEvent(format!(
-                "journal run_id mismatch: expected `{run_id}`, found `{existing}`"
-            )));
-        }
+        ensure_state_run_id(&state, &run_id)?;
         // Seed identity at creation: folded run state never observes an
         // ownerless identity, even before the first event folds. The audit
         // seq is recovered from the observation stream alone: durable and
@@ -475,7 +565,7 @@ impl JournalWriter {
         // A crash between updating the private sidecar and committing its
         // reference (or between retiring a reference and deleting the payload)
         // can leave unreferenced entries. Reads still verify the exact pin.
-        let metadata = path.parent().unwrap_or(Utf8Path::new(""));
+        let metadata = journal_dir(path);
         if let Err(error) = mcp_url_pending::recover(metadata, &state) {
             tracing::warn!(
                 diagnostic_code = "mcp_url_metadata_recovery_failed",
@@ -492,26 +582,17 @@ impl JournalWriter {
         {
             crate::engine::prune_pending_payloads(metadata);
         }
-        let audit_stats = match read_journal_values(&audit_path, audit_read_limits(audit_limits)) {
-            Ok(scan) => Some(scan.stats),
-            // A stream that already breaches the configured audit bounds
-            // degrades instead of failing the run: observation records are
-            // policy data. The durable `audit_degraded` record is emitted by
-            // the first observation append (or never, when none is written).
-            Err(_) => {
-                audit_seed_failed = true;
-                None
-            }
-        };
-        let audit_tail =
-            match read_last_seq_from_file_tail(&audit_path, audit_read_limits(audit_limits)) {
-                Ok(tail) => tail,
-                Err(_) => {
-                    audit_seed_failed = true;
-                    0
-                }
-            };
-        state.audit_seq = audit_tail;
+        // A stream that already breaches the configured audit bounds degrades
+        // instead of failing the run: observation records are policy data. The
+        // durable `audit_degraded` record is emitted by the first observation
+        // append (or never, when none is written).
+        let audit_scan_limits = audit_read_limits(audit_limits);
+        let audit_stats =
+            read_journal_values(&audit_path, audit_scan_limits).map(|scan| scan.stats);
+        let audit_tail = read_last_seq_from_file_tail(&audit_path, audit_scan_limits);
+        audit_seed_failed |= audit_stats.is_err() || audit_tail.is_err();
+        state.audit_seq = audit_tail.unwrap_or(0);
+        let audit_stats = audit_stats.ok();
         let trace_journal =
             super::traces::TraceJournal::restore(&mut state, &scan.events, path, limits);
         state
@@ -556,31 +637,21 @@ impl JournalWriter {
     /// the run: a write failure or limit breach degrades audit persistence
     /// and records one durable `audit_degraded` marker.
     fn observation_event(&self, kind: &str, payload: impl Serialize) -> Result<(), JournalError> {
-        match self.audit_policy.mode_for(kind) {
+        let digest = match self.audit_policy.mode_for(kind) {
             policy::AuditMode::Off => return Ok(()),
-            policy::AuditMode::Full | policy::AuditMode::Digest => {}
-        }
-        if *self
-            .audit_degraded
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-        {
+            policy::AuditMode::Digest => true,
+            policy::AuditMode::Full => false,
+        };
+        if *lock(&self.audit_degraded) {
             return Ok(());
         }
         let payload = serialize_bounded(&payload, self.bounds.journal.max_event_bytes, "event")?;
-        let mut value = serde_json::from_slice::<Value>(&payload)?;
-        if !value.is_object() {
-            value = json!({ "value": value });
-        }
-        if self.audit_policy.mode_for(kind) == policy::AuditMode::Digest {
+        let mut value = event_value(&payload)?;
+        if digest {
             value = audit_digest(&value)?;
         }
         let journal_guard = acquire_journal_lock(&self.journal_path)?;
-        let metrics = if metrics_index::relevant(kind) {
-            WriteGuard::acquire(&self.journal_path, &self.run_id)
-        } else {
-            WriteGuard::Unindexed
-        };
+        let metrics = metrics_guard(kind, &self.journal_path, &self.run_id);
         if let Err(error) =
             repair_truncated_tail_locked(&self.audit_path, audit_read_limits(self.audit_limits))
         {
@@ -591,7 +662,7 @@ impl JournalWriter {
         }
         let mut outcome = Ok(());
         let event = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = lock(&self.state);
             // A route marker must refer to a unique sequence even when a
             // control append or another route writer advanced either stream.
             let mut tail = state.last_seq.max(state.audit_seq);
@@ -606,54 +677,31 @@ impl JournalWriter {
                         audit_read_limits(self.audit_limits),
                     )?);
             }
-            let seq = tail
-                .checked_add(1)
-                .ok_or_else(|| JournalError::InvalidEvent("journal seq overflowed".into()))?;
-            let event_run_id = self.run_id.clone();
+            let seq = next_seq(tail)?;
             {
                 let object = value.as_object_mut().ok_or(JournalError::InvalidPayload)?;
-                stamp_event(object, kind, seq, &event_run_id);
-                let parent_scope = object
-                    .get("node")
-                    .and_then(Value::as_str)
-                    .map(|node| format!("step:{node}"))
-                    .unwrap_or_else(|| "run".to_string());
-                object.insert(
-                    "parent_span_id".into(),
-                    Value::String(api::span_id_for_scope(&event_run_id, &parent_scope)),
-                );
+                stamp_event(object, kind, seq, &self.run_id);
+                stamp_parent_span(object, &self.run_id);
             }
             let event = RunEvent::from_flat(&value).map_err(JournalError::InvalidEvent)?;
             let bytes =
                 serialize_bounded(&value, self.audit_limits.max_event_bytes, "audit event")?;
-            let mut audit_file = self
-                .audit_file
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let open_error = match audit_file.as_mut() {
-                Some(_) => None,
-                None => match OpenOptions::new()
+            let mut audit_file = lock(&self.audit_file);
+            let open_result = match audit_file.as_mut() {
+                Some(_) => Ok(()),
+                None => OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(&self.audit_path)
-                {
-                    Ok(file) => {
-                        *audit_file = Some(file);
-                        None
-                    }
-                    Err(error) => Some(error),
-                },
+                    .map(|file| *audit_file = Some(file)),
             };
-            if let Some(error) = open_error {
+            if let Err(error) = open_result {
                 outcome = Err(error).at("open_audit", &self.audit_path);
             } else {
-                let mut audit_stats = self
-                    .audit_stats
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut audit_stats = lock(&self.audit_stats);
                 metrics.before_append(seq);
                 let mut stats = audit_stats.take().unwrap_or_default();
-                let limits = audit_append_limits(self.audit_limits);
+                let limits = audit_read_limits(self.audit_limits);
                 let file = audit_file.as_mut().ok_or(JournalError::InvalidPayload)?;
                 match append_serialized_json_line(file, bytes, &mut stats, limits)
                     .at("append_audit", &self.audit_path)
@@ -687,10 +735,7 @@ impl JournalWriter {
 
     fn degrade_audit(&self, kind: &str, error: &JournalError) -> Result<(), JournalError> {
         let first = {
-            let mut degraded = self
-                .audit_degraded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut degraded = lock(&self.audit_degraded);
             let first = !*degraded;
             *degraded = true;
             first
@@ -722,7 +767,7 @@ impl JournalWriter {
         state: &crate::RunState,
         limits: JournalLimits,
     ) -> Result<(), JournalError> {
-        let metadata = journal_path.parent().unwrap_or(Utf8Path::new(""));
+        let metadata = journal_dir(journal_path);
         if !mcp_url_pending::exists(metadata)? {
             return Ok(());
         }
@@ -772,32 +817,22 @@ impl JournalWriter {
         private_url: Option<(String, Value)>,
     ) -> Result<(), JournalError> {
         let payload = serialize_bounded(&payload, self.bounds.journal.max_event_bytes, "event")?;
-        let mut value = serde_json::from_slice::<Value>(&payload)?;
-        if !value.is_object() {
-            value = json!({ "value": value });
-        }
+        let mut value = event_value(&payload)?;
         let object = value.as_object_mut().ok_or(JournalError::InvalidPayload)?;
         // Cross-process serialization: hold the journal lock while
         // resynchronizing seq, appending, and persisting state.json.
         let _journal_guard = acquire_journal_lock(&self.journal_path)?;
-        let metrics = if metrics_index::relevant(kind) {
-            WriteGuard::acquire(&self.journal_path, &self.run_id)
-        } else {
-            WriteGuard::Unindexed
-        };
+        let metrics = metrics_guard(kind, &self.journal_path, &self.run_id);
         // Repair a torn tail under the same lock before assigning seq so a
         // crash fragment can never fuse with the next append into an
         // InvalidLine. The file handle uses O_APPEND, so truncation remains
         // correct for subsequent writes.
         repair_truncated_tail_locked(&self.journal_path, self.bounds.journal)?;
         let (line, event) = {
-            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut floor = self
-                .floor_len
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut file = lock(&self.file);
+            let mut state = lock(&self.state);
+            let mut stats = lock(&self.stats);
+            let mut floor = lock(&self.floor_len);
             // Byte-offset checkpoint (B09): every byte this writer ever
             // observed was a complete line or peer-torn residue the repair
             // above just stripped. A post-repair file shorter than the
@@ -842,45 +877,21 @@ impl JournalWriter {
             ) {
                 Ok(audit_tail) => state.audit_seq = state.audit_seq.max(audit_tail),
                 Err(_) => {
-                    *self
-                        .audit_degraded
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = true;
+                    *lock(&self.audit_degraded) = true;
                 }
             }
             // Seq overflow fails closed: wrapping would duplicate seq values
             // and fork journal state (E13).
-            let seq = state
-                .last_seq
-                .max(state.audit_seq)
-                .max(durable_seq)
-                .checked_add(1)
-                .ok_or_else(|| JournalError::InvalidEvent("journal seq overflowed".into()))?;
-            if let Some(payload_run_id) = object.get("run_id").and_then(Value::as_str)
-                && payload_run_id != self.run_id
-            {
-                return Err(JournalError::InvalidEvent(format!(
-                    "journal event run_id mismatch: expected `{}`, found `{payload_run_id}`",
-                    self.run_id
-                )));
-            }
+            let seq = next_seq(state.last_seq.max(state.audit_seq).max(durable_seq))?;
+            ensure_payload_run_id(object, &self.run_id)?;
             if api::is_terminal_event_kind(kind) {
                 set_terminal_metrics(object, &state.budget, &self.run_id, &self.journal_path)?;
             }
-            let event_run_id = self.run_id.clone();
-            stamp_event(object, kind, seq, &event_run_id);
-            let parent_scope = object
-                .get("node")
-                .and_then(Value::as_str)
-                .map(|node| format!("step:{node}"))
-                .unwrap_or_else(|| "run".to_string());
-            if !matches!(kind, "run_queued" | "run_started") {
-                object.insert(
-                    "parent_span_id".into(),
-                    Value::String(api::span_id_for_scope(&event_run_id, &parent_scope)),
-                );
+            stamp_event(object, kind, seq, &self.run_id);
+            if !is_admission_kind(kind) {
+                stamp_parent_span(object, &self.run_id);
             }
-            let metadata = self.journal_path.parent().unwrap_or(Utf8Path::new(""));
+            let metadata = journal_dir(&self.journal_path);
             let private_answer = if kind == "user_answered" {
                 mcp_url_pending::prepare_answer(metadata, &state, &mut value)?
             } else {
@@ -927,26 +938,23 @@ impl JournalWriter {
                 sync_journal(&file, &self.journal_path)?;
             }
             *state = next_state;
-            if retires_private_url || api::is_terminal_event_kind(kind) && kind != "run_interrupted"
-            {
+            let prunes_pending = api::is_terminal_event_kind(kind) && kind != "run_interrupted";
+            if retires_private_url || prunes_pending {
                 mcp_url_pending::prune(metadata, &state)?;
             }
-            if api::is_terminal_event_kind(kind) && kind != "run_interrupted" {
+            if prunes_pending {
                 crate::engine::prune_pending_payloads(metadata);
             }
             crate::RunState::persist_serialized_atomic(&self.state_path, &state_bytes)
                 .at("persist_run_state", &self.state_path)?;
-            self.trace_journal
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .persist(
-                    &mut state,
-                    &value,
-                    self.read_recorder.as_ref(),
-                    &self.journal_path,
-                    self.bounds.journal,
-                    &file,
-                );
+            lock(&self.trace_journal).persist(
+                &mut state,
+                &value,
+                self.read_recorder.as_ref(),
+                &self.journal_path,
+                self.bounds.journal,
+                &file,
+            );
             // Advance the truncation checkpoint only after the append and
             // its state persist both succeeded: this length is the new
             // floor every future resync must meet or exceed. The length is
@@ -1079,14 +1087,8 @@ impl JournalWriter {
         let bounds = limits.into();
         let limits = bounds.journal;
         validate_limits(limits)?;
-        if run_id.trim().is_empty() {
-            return Err(JournalError::InvalidEvent(
-                "journal run_id must be non-empty".into(),
-            ));
-        }
-        if let Some(parent) = journal_path.parent() {
-            std::fs::create_dir_all(parent).at("create_journal_directory", parent)?;
-        }
+        validate_run_id(run_id)?;
+        ensure_journal_directory(journal_path)?;
         let _journal_guard = acquire_journal_lock(journal_path)?;
         repair_truncated_tail_locked(journal_path, limits)?;
         let (mut state, mut stats) =
@@ -1096,13 +1098,7 @@ impl JournalWriter {
         if !reset_queue_required || state.pending_reset.is_some() {
             super::traces::overlay::complete(&state)?;
         }
-        if let Some(existing) = state.run_id.as_deref()
-            && existing != run_id
-        {
-            return Err(JournalError::InvalidEvent(format!(
-                "journal run_id mismatch: expected `{run_id}`, found `{existing}`"
-            )));
-        }
+        ensure_state_run_id(&state, run_id)?;
         // Control mutations persist state.json; preserve the observation
         // seq recovered from the sibling stream so a later audit append
         // cannot reuse a seq. A stream that cannot be resolved keeps the
@@ -1129,19 +1125,9 @@ impl JournalWriter {
         // reject the whole batch before anything appends.
         let mut normalized = Vec::with_capacity(events.len());
         for (kind, mut value) in events {
-            if !value.is_object() {
-                value = json!({ "value": value });
-            }
-            {
-                let object = value.as_object_mut().ok_or(JournalError::InvalidPayload)?;
-                if let Some(payload_run_id) = object.get("run_id").and_then(Value::as_str)
-                    && payload_run_id != run_id
-                {
-                    return Err(JournalError::InvalidEvent(format!(
-                        "journal event run_id mismatch: expected `{run_id}`, found `{payload_run_id}`"
-                    )));
-                }
-            }
+            ensure_object(&mut value);
+            let object = value.as_object().ok_or(JournalError::InvalidPayload)?;
+            ensure_payload_run_id(object, run_id)?;
             normalized.push((kind, value));
         }
         // The batch continues the run unless it seals it: clear a stale
@@ -1155,12 +1141,8 @@ impl JournalWriter {
         if !batch_seals_run {
             clear_clean_shutdown_marker(journal_path)?;
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(journal_path)
-            .at("open_journal", journal_path)?;
-        let event_run_id = run_id.to_string();
+        let mut file = open_journal(journal_path)?;
+        let metadata = journal_dir(journal_path);
         let mut appended = Vec::with_capacity(normalized.len());
         let mut needs_sync = false;
         // One shared lease probe for the whole relevant portion of the batch.
@@ -1173,11 +1155,7 @@ impl JournalWriter {
             // stream shares this seq space, so the next seq clears both
             // counters. Seq overflow fails closed instead of wrapping into
             // duplicates (E13).
-            let seq = state
-                .last_seq
-                .max(state.audit_seq)
-                .checked_add(1)
-                .ok_or_else(|| JournalError::InvalidEvent("journal seq overflowed".into()))?;
+            let seq = next_seq(state.last_seq.max(state.audit_seq))?;
             {
                 let object = value.as_object_mut().ok_or(JournalError::InvalidPayload)?;
                 // Recovery may deliberately leave totals unavailable. A supplied
@@ -1187,9 +1165,8 @@ impl JournalWriter {
                 {
                     set_terminal_metrics(object, &state.budget, run_id, journal_path)?;
                 }
-                stamp_event(object, kind, seq, &event_run_id);
+                stamp_event(object, kind, seq, run_id);
             }
-            let metadata = journal_path.parent().unwrap_or(Utf8Path::new(""));
             let private_answer = if kind == "user_answered" {
                 mcp_url_pending::prepare_answer(metadata, &state, &mut value)?
             } else {
@@ -1229,7 +1206,6 @@ impl JournalWriter {
         // its shutdown claim.
         if batch_seals_run {
             if !matches!(state.terminal, Some(crate::TerminalState::Interrupted)) {
-                let metadata = journal_path.parent().unwrap_or(Utf8Path::new(""));
                 mcp_url_pending::prune(metadata, &state)?;
                 crate::engine::prune_pending_payloads(metadata);
             }
@@ -1281,19 +1257,14 @@ impl JournalWriter {
 
     /// Read one operation's status without cloning the folded run state.
     pub fn operation_status(&self, operation_id: &str) -> Option<crate::OperationStatus> {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
             .operation_records
             .get(operation_id)
             .map(|record| record.status)
     }
 
     pub fn state(&self) -> crate::RunState {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.state).clone()
     }
 }
 
@@ -1341,11 +1312,6 @@ pub(crate) fn audit_read_limits(limits: policy::AuditLimits) -> JournalLimits {
         max_state_bytes: None,
         scan_window_bytes: None,
     }
-}
-
-/// Limits enforced while appending observation records.
-pub(crate) fn audit_append_limits(limits: policy::AuditLimits) -> JournalLimits {
-    audit_read_limits(limits)
 }
 
 pub(crate) fn validate_limits(limits: JournalLimits) -> Result<(), JournalError> {
