@@ -4,8 +4,8 @@ use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, CancelTaskParams, CancelTaskRequest,
     CancelledNotification, CancelledNotificationParam, ClientRequest, ErrorCode, GetExtensions,
     GetMeta, GetTaskParams, GetTaskRequest, InputRequest, InputResponses, PaginatedRequestParams,
-    ProtocolVersion, RequestId, ServerResult, SubscriptionFilter, TaskPayload, Tool,
-    UpdateTaskParams, UpdateTaskRequest,
+    ProtocolVersion, RequestId, ServerPeerInfo, ServerResult, SubscriptionFilter, TaskPayload,
+    Tool, UpdateTaskParams, UpdateTaskRequest,
 };
 use rmcp::service::{
     ClientLifecycleMode, ClientServiceExt as _, Peer, PeerRequestOptions, RequestHandle,
@@ -41,81 +41,57 @@ use super::validate::{oauth_session_credential_error, oauth_session_open_error};
 /// consult it and keep the real transport close result.
 #[cfg(feature = "test-probe")]
 pub(crate) mod close_probe {
-    use std::cell::Cell;
+    /// One thread-local probe flag with its arming guard, accessors and reset.
+    macro_rules! close_flag {
+        ($guard:ident, $fail:ident, $should:ident, $flag:ident, $doc:literal) => {
+            thread_local! {
+                static $flag: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
 
-    thread_local! {
-        static FAIL_CLOSE: Cell<bool> = const { Cell::new(false) };
+            #[doc = $doc]
+            pub struct $guard;
+
+            pub fn $fail() -> $guard {
+                $flag.set(true);
+                $guard
+            }
+
+            pub(crate) fn $should() -> bool {
+                $flag.get()
+            }
+
+            impl Drop for $guard {
+                fn drop(&mut self) {
+                    $flag.set(false);
+                }
+            }
+        };
     }
+
+    close_flag!(
+        FailClose,
+        fail_close,
+        should_fail_close,
+        FAIL_CLOSE,
+        "Makes an owned stdio transport's close fail for as long as this guard is alive, so the session cannot confirm that its child was cleaned up."
+    );
+
+    close_flag!(
+        FailSessionClose,
+        fail_session_close,
+        should_fail_session_close,
+        FAIL_SESSION_CLOSE,
+        "Makes an owned session's close fail for as long as this guard is alive, so the best-effort cancel path observes a genuine close error."
+    );
 
     #[cfg(unix)]
-    thread_local! {
-        static FAIL_GROUP_SIGNAL: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Makes an owned stdio transport's close fail for as long as this guard
-    /// is alive, so the session cannot confirm that its child was cleaned up.
-    pub struct FailClose;
-
-    pub fn fail_close() -> FailClose {
-        FAIL_CLOSE.set(true);
-        FailClose
-    }
-
-    pub(crate) fn should_fail_close() -> bool {
-        FAIL_CLOSE.get()
-    }
-
-    thread_local! {
-        static FAIL_SESSION_CLOSE: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Makes an owned session's close fail for as long as this guard is
-    /// alive, so the best-effort cancel path observes a genuine close error.
-    pub struct FailSessionClose;
-
-    pub fn fail_session_close() -> FailSessionClose {
-        FAIL_SESSION_CLOSE.set(true);
-        FailSessionClose
-    }
-
-    pub(crate) fn should_fail_session_close() -> bool {
-        FAIL_SESSION_CLOSE.get()
-    }
-
-    impl Drop for FailSessionClose {
-        fn drop(&mut self) {
-            FAIL_SESSION_CLOSE.set(false);
-        }
-    }
-
-    impl Drop for FailClose {
-        fn drop(&mut self) {
-            FAIL_CLOSE.set(false);
-        }
-    }
-
-    /// Makes a stdio transport's process-group signal fail for as long as this
-    /// guard is alive, so the close cannot be confirmed.
-    #[cfg(unix)]
-    pub struct FailGroupSignal;
-
-    #[cfg(unix)]
-    pub fn fail_group_signal() -> FailGroupSignal {
-        FAIL_GROUP_SIGNAL.set(true);
-        FailGroupSignal
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn should_fail_group_signal() -> bool {
-        FAIL_GROUP_SIGNAL.get()
-    }
-
-    #[cfg(unix)]
-    impl Drop for FailGroupSignal {
-        fn drop(&mut self) {
-            FAIL_GROUP_SIGNAL.set(false);
-        }
-    }
+    close_flag!(
+        FailGroupSignal,
+        fail_group_signal,
+        should_fail_group_signal,
+        FAIL_GROUP_SIGNAL,
+        "Makes a stdio transport's process-group signal fail for as long as this guard is alive, so the close cannot be confirmed."
+    );
 }
 
 #[cfg(feature = "test-probe")]
@@ -126,6 +102,7 @@ pub use close_probe::fail_group_signal;
 pub use close_probe::fail_session_close;
 
 pub(crate) const TASK_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct McpSession {
     pub(crate) profile: McpProfile,
@@ -159,12 +136,8 @@ impl<F: FnOnce() -> bool> Drop for TerminalTaskPoll<'_, F> {
     fn drop(&mut self) {
         if let Some(handle) = self.handle
             && self.is_terminal.take().is_some_and(|test| test())
-            && handle.matches_recipient(
-                self.session.task_recipient_scope(),
-                &self.session.task_origin,
-            )
         {
-            self.session.queue_poll_cancel(handle);
+            self.session.cancel_task(handle);
         }
     }
 }
@@ -184,9 +157,8 @@ impl Drop for UnreturnedTask<'_> {
 }
 
 async fn finish_poll_cancels(cancels: &mut Vec<JoinHandle<()>>) {
-    while let Some(cancel) = cancels.last_mut() {
+    while let Some(cancel) = cancels.pop() {
         let _ = cancel.await;
-        cancels.pop();
     }
 }
 
@@ -204,40 +176,32 @@ impl McpSession {
     {
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(tokio::time::Instant::now(), seconds);
-        let sensitive_values = {
-            #[cfg(feature = "mcp-oauth")]
-            {
-                // Preserve the typed `AuthError` for OAuth without reparsing
-                // `McpError` text. Cancellation and timeout are mapped here
-                // before any `AuthError` exists, so they cannot be
-                // misclassified as authorization-required.
-                if let CredentialGuard::OAuth(client) = &credential_guard {
-                    let token = tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => return Err(McpError::Canceled),
-                        _ = wait_for_deadline(deadline) => {
-                            return Err(McpError::TimedOut { seconds });
-                        }
-                        result = client.get_access_token() => result.map_err(|error| {
-                            oauth_session_credential_error(
-                                profile.id(),
-                                profile.spec.auth,
-                                error,
-                            )
-                        })?,
-                    };
-                    vec![token]
-                } else {
-                    bounded_credential_values(&credential_guard, &cancellation, seconds, deadline)
-                        .await?
-                }
+        // Preserve the typed `AuthError` for OAuth without reparsing `McpError`
+        // text. Cancellation and timeout are mapped here before any `AuthError`
+        // exists, so they cannot be misclassified as authorization-required.
+        #[cfg(feature = "mcp-oauth")]
+        let sensitive_values = match &credential_guard {
+            CredentialGuard::OAuth(client) => {
+                let token = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(McpError::Canceled),
+                    _ = wait_for_deadline(deadline) => {
+                        return Err(McpError::TimedOut { seconds });
+                    }
+                    result = client.get_access_token() => result.map_err(|error| {
+                        oauth_session_credential_error(profile.id(), profile.spec.auth, error)
+                    })?,
+                };
+                vec![token]
             }
-            #[cfg(not(feature = "mcp-oauth"))]
-            {
+            _ => {
                 bounded_credential_values(&credential_guard, &cancellation, seconds, deadline)
                     .await?
             }
         };
+        #[cfg(not(feature = "mcp-oauth"))]
+        let sensitive_values =
+            bounded_credential_values(&credential_guard, &cancellation, seconds, deadline).await?;
         let client = tokio::select! {
             _ = cancellation.cancelled() => return Err(McpError::Canceled),
             result = tokio::time::timeout(
@@ -302,14 +266,27 @@ impl McpSession {
             .map_err(|_| McpError::TimedOut { seconds })?
     }
 
+    fn client(&self) -> &RunningService<RoleClient, McpClient> {
+        self.client.as_ref().expect("active MCP client")
+    }
+
+    fn peer_info(&self) -> Option<Arc<ServerPeerInfo>> {
+        self.client().peer().peer_info()
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        deadline_after(
+            tokio::time::Instant::now(),
+            self.profile.spec.timeout_seconds,
+        )
+    }
+
     pub fn server_id(&self) -> &str {
         self.profile.id()
     }
 
     pub fn protocol_version(&self) -> Option<String> {
-        self.client
-            .as_ref()
-            .and_then(|client| client.peer().peer_info())
+        self.peer_info()
             .map(|info| info.protocol_version.as_str().to_string())
     }
 
@@ -317,9 +294,7 @@ impl McpSession {
     /// peer information stays unknown so callers can fail closed before a
     /// potentially non-idempotent re-entry.
     pub fn supports_tasks(&self) -> Option<bool> {
-        self.client
-            .as_ref()
-            .and_then(|client| client.peer().peer_info())
+        self.peer_info()
             .map(|info| info.capabilities.supports_tasks())
     }
 
@@ -347,11 +322,10 @@ impl McpSession {
     /// notifications use the handler; modern notifications require an acknowledged
     /// listen filter. A server without support keeps a static list.
     pub async fn watch_tool_list(&mut self) -> Result<bool, McpError> {
-        let client = self.client.as_ref().expect("active MCP client");
-        if client.service().tool_list_changes.get().is_some() {
+        if self.client().service().tool_list_changes.get().is_some() {
             return Ok(true);
         }
-        let Some(info) = client.peer().peer_info() else {
+        let Some(info) = self.peer_info() else {
             return Ok(false);
         };
         let filter = SubscriptionFilter::builder().tools_list_changed().build();
@@ -361,12 +335,12 @@ impl McpSession {
         let changes = watch::Sender::new(Some(0u64));
         if info.protocol_version >= ProtocolVersion::V_2026_07_28 {
             let seconds = self.profile.spec.timeout_seconds;
-            let deadline = deadline_after(tokio::time::Instant::now(), seconds);
+            let deadline = self.deadline();
             let mut subscription = tokio::select! {
                 biased;
                 _ = self.cancellation.cancelled() => return Err(McpError::Canceled),
                 _ = wait_for_deadline(deadline) => return Err(McpError::TimedOut { seconds }),
-                result = client.peer().listen(filter) => match result {
+                result = self.client().peer().listen(filter) => match result {
                     Ok(subscription) => subscription,
                     Err(ServiceError::McpError(error)) if error.code == ErrorCode::METHOD_NOT_FOUND => return Ok(false),
                     Err(_) => return Err(McpError::ProtocolIncompatible { stage: "subscriptions/listen" }),
@@ -393,16 +367,14 @@ impl McpSession {
                 changes.send_replace(None);
             }));
         }
-        let _ = client.service().tool_list_changes.set(changes);
+        let _ = self.client().service().tool_list_changes.set(changes);
         Ok(true)
     }
 
     /// Coalesced revision of the session's list, or `None` if its watch ended.
     /// Sessions without notification support keep revision zero.
     pub fn tool_list_revision(&self) -> Option<u64> {
-        self.client
-            .as_ref()
-            .expect("active MCP client")
+        self.client()
             .service()
             .tool_list_changes
             .get()
@@ -411,9 +383,11 @@ impl McpSession {
 
     pub async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
         let seconds = self.profile.spec.timeout_seconds;
-        let deadline = deadline_after(tokio::time::Instant::now(), seconds);
+        let deadline = self.deadline();
         let mut sensitive_values = self.sensitive_values_until(deadline).await?;
         let page_limit = self.profile.spec.tools_list_page_limit;
+        let server_id = self.profile.id();
+        let max_response_bytes = self.profile.spec.max_response_bytes;
         let mut cursor = None;
         let mut seen_cursors = BTreeSet::new();
         let mut seen_tool_names = BTreeSet::new();
@@ -433,7 +407,7 @@ impl McpSession {
                     // later catalog refresh can retry on this session.
                     return Err(McpError::TimedOut { seconds });
                 },
-                result = self.client.as_ref().expect("active MCP client").list_tools(Some(
+                result = self.client().list_tools(Some(
                     PaginatedRequestParams::default().with_cursor(cursor.clone()),
                 )) => result
                     .map_err(|error| guarded_service_error(error, "tools/list", &sensitive_values, self.profile.url.as_ref()))?,
@@ -451,49 +425,41 @@ impl McpSession {
             )?;
             for tool in page_tools {
                 if !seen_tool_names.insert(tool.name.clone()) {
-                    return Err(McpError::Transport(format!(
-                        "MCP server `{}` returned a duplicate tools/list name",
-                        self.profile.id()
-                    )));
+                    return Err(server_error(
+                        server_id,
+                        "returned a duplicate tools/list name",
+                    ));
                 }
                 append_tool_within_response_limit(
                     &mut tools,
                     &mut encoded_size,
                     tool,
-                    self.profile.spec.max_response_bytes,
-                    self.profile.id(),
+                    max_response_bytes,
+                    server_id,
                 )?;
             }
-            ensure_tool_list_within_response_limit(
-                encoded_size,
-                self.profile.spec.max_response_bytes,
-                self.profile.id(),
-            )?;
+            ensure_tool_list_within_response_limit(encoded_size, max_response_bytes, server_id)?;
             let Some(next) = result.next_cursor else {
                 return Ok(tools);
             };
             if seen_cursors.contains(&next) {
-                return Err(McpError::Transport(format!(
-                    "MCP server `{}` repeated a tools/list cursor",
-                    self.profile.id()
-                )));
+                return Err(server_error(server_id, "repeated a tools/list cursor"));
             }
             let cursor_bytes = seen_cursor_bytes.saturating_add(next.len());
-            if cursor_bytes > self.profile.spec.max_response_bytes {
-                return Err(McpError::Transport(format!(
-                    "MCP server `{}` tools/list cursors exceeded {} bytes",
-                    self.profile.id(),
-                    self.profile.spec.max_response_bytes
-                )));
+            if cursor_bytes > max_response_bytes {
+                return Err(server_error(
+                    server_id,
+                    format_args!("tools/list cursors exceeded {max_response_bytes} bytes"),
+                ));
             }
             seen_cursor_bytes = cursor_bytes;
             seen_cursors.insert(next.clone());
             cursor = Some(next);
         }
-        Err(McpError::Transport(format!(
-            "MCP server `{}` tools/list exceeded {page_limit} pages",
-            self.profile.id()
-        )))
+        Err(server_error(
+            server_id,
+            format_args!("tools/list exceeded {page_limit} pages"),
+        ))
     }
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
@@ -628,10 +594,7 @@ impl McpSession {
         mut input: McpCallInput<'_>,
         mode: ToolCallMode,
     ) -> Result<McpCallOutcome, McpError> {
-        let deadline = deadline_after(
-            tokio::time::Instant::now(),
-            self.profile.spec.timeout_seconds,
-        );
+        let deadline = self.deadline();
         if !self.profile.spec.propagate_trace_context {
             input.traceparent = None;
         }
@@ -691,20 +654,12 @@ impl McpSession {
                         session: self,
                         handle: (!terminal).then_some(&handle),
                     };
-                    if self
-                        .check_tool_response(&handle, "task handle", &sensitive_values)
-                        .is_err()
-                        || self.supports_tasks() != Some(true)
-                    {
+                    self.check_task_handle(&handle, &sensitive_values)?;
+                    if self.supports_tasks() != Some(true) {
                         return Err(McpError::TaskUnrecoverable);
                     }
                     let current = self.sensitive_values_until(deadline).await?;
-                    if self
-                        .check_tool_response(&handle, "task handle", &current)
-                        .is_err()
-                    {
-                        return Err(McpError::TaskUnrecoverable);
-                    }
+                    self.check_task_handle(&handle, &current)?;
                     if !matches!(mode, ToolCallMode::DriveTask) {
                         unreturned.handle = None;
                         drop(unreturned);
@@ -772,14 +727,24 @@ impl McpSession {
     ) -> Result<(), McpError> {
         let encoded =
             serde_json::to_string(value).map_err(|error| McpError::Transport(error.to_string()))?;
-        if encoded.len() > self.profile.spec.max_response_bytes {
-            return Err(McpError::Transport(format!(
-                "MCP server `{}` {label} exceeded {} bytes",
+        let max_response_bytes = self.profile.spec.max_response_bytes;
+        if encoded.len() > max_response_bytes {
+            return Err(server_error(
                 self.profile.id(),
-                self.profile.spec.max_response_bytes
-            )));
+                format_args!("{label} exceeded {max_response_bytes} bytes"),
+            ));
         }
         reject_credential_reflection_in_encoded(&encoded, sensitive_values)
+    }
+
+    /// A task handle the caller cannot safely resume is never retryable.
+    fn check_task_handle(
+        &self,
+        handle: &McpTaskHandle,
+        sensitive_values: &[String],
+    ) -> Result<(), McpError> {
+        self.check_tool_response(handle, "task handle", sensitive_values)
+            .map_err(|_| McpError::TaskUnrecoverable)
     }
 
     async fn start_tool_call(
@@ -790,7 +755,6 @@ impl McpSession {
         deadline: Option<tokio::time::Instant>,
         revision: Option<u64>,
     ) -> Result<ToolCallResult, McpError> {
-        let client = self.client.as_ref().expect("active MCP client");
         let (request, generation) = self.track_tool_call(params);
         let initial = tokio::select! {
             biased;
@@ -803,7 +767,7 @@ impl McpSession {
                 return Err(McpError::TimedOut { seconds: self.profile.spec.timeout_seconds });
             }
             result = async {
-                let peer = client.peer();
+                let peer = self.client().peer();
                 let map_error = |error| guarded_service_error(error, "tools/call", sensitive_values, self.profile.url.as_ref());
                 let mut queue = std::pin::pin!(queue_private_request(peer, request.into(), None, traceparent));
                 let handle = poll_fn(|cx| {
@@ -886,7 +850,6 @@ impl McpSession {
             ..
         } = input;
         let traceparent = traceparent.as_deref();
-        let peer = self.client.as_ref().expect("active MCP client").peer();
         let task_id = handle.task_id();
         let polling = async {
             let mut poll_interval = handle.poll_interval_ms();
@@ -895,22 +858,14 @@ impl McpSession {
                 tokio::time::sleep(Duration::from_millis(poll_interval)).await;
                 let current_sensitive_values = self.credential_guard.values().await?;
                 let result = send_private_request(
-                    peer,
+                    self.client().peer(),
                     GetTaskRequest::new(GetTaskParams::new(task_id)).into(),
                     handle.session_pin(),
                     traceparent,
                 )
                 .await
                 .map_err(|error| {
-                    sanitize_task_error(
-                        guarded_service_error(
-                            error,
-                            "tasks/get",
-                            &current_sensitive_values,
-                            self.profile.url.as_ref(),
-                        ),
-                        task_id,
-                    )
+                    self.task_service_error(error, "tasks/get", &current_sensitive_values, task_id)
                 })?;
                 let ServerResult::GetTaskResult(result) = result else {
                     return Err(McpError::Transport(
@@ -981,18 +936,11 @@ impl McpSession {
                                 )?;
                                 for id in responses.keys() {
                                     if let Some(request) = input.input_requests.get(id) {
-                                        let request =
-                                            serde_json::to_value(request).map_err(|_| {
-                                                McpError::Transport(
-                                                    "MCP task input request could not be encoded"
-                                                        .into(),
-                                                )
-                                            })?;
-                                        answered.insert(id.clone(), request);
+                                        answered.insert(id.clone(), request.clone());
                                     }
                                 }
                                 let result = send_private_request(
-                                    peer,
+                                    self.client().peer(),
                                     UpdateTaskRequest::new(UpdateTaskParams::new(
                                         task_id, responses,
                                     ))
@@ -1002,13 +950,10 @@ impl McpSession {
                                 )
                                 .await
                                 .map_err(|error| {
-                                    sanitize_task_error(
-                                        guarded_service_error(
-                                            error,
-                                            "tasks/update",
-                                            &current_sensitive_values,
-                                            self.profile.url.as_ref(),
-                                        ),
+                                    self.task_service_error(
+                                        error,
+                                        "tasks/update",
+                                        &current_sensitive_values,
                                         task_id,
                                     )
                                 })?;
@@ -1025,22 +970,11 @@ impl McpSession {
                         }
                         // The ack is eventually consistent; don't ask again for
                         // input already sent during this resume attempt.
-                        if !input.input_requests.is_empty() {
-                            let mut current = BTreeMap::new();
-                            for (id, request) in input.input_requests {
-                                let encoded = serde_json::to_value(&request).map_err(|_| {
-                                    McpError::Transport(
-                                        "MCP task input request could not be encoded".into(),
-                                    )
-                                })?;
-                                if answered.get(&id) != Some(&encoded) {
-                                    current.insert(id, request);
-                                }
-                            }
-                            input.input_requests = current;
-                            if input.input_requests.is_empty() {
-                                continue;
-                            }
+                        input
+                            .input_requests
+                            .retain(|id, request| answered.get(id) != Some(request));
+                        if input.input_requests.is_empty() {
+                            continue;
                         }
                         return Ok(ToolCallResult::InputRequired(input));
                     }
@@ -1075,6 +1009,19 @@ impl McpSession {
             }
             result = polling => result,
         }
+    }
+
+    fn task_service_error(
+        &self,
+        error: ServiceError,
+        stage: &'static str,
+        sensitive_values: &[String],
+        task_id: &str,
+    ) -> McpError {
+        sanitize_task_error(
+            guarded_service_error(error, stage, sensitive_values, self.profile.url.as_ref()),
+            task_id,
+        )
     }
 
     /// Start best-effort remote task cleanup without delaying the call's
@@ -1118,13 +1065,12 @@ impl McpSession {
                 return Ok(());
             }
             let sensitive_values = self.sensitive_values_until(None).await?;
-            let error = guarded_service_error(
+            return Err(self.task_service_error(
                 error,
                 "tasks/cancel",
                 &sensitive_values,
-                self.profile.url.as_ref(),
-            );
-            return Err(sanitize_task_error(error, handle.task_id()));
+                handle.task_id(),
+            ));
         }
         Ok(())
     }
@@ -1142,19 +1088,17 @@ impl McpSession {
                 "injected MCP session close failure".into(),
             ));
         }
-        if let Some(listener) = &mut self.tool_list_listener {
+        if let Some(listener) = self.tool_list_listener.take() {
             listener.abort();
             // Dropping the SDK subscription unregisters it and requests cancellation.
             let _ = listener.await;
         }
-        self.tool_list_listener = None;
         finish_poll_cancels(self.poll_cancels.get_mut().unwrap()).await;
         let sensitive_values = self.sensitive_values_for_close().await?;
-        let result = self
-            .client
+        self.client
             .take()
             .expect("active MCP client")
-            .close_with_timeout(Duration::from_secs(5))
+            .close_with_timeout(CLOSE_TIMEOUT)
             .await
             .map_err(|error| {
                 guarded_transport_error_with_chain(
@@ -1162,10 +1106,10 @@ impl McpSession {
                     &sensitive_values,
                     self.profile.url.as_ref(),
                 )
+            })?
+            .ok_or(McpError::TimedOut {
+                seconds: CLOSE_TIMEOUT.as_secs(),
             })?;
-        if result.is_none() {
-            return Err(McpError::TimedOut { seconds: 5 });
-        }
         // The SDK service loop logs a failed transport close but still
         // reports a completed close. Only a confirmed owned close may settle
         // the launch; without a receipt (HTTP) the SDK result stands alone.
@@ -1463,10 +1407,15 @@ fn ensure_tool_list_within_response_limit(
     }
 }
 
+fn server_error(server_id: &str, detail: impl std::fmt::Display) -> McpError {
+    McpError::Transport(format!("MCP server `{server_id}` {detail}"))
+}
+
 fn tool_list_exceeded_error(server_id: &str, max_response_bytes: usize) -> McpError {
-    McpError::Transport(format!(
-        "MCP server `{server_id}` tool list exceeded {max_response_bytes} bytes"
-    ))
+    server_error(
+        server_id,
+        format_args!("tool list exceeded {max_response_bytes} bytes"),
+    )
 }
 
 impl From<Tool> for McpTool {
