@@ -21,6 +21,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use engine::JournalIdentity;
 use engine::RunState;
 use serde_json::Value;
+use sha2::Digest as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -210,6 +211,19 @@ struct Entry {
     bytes: usize,
     used: Instant,
 }
+
+impl Entry {
+    /// Charge for one cached entry: the retained payload plus the journal
+    /// path and map/LRU bookkeeping kept alive with it.
+    fn charge(path: &Utf8Path, payload: usize) -> usize {
+        payload + 2 * path.as_str().len() + std::mem::size_of::<Self>() + 256
+    }
+}
+
+fn list_payload(item: &api::RunListItem) -> usize {
+    item.run_id.capacity() + item.generator_id.capacity() + item.started_at.capacity()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IndexScope {
     Exclusive,
@@ -254,6 +268,28 @@ impl Cache {
 
     fn total_index_bytes(&self) -> usize {
         self.index_bytes.saturating_add(self.gen_index_bytes)
+    }
+
+    /// Drop every cached index fact and invalidate in-flight scans.
+    fn invalidate(&mut self) {
+        self.clear_index();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Whether charging `bytes` more would exceed the byte budget shared by
+    /// views and index storage.
+    fn over_budget(&self, max_bytes: usize, bytes: usize) -> bool {
+        self.bytes
+            .saturating_add(self.total_index_bytes())
+            .saturating_add(bytes)
+            > max_bytes
+    }
+
+    /// Evict the least recently used view, if any.
+    fn evict_oldest(&mut self) {
+        if let Some(((_, oldest), _)) = self.recency.pop_first() {
+            self.remove(&oldest);
+        }
     }
 
     fn ordered_keys<'a>(
@@ -358,10 +394,10 @@ impl ReadStore {
         }
     }
     pub fn read(&self, directory: &Utf8Path) -> Result<Arc<RunReadView>, ServiceError> {
-        match self.read_cached(directory, false)? {
-            CachedView::Full(view) => Ok(view),
-            CachedView::List(_) => unreachable!(),
-        }
+        let CachedView::Full(view) = self.read_cached_stamped(directory, false)?.0 else {
+            unreachable!()
+        };
+        Ok(view)
     }
     pub fn list_item(&self, directory: &Utf8Path) -> Result<api::RunListItem, ServiceError> {
         Ok(self.list_item_stamped(directory)?.0)
@@ -384,9 +420,7 @@ impl ReadStore {
         Ok((item, stamp))
     }
     pub fn invalidate_index(&self) {
-        let mut cache = self.lock();
-        cache.clear_index();
-        cache.revision = cache.revision.wrapping_add(1);
+        self.lock().invalidate();
     }
     /// Snapshot the fenced stamp validation under one cache lock. A missing
     /// complete index stays cheap (`NoIndex`); active writers drop the index
@@ -401,8 +435,7 @@ impl ReadStore {
             return StampValidation::NoIndex;
         }
         if cache.writers != 0 {
-            cache.clear_index();
-            cache.revision = cache.revision.wrapping_add(1);
+            cache.invalidate();
             return StampValidation::Dropped;
         }
         StampValidation::Pending {
@@ -440,8 +473,7 @@ impl ReadStore {
             return false;
         }
         if stale || cache.writers != 0 || cache.revision != revision {
-            cache.clear_index();
-            cache.revision = cache.revision.wrapping_add(1);
+            cache.invalidate();
             true
         } else {
             false
@@ -483,9 +515,8 @@ impl ReadStore {
     /// membership after rebuilding from authoritative journals.
     pub fn disable_index(&self) {
         let mut cache = self.lock();
-        cache.clear_index();
+        cache.invalidate();
         cache.disabled = true;
-        cache.revision = cache.revision.wrapping_add(1);
     }
     pub fn membership_write(self: &Arc<Self>) -> MembershipWrite {
         let mut cache = self.lock();
@@ -571,16 +602,7 @@ impl ReadStore {
                         .take(count)
                         .map(|key| (key.clone(), want.clone()))
                         .collect();
-                #[cfg(test)]
-                self.filtered_keys_scanned.fetch_add(
-                    candidates.len() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                *cursor = candidates
-                    .last()
-                    .filter(|_| candidates.len() == count)
-                    .map(|(key, _)| key.clone());
-                return Some(candidates);
+                return self.finish_candidates(cursor, candidates, count);
             }
             // The secondary order was dropped to keep the complete global
             // index within budget: scan and filter the global order instead
@@ -621,6 +643,17 @@ impl ReadStore {
                     (key.clone(), generator.clone())
                 })
                 .collect();
+        self.finish_candidates(cursor, candidates, count)
+    }
+
+    /// Publish one taken page: record the scan for tests and advance the
+    /// cursor only across a full batch, so a short page ends pagination.
+    fn finish_candidates(
+        &self,
+        cursor: &mut Option<RunKey>,
+        candidates: Vec<(RunKey, String)>,
+        count: usize,
+    ) -> Option<Vec<(RunKey, String)>> {
         #[cfg(test)]
         self.filtered_keys_scanned.fetch_add(
             candidates.len() as u64,
@@ -632,6 +665,7 @@ impl ReadStore {
             .map(|(key, _)| key.clone());
         Some(candidates)
     }
+
     fn retain_fact(
         &self,
         cache: &mut Cache,
@@ -660,6 +694,7 @@ impl ReadStore {
             }
         }
         let base = Self::base_bytes(&name, &fact.0, &fact.1);
+        let secondary = Self::gen_bytes(&name, &fact.0, &fact.1);
         // The base global index must fit on its own; only then is the global
         // order worth keeping. Clearing both indexes stays reserved for this
         // case and for explicit invalidation.
@@ -667,39 +702,19 @@ impl ReadStore {
             cache.clear_index();
             return false;
         }
-        if tracks_generators {
-            let secondary = Self::gen_bytes(&name, &fact.0, &fact.1);
-            if cache
-                .bytes
-                .saturating_add(cache.total_index_bytes())
-                .saturating_add(base)
-                .saturating_add(secondary)
-                > self.max_bytes
-            {
-                // Only the combined charge overflows: drop the secondary
-                // order and keep the complete global facts/order warm.
-                cache.clear_generator_order();
-            }
+        if tracks_generators && cache.over_budget(self.max_bytes, base.saturating_add(secondary)) {
+            // Only the combined charge overflows: drop the secondary
+            // order and keep the complete global facts/order warm.
+            cache.clear_generator_order();
         }
         let tracks_generators = cache.order_by_generator.is_some();
-        let bytes = base.saturating_add(if tracks_generators {
-            Self::gen_bytes(&name, &fact.0, &fact.1)
-        } else {
-            0
-        });
-        while cache
-            .bytes
-            .saturating_add(cache.total_index_bytes())
-            .saturating_add(bytes)
-            > self.max_bytes
-        {
-            let ((_, oldest), _) = cache.recency.pop_first().unwrap();
-            cache.remove(&oldest);
+        let bytes = base.saturating_add(if tracks_generators { secondary } else { 0 });
+        while cache.over_budget(self.max_bytes, bytes) {
+            cache.evict_oldest();
         }
         cache.index_bytes = cache.index_bytes.saturating_add(base);
         let key = (fact.0.clone(), name.clone());
         if let Some(order) = &mut cache.order_by_generator {
-            let secondary = Self::gen_bytes(&name, &fact.0, &fact.1);
             order.entry(fact.1.clone()).or_default().insert(key.clone());
             cache.gen_index_bytes = cache.gen_index_bytes.saturating_add(secondary);
         }
@@ -759,9 +774,6 @@ impl ReadStore {
             entries.remove(&path);
         }
     }
-    fn read_cached(&self, directory: &Utf8Path, list: bool) -> Result<CachedView, ServiceError> {
-        Ok(self.read_cached_stamped(directory, list)?.0)
-    }
     /// Read the journal through one open handle and stamp the view with
     /// that handle's [`Revision`], so published ordering facts stay
     /// associated with the file that was actually read.
@@ -788,7 +800,6 @@ impl ReadStore {
         .ok()
     }
     fn identity_fingerprint(bytes: &[u8]) -> [u8; 32] {
-        use sha2::Digest as _;
         sha2::Sha256::digest(bytes).into()
     }
     fn identity_from_bytes(bytes: Option<&[u8]>) -> Result<JournalIdentity, ServiceError> {
@@ -812,86 +823,20 @@ impl ReadStore {
     ) -> Result<engine::JournalLimits, ServiceError> {
         Ok(Self::resolve_bounds(run_dir)?.journal)
     }
-    fn read_cached_inner(
+    /// Resume a cached full view when the journal only grew. Inode and size
+    /// alone do not prove the prefix, so the cached digest over the first
+    /// `entry.revision.len` bytes is verified before folding only the tail.
+    fn resume_prefix(
         &self,
-        directory: &Utf8Path,
-        list: bool,
-    ) -> Result<(CachedView, Revision), ServiceError> {
-        use std::hash::{Hash, Hasher};
-        let path = run_meta_dir(directory).join("journal.jsonl");
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        path.hash(&mut hash);
-        let _flight = self.shards[hash.finish() as usize % self.shards.len()]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut file = File::open(&path)?;
-        let revision = Revision::of(&file)?;
-        // The single sidecar read for this cached read: the same bytes feed
-        // the cache fingerprint and, on a miss, limit resolution.
-        let sidecar = Self::read_identity_bytes(directory);
-        let identity_fp: Option<[u8; 32]> = sidecar
-            .as_ref()
-            .map(|bytes| Self::identity_fingerprint(bytes));
-        let prior = {
-            let mut entries = self.lock();
-            if let Some(entry) = entries.views.get(&path)
-                && revision.identity.is_some()
-                && entry.revision == revision
-                && Some(entry.identity) == identity_fp
-                && (list || matches!(entry.view, CachedView::Full(_)))
-            {
-                if list && matches!(entry.view, CachedView::Full(_)) {
-                    let old_bytes = entry.bytes;
-                    let item = entry.view.list(directory)?;
-                    let bytes = item.run_id.capacity()
-                        + item.generator_id.capacity()
-                        + item.started_at.capacity()
-                        + 2 * path.as_str().len()
-                        + std::mem::size_of::<Entry>()
-                        + 256;
-                    entries.bytes = entries.bytes - old_bytes + bytes;
-                    entries.full_count -= 1;
-                    let entry = entries.views.get_mut(&path).unwrap();
-                    entry.bytes = bytes;
-                    entry.prefix_digest = None;
-                    entry.view = CachedView::List(item);
-                }
-                let entry = entries.views.get_mut(&path).unwrap();
-                let old = entry.used;
-                let used = Instant::now();
-                entry.used = used;
-                let view = entry.view.clone();
-                entries.recency.remove(&(old, path.clone()));
-                entries.recency.insert((used, path.clone()), ());
-                return Ok((view, revision));
-            }
-            entries.remove(&path)
-        };
-        let bounds = Self::identity_from_bytes(sidecar.as_deref())?.read_bounds;
-        let limits = bounds.journal;
-        // Limit resolution succeeded, so the single sidecar read above hit:
-        // a stored entry always carries a fingerprint, and only `Some`
-        // equals `Some` on the hit path above.
-        let stored_fp =
-            identity_fp.expect("successful limit resolution implies a readable sidecar read");
-        if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
-            return Err(ServiceError::Invalid(
-                "run journal exceeds byte limit".into(),
-            ));
-        }
+        file: &mut File,
+        prior: Option<Entry>,
+        revision: &Revision,
+        identity_fp: Option<[u8; 32]>,
+        view: &mut RunReadView,
+        prefix_hash: &mut sha2::Sha256,
+    ) -> std::io::Result<()> {
         // Unix identity makes growth a candidate append.
         // Other platforms rebuild rather than guess replacement semantics.
-        use sha2::Digest as _;
-        let mut view = RunReadView {
-            bounds,
-            count: 0,
-            last_started: None,
-            last_queued: None,
-            events: Vec::new(),
-            state: RunState::default(),
-            offset: 0,
-        };
-        let mut prefix_hash = sha2::Sha256::new();
         if let Some(entry) = prior
             && let CachedView::Full(prior_view) = entry.view
             && cfg!(unix)
@@ -918,16 +863,28 @@ impl ReadStore {
                 remaining -= count as u64;
             }
             if remaining == 0 && actual_hash.clone().finalize()[..] == expected_digest[..] {
-                view = Arc::unwrap_or_clone(prior_view);
-                prefix_hash = actual_hash;
+                *view = Arc::unwrap_or_clone(prior_view);
+                *prefix_hash = actual_hash;
             }
         }
-        file.seek(std::io::SeekFrom::Start(view.offset))?;
-        let mut reader = BufReader::new(file.take(revision.len - view.offset));
+        Ok(())
+    }
+
+    /// Fold journal lines into `view` under `limits`, extending `prefix_hash`
+    /// with every byte consumed. Returns whether the last line was
+    /// LF-terminated: an unterminated final value can still change meaning on
+    /// append, so only terminated views are cacheable.
+    fn fold_journal(
+        &self,
+        reader: &mut impl BufRead,
+        view: &mut RunReadView,
+        limits: engine::JournalLimits,
+        prefix_hash: &mut sha2::Sha256,
+    ) -> Result<bool, ServiceError> {
         let mut terminated = true;
         loop {
             let mut line = Vec::new();
-            let count = (&mut reader)
+            let count = (&mut *reader)
                 .take(
                     limits
                         .max_event_bytes
@@ -976,20 +933,22 @@ impl ReadStore {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             view.offset += count as u64;
             view.count += 1;
-            match event.kind.as_str() {
-                "run_started" => view.last_started = Some(event.seq),
-                "run_queued" => view.last_queued = Some(event.seq),
-                _ => {}
-            }
-            if matches!(
-                event.kind.as_str(),
-                "run_started" | "run_queued" | "run_resumed"
-            ) || api::is_terminal_event_kind(&event.kind)
-            {
+            let identity = match event.kind.as_str() {
+                "run_started" => {
+                    view.last_started = Some(event.seq);
+                    true
+                }
+                "run_queued" => {
+                    view.last_queued = Some(event.seq);
+                    true
+                }
+                _ => false,
+            };
+            let terminal = api::is_terminal_event_kind(&event.kind);
+            if identity || matches!(event.kind.as_str(), "run_resumed") || terminal {
                 view.events
                     .retain(|prior| !api::is_terminal_event_kind(&prior.kind));
             }
-            let identity = matches!(event.kind.as_str(), "run_started" | "run_queued");
             if identity
                 && view
                     .events
@@ -1026,10 +985,94 @@ impl ReadStore {
                 }
                 _ => false,
             };
-            if identity || api::is_terminal_event_kind(&event.kind) || coverage_relevant {
+            if identity || terminal || coverage_relevant {
                 view.events.push(event);
             }
         }
+        Ok(terminated)
+    }
+
+    fn read_cached_inner(
+        &self,
+        directory: &Utf8Path,
+        list: bool,
+    ) -> Result<(CachedView, Revision), ServiceError> {
+        use std::hash::{Hash, Hasher};
+        let path = run_meta_dir(directory).join("journal.jsonl");
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut hash);
+        let _flight = self.shards[hash.finish() as usize % self.shards.len()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut file = File::open(&path)?;
+        let revision = Revision::of(&file)?;
+        // The single sidecar read for this cached read: the same bytes feed
+        // the cache fingerprint and, on a miss, limit resolution.
+        let sidecar = Self::read_identity_bytes(directory);
+        let identity_fp = sidecar.as_deref().map(Self::identity_fingerprint);
+        let prior = {
+            let mut entries = self.lock();
+            if let Some(entry) = entries.views.get(&path)
+                && revision.identity.is_some()
+                && entry.revision == revision
+                && Some(entry.identity) == identity_fp
+                && (list || matches!(entry.view, CachedView::Full(_)))
+            {
+                if list && matches!(entry.view, CachedView::Full(_)) {
+                    let old_bytes = entry.bytes;
+                    let item = entry.view.list(directory)?;
+                    let bytes = Entry::charge(&path, list_payload(&item));
+                    entries.bytes = entries.bytes - old_bytes + bytes;
+                    entries.full_count -= 1;
+                    let entry = entries.views.get_mut(&path).unwrap();
+                    entry.bytes = bytes;
+                    entry.prefix_digest = None;
+                    entry.view = CachedView::List(item);
+                }
+                let entry = entries.views.get_mut(&path).unwrap();
+                let old = entry.used;
+                let used = Instant::now();
+                entry.used = used;
+                let view = entry.view.clone();
+                entries.recency.remove(&(old, path.clone()));
+                entries.recency.insert((used, path.clone()), ());
+                return Ok((view, revision));
+            }
+            entries.remove(&path)
+        };
+        let bounds = Self::identity_from_bytes(sidecar.as_deref())?.read_bounds;
+        let limits = bounds.journal;
+        // Limit resolution succeeded, so the single sidecar read above hit:
+        // a stored entry always carries a fingerprint, and only `Some`
+        // equals `Some` on the hit path above.
+        let stored_fp =
+            identity_fp.expect("successful limit resolution implies a readable sidecar read");
+        if revision.len > limits.max_total_bytes.unwrap_or(usize::MAX) as u64 {
+            return Err(ServiceError::Invalid(
+                "run journal exceeds byte limit".into(),
+            ));
+        }
+        let mut view = RunReadView {
+            bounds,
+            count: 0,
+            last_started: None,
+            last_queued: None,
+            events: Vec::new(),
+            state: RunState::default(),
+            offset: 0,
+        };
+        let mut prefix_hash = sha2::Sha256::new();
+        self.resume_prefix(
+            &mut file,
+            prior,
+            &revision,
+            identity_fp,
+            &mut view,
+            &mut prefix_hash,
+        )?;
+        file.seek(std::io::SeekFrom::Start(view.offset))?;
+        let mut reader = BufReader::new(file.take(revision.len - view.offset));
+        let terminated = self.fold_journal(&mut reader, &mut view, limits, &mut prefix_hash)?;
         // Large views are returned without retention; parser buffers and
         // original journal sizes have separate bounds.
         let state_bytes = serde_json::to_vec(&view.state)?.len();
@@ -1040,8 +1083,7 @@ impl ReadStore {
         let view = CachedView::Full(Arc::new(view));
         let (view, payload_bytes) = if list {
             let item = view.list(directory)?;
-            let bytes =
-                item.run_id.capacity() + item.generator_id.capacity() + item.started_at.capacity();
+            let bytes = list_payload(&item);
             (CachedView::List(item), bytes)
         } else {
             let CachedView::Full(full) = &view else {
@@ -1054,26 +1096,16 @@ impl ReadStore {
         };
         // Both variants share this charge and LRU. Compact entry count is
         // bounded by the byte budget, not the active-run tracking limit.
-        let bytes = payload_bytes + 2 * path.as_str().len() + std::mem::size_of::<Entry>() + 256;
+        let bytes = Entry::charge(&path, payload_bytes);
         if complete && bytes <= self.max_bytes && (list || self.max_entries > 0) {
             let mut entries = self.lock();
             while !entries.views.is_empty()
                 && ((!list && entries.full_count >= self.max_entries)
-                    || entries
-                        .bytes
-                        .saturating_add(entries.total_index_bytes())
-                        .saturating_add(bytes)
-                        > self.max_bytes)
+                    || entries.over_budget(self.max_bytes, bytes))
             {
-                let ((_, oldest), _) = entries.recency.pop_first().unwrap();
-                entries.remove(&oldest);
+                entries.evict_oldest();
             }
-            if entries
-                .bytes
-                .saturating_add(entries.total_index_bytes())
-                .saturating_add(bytes)
-                > self.max_bytes
-            {
+            if entries.over_budget(self.max_bytes, bytes) {
                 return Ok((view, revision));
             }
             let used = Instant::now();
