@@ -47,6 +47,31 @@ enabled = false
     .expect("generator manifest should be written");
 }
 
+/// Adopts `run_dir` through the snapshot path, then deletes it so any
+/// second journal read fails: callers derive everything from the snapshot.
+fn adopt_snapshot_without_journal(
+    run_dir: &Utf8Path,
+    run_id: &str,
+) -> crate::run_dirs::AdoptSnapshot {
+    let snapshot = crate::run_dirs::try_adopt_run_dir_with_snapshot(run_dir, run_id)
+        .expect("adopt check should succeed");
+    assert!(snapshot.adopted, "the completed admission should adopt");
+    assert!(
+        !snapshot.events.is_empty(),
+        "the snapshot should carry events"
+    );
+    assert!(
+        snapshot.state.is_some(),
+        "the snapshot should carry its fold"
+    );
+    std::fs::remove_dir_all(run_dir).expect("run directory should be removable");
+    assert!(
+        !run_dir.exists(),
+        "the journal must be gone for this proof to mean anything"
+    );
+    snapshot
+}
+
 /// One adopted snapshot for the seed derivations under test.
 fn adopt_snapshot(run_dir: &Utf8Path) -> crate::run_dirs::AdoptSnapshot {
     let events = crate::summaries::read_journal_events(run_dir).expect("journal should read");
@@ -748,25 +773,10 @@ fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
         &crate::summaries::run_meta_dir(&run_dir),
         &format!("{event}\n"),
     );
-    // The single journal read on the normal path.
-    let snapshot = crate::run_dirs::try_adopt_run_dir_with_snapshot(&run_dir, run_id)
-        .expect("adopt check should succeed");
-    assert!(snapshot.adopted, "the completed admission should adopt");
-    assert!(
-        !snapshot.events.is_empty(),
-        "the snapshot should carry events"
-    );
-    assert!(
-        snapshot.state.is_some(),
-        "the snapshot should carry its fold"
-    );
+    // The single journal read on the normal path; deleting the journal
+    // afterwards makes any second read fail.
+    let snapshot = adopt_snapshot_without_journal(&run_dir, run_id);
     let events_before = snapshot.events.clone();
-    // Delete the journal: any re-read from disk now fails.
-    std::fs::remove_dir_all(&run_dir).expect("run directory should be removable");
-    assert!(
-        !run_dir.exists(),
-        "the journal must be gone for this proof to mean anything"
-    );
     // Seed, fork inputs, HITL maps, and queued identity all derive from
     // the snapshot with zero journal I/O.
     let seed = crate::runs_api::seed_adopted_run_from_snapshot(
@@ -804,89 +814,9 @@ fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
 }
 
 #[tokio::test]
-async fn adoption_refuses_mismatched_inputs() {
-    // E03: adoption resumes the admitted identity only; different inputs
-    // for the same reserved run id are refused.
-    let root = temp_run_dir("adopt-inputs-mismatch");
-    let generator = root.join("generator");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&generator).expect("generator directory should be created");
-    std::fs::write(
-        generator.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "generator"
-name = "Adopt Inputs"
-version = "0.1.0"
-
-[[inputs.stages]]
-id = "basic"
-
-[[inputs.stages.fields]]
-id = "name"
-required = true
-type = "string"
-
-[[flow]]
-id = "ask"
-type = "ask_user"
-
-[flow.params]
-content = "Continue?"
-options = ["yes"]
-"#,
-    )
-    .expect("generator manifest should be written");
-    let service = test_service(vec![root], runs);
-    let reserved = "generator-adopt-inputs-1".to_string();
-    let request = |name: &str| StartRun {
-        generator_id: "generator".into(),
-        inputs: BTreeMap::from([("name".into(), json!(name))]),
-        ..Default::default()
-    };
-    let id = service
-        .start_run_with_id(request("first"), Some(reserved.clone()))
-        .await
-        .expect("first admission should succeed");
-    wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
-    service.inner.runs.write().await.remove(&id);
-    let error = service
-        .start_run_with_id(request("second"), Some(reserved.clone()))
-        .await
-        .expect_err("different inputs must not adopt the run");
-    assert!(
-        matches!(error, ApiError::Conflict { .. }),
-        "mismatched adoption must be a conflict: {error}"
-    );
-    let adopted = service
-        .start_run_with_id(request("first"), Some(reserved))
-        .await
-        .expect("identical inputs should adopt the run");
-    assert_eq!(adopted, id);
-    wait_for_snapshot(&service, &adopted, RunStatus::Waiting).await;
-    // Answers are part of the admitted identity: a retry carrying
-    // different answers for the same reserved run id is refused instead
-    // of silently re-targeting the run (E03).
-    let changed = StartRun {
-        answers: BTreeMap::from([("name".into(), json!("changed"))]),
-        ..request("first")
-    };
-    service.inner.runs.write().await.remove(&adopted);
-    let error = service
-        .start_run_with_id(changed, Some(adopted.clone()))
-        .await
-        .expect_err("changed answers must not adopt the run");
-    assert!(
-        matches!(error, ApiError::Conflict { .. }),
-        "changed answers must be a conflict: {error}"
-    );
-    drop(service);
-}
-
-#[tokio::test]
-async fn adoption_refuses_a_changed_contract_or_priority() {
-    // E03: a different contract or priority for the same reserved run
-    // id is a different admission and must not adopt the journal.
+async fn adoption_refuses_a_changed_admission_identity() {
+    // E03: adoption resumes the admitted identity only. Inputs, answers,
+    // contract and priority are part of that identity.
     let root = temp_run_dir("adopt-identity-mismatch");
     let write_manifest = |dir: &Utf8Path, id: &str, content: &str| {
         std::fs::create_dir_all(dir).expect("generator directory should be created");
@@ -935,28 +865,33 @@ options = ["yes"]
     )
     .expect("service should initialize");
     let reserved = "generator-adopt-identity-1".to_string();
-    let request = |generator: &str| StartRun {
+    let request = |generator: &str, name: &str| StartRun {
         generator_id: generator.into(),
-        inputs: BTreeMap::from([("name".into(), json!("first"))]),
+        inputs: BTreeMap::from([("name".into(), json!(name))]),
         ..Default::default()
     };
     let id = service
-        .start_run_with_id(request("generator"), Some(reserved.clone()))
+        .start_run_with_id(request("generator", "first"), Some(reserved.clone()))
         .await
         .expect("first admission should succeed");
     wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     service.inner.runs.write().await.remove(&id);
-    let error = service
-        .start_run_with_id(request("generator2"), Some(reserved.clone()))
-        .await
-        .expect_err("a different contract must not adopt the run");
-    assert!(
-        matches!(error, ApiError::Conflict { .. }),
-        "contract mismatch must be a conflict: {error}"
-    );
+    for (label, run) in [
+        ("inputs", request("generator", "second")),
+        ("contract", request("generator2", "first")),
+    ] {
+        let error = service
+            .start_run_with_id(run, Some(reserved.clone()))
+            .await
+            .expect_err("a changed identity must not adopt the run");
+        assert!(
+            matches!(error, ApiError::Conflict { .. }),
+            "a changed {label} must be a conflict: {error}"
+        );
+    }
     let prioritized = StartRun {
         priority: Some(1),
-        ..request("generator")
+        ..request("generator", "first")
     };
     let error = service
         .start_run_with_id(prioritized, Some(reserved.clone()))
@@ -965,6 +900,28 @@ options = ["yes"]
     assert!(
         error.to_string().contains("priority"),
         "priority mismatch must be named: {error}"
+    );
+    let adopted = service
+        .start_run_with_id(request("generator", "first"), Some(reserved))
+        .await
+        .expect("identical inputs should adopt the run");
+    assert_eq!(adopted, id);
+    wait_for_snapshot(&service, &adopted, RunStatus::Waiting).await;
+    // Answers are part of the admitted identity: a retry carrying
+    // different answers for the same reserved run id is refused instead
+    // of silently re-targeting the run (E03).
+    let changed = StartRun {
+        answers: BTreeMap::from([("name".into(), json!("changed"))]),
+        ..request("generator", "first")
+    };
+    service.inner.runs.write().await.remove(&adopted);
+    let error = service
+        .start_run_with_id(changed, Some(adopted.clone()))
+        .await
+        .expect_err("changed answers must not adopt the run");
+    assert!(
+        matches!(error, ApiError::Conflict { .. }),
+        "changed answers must be a conflict: {error}"
     );
     drop(service);
 }
@@ -979,16 +936,11 @@ async fn fork_adoption_requires_the_same_source() {
     let source = start_ask_user_and_answer(&service, "brief").await;
     let terminal = wait_for_terminal_snapshot(&service, &source).await;
     assert_eq!(terminal.state, RunStatus::Succeeded);
-    let checkpoint = read_journal_string(&service, source.clone())
+    let source_dir = service
+        .run_dir_for(&source)
         .await
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<Value>(line).expect("test journal lines must parse strictly")
-        })
-        .filter(|event| event.get("t").and_then(Value::as_str) == Some("step_finished"))
-        .filter_map(|event| event.get("seq").and_then(Value::as_u64))
-        .max()
-        .expect("source should have a finished step");
+        .expect("source dir should resolve");
+    let checkpoint = latest_event_seq(&source_dir, "step_finished");
     let reserved = "ask-user-fork-adopt-1".to_string();
     let fork = service
         .fork_run_with_id(
@@ -1266,16 +1218,8 @@ async fn fork_snapshot_carries_parent_link() {
         wait_for_terminal_snapshot(&service, &source).await.state,
         RunStatus::Succeeded
     );
-    let checkpoint = read_journal_events(&service.run_dir_for(&source).await.expect("source dir"))
-        .expect("source journal")
-        .into_iter()
-        .filter_map(|event| {
-            (event.get("t").and_then(Value::as_str) == Some("step_finished"))
-                .then(|| event.get("seq").and_then(Value::as_u64))
-                .flatten()
-        })
-        .max()
-        .expect("source should have a finished step");
+    let source_dir = service.run_dir_for(&source).await.expect("source dir");
+    let checkpoint = latest_event_seq(&source_dir, "step_finished");
     let fork = service
         .fork_run(
             &source,
@@ -1311,6 +1255,8 @@ async fn fork_snapshot_carries_parent_link() {
 async fn fork_copies_every_referenced_checkpoint_revision() {
     // E06: a path overwritten by a later step keeps both revisions in
     // the fork's blob store, so resume can verify the historical pin.
+    // Node names run against dictionary order (`z_first` before
+    // `a_second`): only journal order may project the later revision.
     use sha2::{Digest as _, Sha256};
     let runs = temp_run_dir("fork-all-revisions");
     let source_dir = runs.join("source");
@@ -1342,7 +1288,7 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
             "ts": "2026-01-01T00:00:01Z",
             "seq": 2,
             "run_id": "source",
-            "node": "a",
+            "node": "z_first",
             "status": "success",
             "files": [{"path": "out.txt", "sha256": sha(v1)}],
         }),
@@ -1351,7 +1297,7 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
             "ts": "2026-01-01T00:00:02Z",
             "seq": 3,
             "run_id": "source",
-            "node": "b",
+            "node": "a_second",
             "status": "success",
             "files": [{"path": "out.txt", "sha256": sha(v2)}],
         }),
@@ -1360,7 +1306,7 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
             "ts": "2026-01-01T00:00:03Z",
             "seq": 4,
             "run_id": "source",
-            "node": "c",
+            "node": "m_failed",
             "status": "check_failed",
             "reason": {"code": "check_failed", "message": "late failure"},
             "files": [{"path": "out.txt", "sha256": sha(failed)}],
@@ -1389,7 +1335,7 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
     assert_eq!(
         std::fs::read(fork_workspace.join("out.txt")).expect("fork workspace"),
         v2,
-        "only a successful step projects the fork workspace revision"
+        "only a successful step projects the fork workspace revision; journal order, not node names, decides"
     );
     // A future fork optimization must not turn copied files into mutable
     // cross-run aliases: child writes and per-run removal leave the source intact.
@@ -1421,7 +1367,6 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
     );
     let _ = std::fs::remove_dir_all(&runs);
 }
-
 #[tokio::test]
 async fn fork_reverse_name_order_projects_journal_later_revision() {
     // E06: `z_first` writes v1 and `a_second` overwrites with v2.
@@ -1806,6 +1751,15 @@ fn recovery_interrupts_queued_fork_without_usable_manifest() {
         let root = temp_run_dir("fork-recovery-uncommitted");
         let _guard = TempGuard(root.clone());
         let runs = root.join("runs");
+        let rehydrate = || {
+            crate::summaries::rehydrate_runs(
+                &runs,
+                1,
+                8,
+                policy::LIVE_EVENT_CHANNEL_CAPACITY,
+                &policy::OperationalLimits::default(),
+            )
+        };
         let (_, child, admission) = prepare_recovery_fork(&root);
         let queued = queue_recovery_fork(&child);
         let manifest = run_meta_dir(&child.run_dir).join("fork-tree.commit.json");
@@ -1821,33 +1775,14 @@ fn recovery_interrupts_queued_fork_without_usable_manifest() {
             .unwrap();
         }
         let manifest_before = std::fs::read(&manifest).ok();
-        assert!(
-            !crate::summaries::rehydrate_runs(
-                &runs,
-                1,
-                8,
-                policy::LIVE_EVENT_CHANNEL_CAPACITY,
-                &policy::OperationalLimits::default()
-            )
-            .unwrap()
-            .contains_key("child")
-        );
+        assert!(!rehydrate().unwrap().contains_key("child"));
         assert_eq!(read_journal_events(&child.run_dir).unwrap(), queued);
         drop(admission);
 
         let execution = crate::run_dirs::try_lock_run_execution(&child.run_dir)
             .unwrap()
             .unwrap();
-        assert!(
-            crate::summaries::rehydrate_runs(
-                &runs,
-                1,
-                8,
-                policy::LIVE_EVENT_CHANNEL_CAPACITY,
-                &policy::OperationalLimits::default()
-            )
-            .is_err()
-        );
+        assert!(rehydrate().is_err());
         assert_eq!(read_journal_events(&child.run_dir).unwrap(), queued);
         drop(execution);
         let cancel = crate::run_dirs::request_remote_cancel(
@@ -1858,14 +1793,7 @@ fn recovery_interrupts_queued_fork_without_usable_manifest() {
         )
         .unwrap();
         for _ in 0..2 {
-            let recovered = crate::summaries::rehydrate_runs(
-                &runs,
-                1,
-                8,
-                policy::LIVE_EVENT_CHANNEL_CAPACITY,
-                &policy::OperationalLimits::default(),
-            )
-            .unwrap();
+            let recovered = rehydrate().unwrap();
             assert!(!recovered.contains_key("child"));
             assert_eq!(recovered["source"].state, RunStatus::Queued);
             let settled = read_journal_events(&child.run_dir).unwrap();
@@ -1953,19 +1881,8 @@ fn incomplete_fork_with_post_marker_effect_evidence_is_preserved() {
     let root = temp_run_dir("fork-recovery-preserves-post-marker-effects");
     let _guard = TempGuard(root.clone());
     let runs = root.join("runs");
-    let source = synthetic_hitl_record(&root, "source");
-    let child_dir = runs.join("child");
-    let admission = crate::run_dirs::try_lock_run_admission(&child_dir)
-        .unwrap()
-        .unwrap();
-    prepare_fork_checkpoint(&source.run_dir, "source", &child_dir, "child", 1);
-    crate::run_package::copy(
-        &crate::run_package::package_dir(&source.run_dir),
-        &child_dir,
-        source.package_sha256.as_deref().unwrap(),
-        &policy::OperationalLimits::default(),
-    )
-    .unwrap();
+    let (_, child, admission) = prepare_recovery_fork(&root);
+    let child_dir = child.run_dir.clone();
     let journal_path = run_meta_dir(&child_dir).join("journal.jsonl");
     let writer = engine::JournalWriter::create(&journal_path, "child", false, None).unwrap();
     writer
@@ -2047,16 +1964,7 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
         .run_dir_for(&source)
         .await
         .expect("source dir should resolve");
-    let checkpoint = read_journal_events(&source_dir)
-        .expect("source journal")
-        .into_iter()
-        .filter_map(|event| {
-            (event.get("t").and_then(Value::as_str) == Some("step_finished"))
-                .then(|| event.get("seq").and_then(Value::as_u64))
-                .flatten()
-        })
-        .max()
-        .expect("source should have a finished step");
+    let checkpoint = latest_event_seq(&source_dir, "step_finished");
     let fork_id = format!("ask-user-fork-{}", uuid::Uuid::now_v7());
     let fork_dir = runs.join(&fork_id);
     // Simulate the crash window: checkpoint copy done, own `run_queued`
@@ -2398,16 +2306,8 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
         (0, 2),
         "each start/resume should read once and reuse that read for policy"
     );
-    let checkpoint = read_journal_events(&service.run_dir_for(&source).await.expect("source dir"))
-        .expect("source journal")
-        .into_iter()
-        .filter_map(|event| {
-            (event.get("t").and_then(Value::as_str) == Some("step_finished"))
-                .then(|| event.get("seq").and_then(Value::as_u64))
-                .flatten()
-        })
-        .max()
-        .expect("source should have a finished step");
+    let source_dir = service.run_dir_for(&source).await.expect("source dir");
+    let checkpoint = latest_event_seq(&source_dir, "step_finished");
     let fork = service
         .fork_run(
             &source,
@@ -2433,19 +2333,8 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
     );
     // The single admission read: fork inputs, the seed, and the spawn
     // snapshot all derive from this one snapshot with no second scan.
-    let snapshot = crate::run_dirs::try_adopt_run_dir_with_snapshot(&fork_dir, &fork)
-        .expect("fork adoption should succeed");
-    assert!(snapshot.adopted, "the fork admission should adopt");
-    assert!(
-        !snapshot.events.is_empty(),
-        "the snapshot should carry events"
-    );
+    let snapshot = adopt_snapshot_without_journal(&fork_dir, &fork);
     let events_before = snapshot.events.clone();
-    std::fs::remove_dir_all(&fork_dir).expect("fork directory should be removable");
-    assert!(
-        !fork_dir.exists(),
-        "the journal must be gone for this proof"
-    );
     let contract = service
         .inner
         .runs
@@ -2562,6 +2451,27 @@ fn shared_fork_service(generators: Utf8PathBuf, runs: Utf8PathBuf) -> LocalServi
     .expect("shared service should initialize")
 }
 
+/// Starts an interactive ask-user run in a shared-store service and waits
+/// until it is durably waiting with its execution lease released.
+async fn waiting_shared_source(
+    generators: Utf8PathBuf,
+    runs: Utf8PathBuf,
+) -> (LocalService, String, api::RunSnapshot, Utf8PathBuf) {
+    let owner = shared_fork_service(generators, runs);
+    let source = owner
+        .start_run(StartRun {
+            generator_id: "ask-user".into(),
+            inputs: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("source should start");
+    let waiting = wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
+    let source_dir = owner.run_dir_for(&source).await.expect("source directory");
+    wait_for_run_execution_lease(&source_dir).await;
+    (owner, source, waiting, source_dir)
+}
+
 fn latest_event_seq(run_dir: &Utf8Path, kind: &str) -> u64 {
     read_journal_events(run_dir)
         .expect("journal should read")
@@ -2578,18 +2488,8 @@ async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cach
     let _guard = TempGuard(root.clone());
     let generators = fixture_generators();
     let runs = root.join("runs");
-    let owner = shared_fork_service(generators.clone(), runs.clone());
-    let source = owner
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("source should start");
-    let waiting = wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
-    let source_dir = owner.run_dir_for(&source).await.expect("source directory");
-    wait_for_run_execution_lease(&source_dir).await;
+    let (owner, source, waiting, source_dir) =
+        waiting_shared_source(generators.clone(), runs.clone()).await;
 
     // This peer sees the source while it is waiting, then its cache remains
     // stale at Running as the owner durably settles the source.
@@ -2669,18 +2569,8 @@ async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_iden
     let _guard = TempGuard(root.clone());
     let generators = fixture_generators();
     let runs = root.join("runs");
-    let owner = shared_fork_service(generators.clone(), runs.clone());
-    let source = owner
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("source should start");
-    wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
-    let source_dir = owner.run_dir_for(&source).await.expect("source directory");
-    wait_for_run_execution_lease(&source_dir).await;
+    let (_owner, source, _, source_dir) =
+        waiting_shared_source(generators.clone(), runs.clone()).await;
     let peer = shared_fork_service(generators, runs.clone());
     // Deliberately stale terminal cache: durable nonterminal state plus a
     // busy lease must still reject rather than trusting peer memory.
@@ -2764,18 +2654,8 @@ async fn shared_fork_allows_settled_waiting_source_when_execution_lease_is_free(
     let _guard = TempGuard(root.clone());
     let generators = fixture_generators();
     let runs = root.join("runs");
-    let owner = shared_fork_service(generators.clone(), runs.clone());
-    let source = owner
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("source should start");
-    wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
-    let source_dir = owner.run_dir_for(&source).await.expect("source directory");
-    wait_for_run_execution_lease(&source_dir).await;
+    let (_owner, source, _, source_dir) =
+        waiting_shared_source(generators.clone(), runs.clone()).await;
     let peer = shared_fork_service(generators, runs);
     let fork = peer
         .fork_run(
@@ -2801,18 +2681,8 @@ async fn shared_fork_adoption_converges_after_source_settles() {
     let _guard = TempGuard(root.clone());
     let generators = fixture_generators();
     let runs = root.join("runs");
-    let owner = shared_fork_service(generators.clone(), runs.clone());
-    let source = owner
-        .start_run(StartRun {
-            generator_id: "ask-user".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("source should start");
-    let source_waiting = wait_for_snapshot(&owner, &source, RunStatus::Waiting).await;
-    let source_dir = owner.run_dir_for(&source).await.expect("source directory");
-    wait_for_run_execution_lease(&source_dir).await;
+    let (owner, source, waiting, source_dir) =
+        waiting_shared_source(generators.clone(), runs.clone()).await;
     let peer = shared_fork_service(generators, runs.clone());
     let fork_id = "ask-user-fork-adopt-after-source-settles";
     let request = ForkRun {
@@ -2840,7 +2710,7 @@ async fn shared_fork_adoption_converges_after_source_settles() {
     owner
         .answer(
             source.clone(),
-            source_waiting.question.expect("source question").id,
+            waiting.question.expect("source question").id,
             AnswerPayload {
                 values: BTreeMap::from([("answer".into(), json!("brief"))]),
             },
