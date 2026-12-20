@@ -130,12 +130,7 @@ fn pinned_offer_revision(
         return None;
     }
     if current_epoch == offer.session_epoch {
-        let current = current_revision?;
-        if current == offer.revision {
-            Some(current)
-        } else {
-            None
-        }
+        current_revision.filter(|current| *current == offer.revision)
     } else {
         // Prior connection: the revision counter reset, so only the exact
         // salted fingerprint binds. Require the new session to be clean
@@ -198,6 +193,10 @@ struct DiscoveryFailure {
     session: Option<McpSession>,
 }
 
+/// One discovery task: a live session with its first catalog listing, or the
+/// failure whose owner must close the session and settle the launch.
+type DiscoveryTask = Result<(String, AgentSession, bool, Vec<McpTool>), DiscoveryFailure>;
+
 /// Only errors that prove no child could have been spawned may settle a
 /// launch clean. Transport, timeout, and interruption failures stay Started.
 fn discovery_failure_is_clean(error: &McpError) -> bool {
@@ -245,6 +244,23 @@ fn mcp_error_summary(error: &McpError) -> String {
 
 fn mcp_discovery_step_error(node: &NodeDef, context: &str, error: &McpError) -> StepError {
     StepError::failed(&node.id, format!("{context}: {}", mcp_error_summary(error)))
+}
+
+/// The one "alias was never resolved" failure shared by every entry point
+/// that must name a server or remote tool for an alias.
+fn alias_not_resolved(node: &NodeDef, alias: &str) -> StepError {
+    StepError::failed(
+        &node.id,
+        format!("MCP tool alias `{alias}` was not resolved"),
+    )
+}
+
+/// A destination-policy denial for `node`, never silent.
+fn refused(node: &NodeDef, message: String) -> StepError {
+    StepError::Refused {
+        node: node.id.clone(),
+        message,
+    }
 }
 
 fn settle_discovery_launch(
@@ -302,9 +318,7 @@ async fn close_and_settle_sessions(
                 "mcp_discovery_cleanup_failed",
                 serde_json::json!({ "node": node.id, "server": server }),
             );
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+            first_error.get_or_insert(error);
         }
     }
     match first_error {
@@ -336,12 +350,12 @@ fn decider_failure_refused(
 ) -> StepError {
     match StepError::from_gateway(node.id.clone(), error) {
         StepError::Cancelled => StepError::Cancelled,
-        StepError::Failed { message, .. } => StepError::Refused {
-            node: node.id.clone(),
-            message: format!(
+        StepError::Failed { message, .. } => refused(
+            node,
+            format!(
                 "MCP tool `{alias}` destination decider for server `{server}` failed ({message}); refusing the fetch"
             ),
-        },
+        ),
         other => other,
     }
 }
@@ -362,27 +376,34 @@ impl McpAgentTools {
         None
     }
 
-    fn session_for_alias(&self, alias: &str) -> Option<&AgentSession> {
-        let server = self
-            .tools
+    /// Server and remote tool for an alias: the live catalog entry when
+    /// present, else the declared binding that survives refresh removals.
+    fn resolve_alias(&self, alias: &str) -> Option<(&str, &str)> {
+        self.tools
             .get(alias)
-            .map(|tool| tool.server.as_str())
-            .or_else(|| self.binding_for(alias).map(|(server, _)| server))?;
-        self.sessions.get(server)
+            .map(|tool| (tool.server.as_str(), tool.remote_name.as_str()))
+            .or_else(|| self.binding_for(alias))
+    }
+    /// Operator destination ceiling for a server (exact host or `"*"`).
+    /// Missing entries fail closed to an empty ceiling.
+    fn allowed_destinations(&self, server: &str) -> &[String] {
+        self.destinations
+            .get(server)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn session_for_alias(&self, alias: &str) -> Option<&AgentSession> {
+        self.resolve_alias(alias)
+            .and_then(|(server, _)| self.sessions.get(server))
     }
 
     pub(crate) fn server_for(&self, alias: &str) -> Option<&str> {
-        if let Some(tool) = self.tools.get(alias) {
-            return Some(tool.server.as_str());
-        }
-        self.binding_for(alias).map(|(server, _)| server)
+        self.resolve_alias(alias).map(|(server, _)| server)
     }
 
     pub(crate) fn remote_name_for(&self, alias: &str) -> Option<&str> {
-        if let Some(tool) = self.tools.get(alias) {
-            return Some(tool.remote_name.as_str());
-        }
-        self.binding_for(alias).map(|(_, remote)| remote)
+        self.resolve_alias(alias).map(|(_, remote)| remote)
     }
 
     pub(crate) fn output_schema_for(&self, alias: &str) -> Option<Value> {
@@ -392,12 +413,7 @@ impl McpAgentTools {
     }
 
     pub(crate) fn cancel_task(&self, alias: &str, handle: &McpTaskHandle) {
-        let server = self
-            .tools
-            .get(alias)
-            .map(|tool| tool.server.as_str())
-            .or_else(|| self.binding_for(alias).map(|(server, _)| server));
-        if let Some(server) = server
+        if let Some((server, _)) = self.resolve_alias(alias)
             && let Some(entry) = self.sessions.get(server)
         {
             entry.session.cancel_task(handle);
@@ -440,16 +456,8 @@ impl McpAgentTools {
         args: &Value,
     ) -> Result<Vec<String>, StepError> {
         let (server, remote) = self
-            .tools
-            .get(alias)
-            .map(|tool| (tool.server.as_str(), tool.remote_name.as_str()))
-            .or_else(|| self.binding_for(alias))
-            .ok_or_else(|| {
-                StepError::failed(
-                    &node.id,
-                    format!("MCP tool alias `{alias}` was not resolved"),
-                )
-            })?;
+            .resolve_alias(alias)
+            .ok_or_else(|| alias_not_resolved(node, alias))?;
         if self
             .non_network_tools
             .get(server)
@@ -457,64 +465,49 @@ impl McpAgentTools {
         {
             return Ok(Vec::new());
         }
-        let allowed = self
-            .destinations
-            .get(server)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let allowed = self.allowed_destinations(server);
         let extracted: Vec<String> = policy::extract_mcp_destinations(args)
-            .map_err(|message| StepError::Refused {
-                node: node.id.clone(),
-                message: message.into(),
-            })?
+            .map_err(|message| refused(node, message.into()))?
             .into_iter()
             .collect();
-        let denied: Vec<&String> = extracted
+        let narrowing = match self.declared.get(alias) {
+            Some(Some(narrow)) => Some(narrow.as_slice()),
+            _ => None,
+        };
+        let ceiling_denied: Vec<&str> = extracted
             .iter()
             .filter(|host| !policy::mcp_destination_is_allowed(allowed, host))
+            .map(String::as_str)
             .collect();
-        if !denied.is_empty() {
-            let narrow_blocks = match self.declared.get(alias) {
-                Some(Some(narrow)) => extracted
-                    .iter()
-                    .any(|host| !narrow.iter().any(|allowed| allowed == host)),
-                _ => false,
-            };
-            if !narrow_blocks && self.deciders.contains_key(server) {
+        let narrowing_denied: Vec<&str> = narrowing.map_or_else(Vec::new, |narrow| {
+            extracted
+                .iter()
+                .filter(|host| !narrow.iter().any(|allowed| allowed == *host))
+                .map(String::as_str)
+                .collect()
+        });
+        if !ceiling_denied.is_empty() {
+            if narrowing_denied.is_empty() && self.deciders.contains_key(server) {
                 // Deferred: the execution gate re-checks narrowing and the
                 // ceiling, then delegates this miss to the decider.
                 return Ok(extracted);
             }
-            let denied = denied
-                .into_iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(StepError::Refused {
-                node: node.id.clone(),
-                message: format!(
-                    "MCP tool `{alias}` destination `{denied}` is not in server `{server}` allowed_destinations; ask the operator to allow it in providers.toml"
+            return Err(refused(
+                node,
+                format!(
+                    "MCP tool `{alias}` destination `{}` is not in server `{server}` allowed_destinations; ask the operator to allow it in providers.toml",
+                    ceiling_denied.join(", ")
                 ),
-            });
+            ));
         }
-        if let Some(Some(narrow)) = self.declared.get(alias) {
-            let denied: Vec<&String> = extracted
-                .iter()
-                .filter(|host| !narrow.iter().any(|allowed| allowed == *host))
-                .collect();
-            if !denied.is_empty() {
-                let denied = denied
-                    .into_iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(StepError::Refused {
-                    node: node.id.clone(),
-                    message: format!(
-                        "MCP tool `{alias}` destination `{denied}` is not in tool `{alias}` destinations"
-                    ),
-                });
-            }
+        if !narrowing_denied.is_empty() {
+            return Err(refused(
+                node,
+                format!(
+                    "MCP tool `{alias}` destination `{}` is not in tool `{alias}` destinations",
+                    narrowing_denied.join(", ")
+                ),
+            ));
         }
         Ok(extracted)
     }
@@ -611,28 +604,26 @@ impl McpAgentTools {
                             ));
                         }
                     }
-                }
-                if profile.transport() == mcp::McpTransport::Stdio
-                    && let Some(permission) = agent_command_permission(
+                    if let Some(permission) = agent_command_permission(
                         &ctx.run.contract.manifest.permissions.commands,
                         profile.command(),
-                    )
-                    && let Some(isolation) = permission.isolation.as_ref()
-                {
-                    permitted_commands.push(McpCommandAccess {
-                        argv: profile.command().to_vec(),
-                        isolation: match isolation {
-                            CommandIsolation::Container => McpCommandIsolation::Container,
-                            CommandIsolation::TrustedHost => McpCommandIsolation::TrustedHost,
-                        },
-                        image: permission.image.clone(),
-                        runtime: match isolation {
-                            CommandIsolation::TrustedHost => None,
-                            CommandIsolation::Container => {
-                                ctx.run.contract.manifest.permissions.containers.runtime
-                            }
-                        },
-                    });
+                    ) && let Some(isolation) = permission.isolation.as_ref()
+                    {
+                        permitted_commands.push(McpCommandAccess {
+                            argv: profile.command().to_vec(),
+                            isolation: match isolation {
+                                CommandIsolation::Container => McpCommandIsolation::Container,
+                                CommandIsolation::TrustedHost => McpCommandIsolation::TrustedHost,
+                            },
+                            image: permission.image.clone(),
+                            runtime: match isolation {
+                                CommandIsolation::TrustedHost => None,
+                                CommandIsolation::Container => {
+                                    ctx.run.contract.manifest.permissions.containers.runtime
+                                }
+                            },
+                        });
+                    }
                 }
             }
             Ok(())
@@ -666,7 +657,7 @@ impl McpAgentTools {
             effects: ctx.run.cmd.effect_ledger(),
         };
 
-        let mut joins = tokio::task::JoinSet::new();
+        let mut joins = tokio::task::JoinSet::<DiscoveryTask>::new();
         for (server, bindings) in requested {
             let mcp = runtime.mcp.clone();
             let access = access.clone();
@@ -715,20 +706,35 @@ impl McpAgentTools {
             });
         }
 
-        let mut sessions = BTreeMap::new();
-        let mut tools = BTreeMap::new();
-        let mut authorization_required = Vec::new();
+        let mut agent = Self {
+            catalog_salt: ctx.run.run_id.clone(),
+            destinations,
+            non_network_tools,
+            declared,
+            deciders,
+            ..Self::default()
+        };
+        agent.discover(ctx, node, joins).await?;
+        Ok(agent)
+    }
+
+    /// Drain every discovery task before cleanup: a sibling that has already
+    /// established a session must be closed explicitly, not dropped with the
+    /// JoinSet. Its own launch cannot be settled otherwise. Failures settle
+    /// their own launch; only the choice of the reported error is first-wins.
+    async fn discover(
+        &mut self,
+        ctx: &StepContext<'_>,
+        node: &NodeDef,
+        mut joins: tokio::task::JoinSet<DiscoveryTask>,
+    ) -> Result<(), StepError> {
         let mut discovery_error = None;
-        // Drain every task before cleanup: a sibling that has already
-        // established a session must be closed explicitly, not dropped with
-        // the JoinSet. Its own launch cannot be settled otherwise.
         while let Some(result) = joins.join_next().await {
             let result = match result {
                 Ok(result) => result,
                 Err(error) => {
-                    if discovery_error.is_none() {
-                        discovery_error = Some(StepError::failed(&node.id, error.to_string()));
-                    }
+                    discovery_error
+                        .get_or_insert_with(|| StepError::failed(&node.id, error.to_string()));
                     continue;
                 }
             };
@@ -736,24 +742,22 @@ impl McpAgentTools {
                 Ok((server, mut entry, watched, listed)) => {
                     // A notification that raced with initial discovery will
                     // be handled at the same boundary as later changes.
-                    if entry.revision.is_some()
-                        && entry.session.tool_list_revision() == entry.revision
-                    {
+                    if entry.current_revision().is_some() {
                         match resolve_tools(node, &server, &entry.bindings, &listed, !watched) {
                             Ok(resolved) => {
                                 entry.record_catalog(&server, &ctx.run.run_id, &listed);
-                                tools.extend(resolved);
+                                self.tools.extend(resolved);
                             }
                             Err(error) => {
                                 discovery_error.get_or_insert(error);
                             }
                         }
                     }
-                    sessions.insert(server, entry);
+                    self.sessions.insert(server, entry);
                 }
                 Err(failure) => {
                     if matches!(failure.error, McpError::AuthorizationRequired { .. }) {
-                        authorization_required.push(failure.server);
+                        self.authorization_required.push(failure.server);
                         continue;
                     }
                     // Every proven clean pre-launch failure must settle its own
@@ -765,17 +769,16 @@ impl McpAgentTools {
                     if discovery_failure_is_clean(&failure.error)
                         && let Err(error) =
                             settle_discovery_launch(ctx, node, failure.launch.as_deref())
-                        && discovery_error.is_none()
                     {
-                        discovery_error = Some(error);
+                        discovery_error.get_or_insert(error);
                     }
-                    if discovery_error.is_none() {
-                        discovery_error = Some(mcp_discovery_step_error(
+                    discovery_error.get_or_insert_with(|| {
+                        mcp_discovery_step_error(
                             node,
                             "MCP server discovery failed",
                             &failure.error,
-                        ));
-                    }
+                        )
+                    });
                     // A post-connect failure owns a live session that would
                     // otherwise be dropped with the JoinSet. Close it so its
                     // launch can settle; an unconfirmed close leaves the launch
@@ -799,21 +802,11 @@ impl McpAgentTools {
             }
         }
         if let Some(error) = discovery_error {
-            let _ = close_and_settle_sessions(ctx, node, &mut sessions).await;
+            let _ = close_and_settle_sessions(ctx, node, &mut self.sessions).await;
             return Err(error);
         }
-        authorization_required.sort();
-
-        Ok(Self {
-            sessions,
-            catalog_salt: ctx.run.run_id.clone(),
-            tools,
-            destinations,
-            non_network_tools,
-            declared,
-            deciders,
-            authorization_required,
-        })
+        self.authorization_required.sort();
+        Ok(())
     }
 
     /// Refresh each dirty server at most once at this provider boundary. Failed
@@ -874,10 +867,7 @@ impl McpAgentTools {
     }
 
     pub(crate) fn matches_offer(&self, alias: &str, offered: Option<&McpToolOffer>) -> bool {
-        let Some(offer) = offered else {
-            return false;
-        };
-        self.offer_dispatch_revision(alias, offer).is_some()
+        offered.is_some_and(|offer| self.offer_dispatch_revision(alias, offer).is_some())
     }
 
     pub(crate) fn tool_spec<'a>(
@@ -908,12 +898,10 @@ impl McpAgentTools {
         alias: &str,
         args: &Value,
     ) -> Result<(), StepError> {
-        let tool = self.tools.get(alias).ok_or_else(|| {
-            StepError::failed(
-                &node.id,
-                format!("MCP tool alias `{alias}` was not resolved"),
-            )
-        })?;
+        let tool = self
+            .tools
+            .get(alias)
+            .ok_or_else(|| alias_not_resolved(node, alias))?;
         validate_mcp_value(&node.id, alias, &tool.input_validator, args, "arguments")?;
         self.check_destinations(node, alias, args)?;
         Ok(())
@@ -935,27 +923,16 @@ impl McpAgentTools {
         args: &Value,
     ) -> Result<(), StepError> {
         let server = self
-            .tools
-            .get(alias)
-            .map(|tool| tool.server.as_str())
-            .or_else(|| self.binding_for(alias).map(|(server, _)| server))
-            .ok_or_else(|| {
-                StepError::failed(
-                    &node.id,
-                    format!("MCP tool alias `{alias}` was not resolved"),
-                )
-            })?;
+            .resolve_alias(alias)
+            .map(|(server, _)| server)
+            .ok_or_else(|| alias_not_resolved(node, alias))?;
         // Keep one policy owner for validation and execution: a deferred
         // static miss is the only non-static success returned by this gate.
         // In particular, ambiguity and narrowing denials cannot reach a
         // command even when its operator policy would answer allow.
         // An empty classified set passes the all-hosts check below.
         let extracted = self.check_destinations(node, alias, args)?;
-        let allowed = self
-            .destinations
-            .get(server)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let allowed = self.allowed_destinations(server);
         if extracted
             .iter()
             .all(|host| policy::mcp_destination_is_allowed(allowed, host))
@@ -993,12 +970,12 @@ impl McpAgentTools {
                     Ok(())
                 } else {
                     let denied = extracted.join(", ");
-                    Err(StepError::Refused {
-                        node: node.id.clone(),
-                        message: format!(
+                    Err(refused(
+                        node,
+                        format!(
                             "MCP tool `{alias}` destination `{denied}` was denied by the destination decider for server `{server}`"
                         ),
-                    })
+                    ))
                 }
             }
         }
@@ -1034,12 +1011,9 @@ impl McpAgentTools {
             // Only a dispatched call may use the declared binding instead of
             // the offer, even if the current catalog no longer includes it.
             McpDispatch::Continuation => {
-                let (server, remote) = self.binding_for(alias).ok_or_else(|| {
-                    StepError::failed(
-                        &node.id,
-                        format!("MCP tool alias `{alias}` was not resolved"),
-                    )
-                })?;
+                let (server, remote) = self
+                    .binding_for(alias)
+                    .ok_or_else(|| alias_not_resolved(node, alias))?;
                 (server, remote, None)
             }
         };
@@ -1118,23 +1092,18 @@ impl McpAgentTools {
         }
         let private = !resume.private_urls.is_empty();
         let private_failure = || StepError::failed(&node.id, engine::MCP_URL_CONTINUATION_FAILED);
+        let task_failed = || refused(node, engine::MCP_TASK_CONTINUATION_FAILED.into());
         if matches!(
             &outcome,
             Err(McpError::TaskUnrecoverable | McpError::TaskFailed)
         ) {
-            return Err(StepError::Refused {
-                node: node.id.clone(),
-                message: engine::MCP_TASK_CONTINUATION_FAILED.into(),
-            });
+            return Err(task_failed());
         }
         if private && outcome.is_err() {
             return Err(private_failure());
         }
         if resume.task.is_some() && matches!(&outcome, Err(McpError::ToolFailed { .. })) {
-            return Err(StepError::Refused {
-                node: node.id.clone(),
-                message: engine::MCP_TASK_CONTINUATION_FAILED.into(),
-            });
+            return Err(task_failed());
         }
         let result = agent_mcp_result(outcome).map_err(|error| {
             StepError::failed(
@@ -1195,28 +1164,12 @@ fn resolve_tools(
             ));
         }
         let input_validator =
-                        policy::compile_bounded_validator(&tool.input_schema).map_err(|message| {
-                            StepError::failed(
-                                &node.id,
-                                format!(
-                                    "MCP server `{server}` tool `{remote_name}` input schema is invalid or unsafe: {message}"
-                                ),
-                            )
-                        })?;
+            compile_tool_schema(node, server, remote_name, &tool.input_schema, "input")?;
         let output_validator = tool
-                        .output_schema
-                        .as_ref()
-                        .map(|schema| {
-                            policy::compile_bounded_validator(schema).map_err(|message| {
-                                StepError::failed(
-                                    &node.id,
-                                    format!(
-                                        "MCP server `{server}` tool `{remote_name}` output schema is invalid or unsafe: {message}"
-                                    ),
-                                )
-                            })
-                        })
-                        .transpose()?;
+            .output_schema
+            .as_ref()
+            .map(|schema| compile_tool_schema(node, server, remote_name, schema, "output"))
+            .transpose()?;
         resolved.insert(
             alias.clone(),
             McpResolvedTool {
@@ -1233,6 +1186,23 @@ fn resolve_tools(
         );
     }
     Ok(resolved)
+}
+
+fn compile_tool_schema(
+    node: &NodeDef,
+    server: &str,
+    remote_name: &str,
+    schema: &Value,
+    kind: &str,
+) -> Result<jsonschema::Validator, StepError> {
+    policy::compile_bounded_validator(schema).map_err(|message| {
+        StepError::failed(
+            &node.id,
+            format!(
+                "MCP server `{server}` tool `{remote_name}` {kind} schema is invalid or unsafe: {message}"
+            ),
+        )
+    })
 }
 
 pub(crate) fn validate_mcp_complete_result(
@@ -1317,33 +1287,25 @@ pub(crate) fn sanitize_untrusted_schema(value: &Value) -> Value {
         Value::Object(values) => {
             let mut sanitized = serde_json::Map::new();
             for (name, value) in values {
-                if matches!(
-                    name.as_str(),
-                    "description" | "title" | "$comment" | "examples" | "default"
-                ) {
-                    continue;
-                }
-                let value = if matches!(
-                    name.as_str(),
-                    "properties"
-                        | "$defs"
-                        | "definitions"
-                        | "patternProperties"
-                        | "dependentSchemas"
-                ) {
-                    match value {
-                        Value::Object(entries) => Value::Object(
-                            entries
-                                .iter()
-                                .map(|(entry_name, entry)| {
-                                    (entry_name.clone(), sanitize_untrusted_schema(entry))
-                                })
-                                .collect(),
-                        ),
-                        _ => sanitize_untrusted_schema(value),
+                let value = match (name.as_str(), value) {
+                    ("description" | "title" | "$comment" | "examples" | "default", _) => {
+                        continue;
                     }
-                } else {
-                    sanitize_untrusted_schema(value)
+                    // Property names are not schema keywords: sanitize each
+                    // entry schema without dropping entries named like one.
+                    (
+                        "properties" | "$defs" | "definitions" | "patternProperties"
+                        | "dependentSchemas",
+                        Value::Object(entries),
+                    ) => Value::Object(
+                        entries
+                            .iter()
+                            .map(|(entry_name, entry)| {
+                                (entry_name.clone(), sanitize_untrusted_schema(entry))
+                            })
+                            .collect(),
+                    ),
+                    _ => sanitize_untrusted_schema(value),
                 };
                 sanitized.insert(name.clone(), value);
             }
