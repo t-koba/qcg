@@ -1,6 +1,5 @@
-//! Registry install commit (E14): single commit phase for staged generator
-//! closures, install locks, backups, and uninstall. Split from `install.rs`
-//! with no behavior change (E14/C-5).
+//! Registry install commit: single commit phase for staged generator
+//! closures, install locks, backups, and uninstall.
 
 use anyhow::{Context, Result};
 
@@ -20,12 +19,9 @@ use service::app_registry;
 use super::install::path_exists;
 use super::install_stage::{InstallConfig, Selected, StagedInstall, load_verified_contract};
 
-/// Single staging-cleanup guard (E14): owns every staging path that must
-/// vanish unless committed. Single-path users push once and use
-/// `armed`/`disarm`; multi-path users push several. Drop reaps
-/// whatever is still owned. The former two-type split (`CleanupPaths` plus
-/// a single-path `CleanupPath`) is unified here so the reaping rule cannot
-/// drift between them.
+/// Single staging-cleanup guard: owns every staging path that must vanish
+/// unless committed. Single-path users push once and use `armed`/`disarm`;
+/// multi-path users push several. Drop reaps whatever is still owned.
 #[derive(Default)]
 pub(crate) struct CleanupPaths {
     paths: Vec<Utf8PathBuf>,
@@ -61,6 +57,14 @@ impl Drop for CleanupPaths {
                 eprintln!("failed to remove install staging `{path}`: {error}");
             }
         }
+    }
+}
+
+fn path_present(path: &Utf8Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -134,9 +138,7 @@ pub(crate) fn prepare_install(
         force,
         limits,
     } = config;
-    // The staged contract was parsed once at stage time and threaded here
-    // without re-opening or re-parsing the manifest (E14-1). Validation
-    // below runs against these exact bytes with the same runtime policy.
+    // Validate the contract parsed once at stage time, without re-reading it.
     let staged_path = staged.path.clone();
     let contract = &staged.contract;
     app_registry(std::sync::Arc::clone(runtime)).validate_contract(contract)?;
@@ -149,14 +151,8 @@ pub(crate) fn prepare_install(
     ensure_safe_install_id(&id)?;
     std::fs::create_dir_all(generators_dir)?;
     let target = generators_dir.join(&id);
-    let target_exists = match std::fs::symlink_metadata(&target) {
-        Ok(_) => true,
-        Err(error) if error.kind() == ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect existing generator `{target}`"));
-        }
-    };
+    let target_exists = path_present(&target)
+        .with_context(|| format!("failed to inspect existing generator `{target}`"))?;
     if target_exists && !force {
         anyhow::bail!("generator `{id}` already exists at `{target}`; pass --force to replace it");
     }
@@ -165,45 +161,11 @@ pub(crate) fn prepare_install(
     }
     let temporary = unique_directory_at(generators_dir, "install-temp")?;
     let temporary = CleanupPaths::new(temporary);
-    // Single copy (E14): the staged private copy is copied ONCE into the
-    // parent-temp dir for an atomic same-filesystem rename. No double copy:
-    // staging already lives in private staging; this is the commit copy.
+    // Commit copy: one copy from staging into the parent for a same-filesystem rename.
     service::package::copy_dir_all(&staged_path, temporary.armed()?, limits)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    // Single hash + compare (E14): the copied `qcg.toml` bytes are hashed
-    // ONCE and compared to the staged digest (computed once at stage time
-    // from the staged bytes). No re-parse of the manifest: byte equality
-    // implies identical dependencies. The SBOM inventory verification below
-    // is a SEPARATE required check (all files + modes, fail-closed E15),
-    // not a duplicate manifest re-read: it must walk the copy for supply-
-    // chain completeness. A mismatch fails closed with the partial copy
-    // removed (E14-1, E14-9, E14-11). SBOM is REQUIRED (fail-closed E14):
-    // a copy without one fails here, never falling back to hash-only.
     let copied_temp = temporary.armed()?.to_path_buf();
-    let copy_check = (|| -> Result<()> {
-        let manifest_path = copied_temp.join(contract::MANIFEST_FILE);
-        let bytes = files::read_bounded(&manifest_path, limits.max_metadata_bytes)
-            .with_context(|| format!("copied generator is missing qcg.toml in `{copied_temp}`"))?;
-        let actual = hex::encode(Sha256::digest(&bytes));
-        if actual != expected_sha256 {
-            anyhow::bail!(
-                "copied generator manifest does not match the verified closure for `{id}`"
-            );
-        }
-        // Dependency set is covered by the byte equality above (identical
-        // manifest bytes imply identical dependencies): the hash comparison
-        // IS the dependency-equality check, so no re-parse is needed (E14).
-        if !path_exists(&copied_temp.join("SBOM.spdx.json"))? {
-            anyhow::bail!(
-                "copied generator in `{copied_temp}` is missing SBOM.spdx.json; refusing to commit without supply-chain metadata"
-            );
-        }
-        service::package::verify_installed_package(&copied_temp, limits)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
-            .context("copied generator failed inventory verification")?;
-        Ok(())
-    })();
-    if let Err(error) = copy_check {
+    if let Err(error) = verify_copied_generator(&copied_temp, &id, &expected_sha256, limits) {
         match remove_owned_path(&copied_temp) {
             Ok(()) => return Err(error),
             Err(cleanup_error) => {
@@ -219,6 +181,33 @@ pub(crate) fn prepare_install(
         replace_existing: target_exists,
         manifest: contract.manifest.clone(),
     })
+}
+
+/// Hash-compares the copied manifest with the staged digest (byte equality
+/// implies identical dependencies) and verifies the required SBOM inventory.
+/// A mismatch fails closed; the caller removes the partial copy.
+fn verify_copied_generator(
+    copied: &Utf8Path,
+    id: &str,
+    expected_sha256: &str,
+    limits: &service::PackageLimits,
+) -> Result<()> {
+    let manifest_path = copied.join(contract::MANIFEST_FILE);
+    let bytes = files::read_bounded(&manifest_path, limits.max_metadata_bytes)
+        .with_context(|| format!("copied generator is missing qcg.toml in `{copied}`"))?;
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != expected_sha256 {
+        anyhow::bail!("copied generator manifest does not match the verified closure for `{id}`");
+    }
+    if !path_exists(&copied.join("SBOM.spdx.json"))? {
+        anyhow::bail!(
+            "copied generator in `{copied}` is missing SBOM.spdx.json; refusing to commit without supply-chain metadata"
+        );
+    }
+    service::package::verify_installed_package(copied, limits)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("copied generator failed inventory verification")?;
+    Ok(())
 }
 
 /// Publication holds shared global locks, then every distinct shard in
@@ -243,11 +232,39 @@ pub(crate) fn commit_prepared_closure(
         .chain(selected.keys().map(String::as_str));
     let _id_guards = lock_closure_ids(config.generators_dir, ids)?;
 
-    // Include reused nodes, not just packages that happened to need staging.
-    // A same-version replacement may change dependencies too: validate the
-    // current manifests' edges against the complete selected set below.
+    let manifests = closure_manifests(&config, &prepared, selected)?;
+    validate_dependency_closure(&manifests)?;
+    #[cfg(test)]
+    AFTER_CLOSURE_REVALIDATION.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    // Leaf order from staging, parent last. Failures may leave standalone
+    // dependencies, but never publish the parent after a failed dependency.
+    for mut package in prepared {
+        commit_install_locked(
+            package.temporary.armed()?,
+            &package.target,
+            package.replace_existing,
+            config.limits,
+            &config.runtime.operational_limits,
+        )?;
+        package.temporary.disarm();
+    }
+    Ok(())
+}
+
+/// Include reused nodes, not just packages that happened to need staging.
+/// A same-version replacement may change dependencies too: validate the
+/// current manifests' edges against the complete selected set.
+fn closure_manifests(
+    config: &InstallConfig<'_>,
+    prepared: &[PreparedInstall],
+    selected: &Selected,
+) -> Result<std::collections::BTreeMap<String, contract::Manifest>> {
     let mut manifests = std::collections::BTreeMap::new();
-    for package in &prepared {
+    for package in prepared {
         let id = package.manifest.generator.id.clone();
         if manifests
             .insert(id.clone(), package.manifest.clone())
@@ -282,7 +299,13 @@ pub(crate) fn commit_prepared_closure(
             );
         }
     }
-    for (id, manifest) in &manifests {
+    Ok(manifests)
+}
+
+fn validate_dependency_closure(
+    manifests: &std::collections::BTreeMap<String, contract::Manifest>,
+) -> Result<()> {
+    for (id, manifest) in manifests {
         for (dependency, requirement) in &manifest.dependencies {
             let requirement = semver::VersionReq::parse(requirement)?;
             let Some(dependency_manifest) = manifests.get(dependency) else {
@@ -299,49 +322,27 @@ pub(crate) fn commit_prepared_closure(
             }
         }
     }
-    #[cfg(test)]
-    AFTER_CLOSURE_REVALIDATION.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().take() {
-            hook();
-        }
-    });
-    // Leaf order from staging, parent last. Failures may leave standalone
-    // dependencies, but never publish the parent after a failed dependency.
-    for mut package in prepared {
-        commit_install_locked(
-            package.temporary.armed()?,
-            &package.target,
-            package.replace_existing,
-            config.limits,
-            &config.runtime.operational_limits,
-        )?;
-        package.temporary.disarm();
-    }
     Ok(())
 }
 
-/// Renames the staged install into place. Without an existing target
-/// the rename must not replace anything: `RENAME_NOREPLACE` closes the
-/// check-then-rename race on Linux, and other platforms run the
-/// existence probe in [`check_no_replace_target`] with the residual
-/// window documented there (E14). Reports rename only: callers must sync
-/// separately so a sync error cannot be confused with rename failure.
+/// Renames the staged install into place without replacing an existing
+/// target: `RENAME_NOREPLACE` on Linux, the documented probe elsewhere.
+/// Reports rename only: callers sync separately so a sync error cannot be
+/// confused with rename failure.
 #[cfg(target_os = "linux")]
 pub(crate) fn rename_no_replace(temporary: &Utf8Path, target: &Utf8Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
-    let from = CString::new(temporary.as_std_path().as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "temporary path contains a NUL byte",
-        )
-    })?;
-    let to = CString::new(target.as_std_path().as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target path contains a NUL byte",
-        )
-    })?;
+    let c_path = |path: &Utf8Path, what: &str| {
+        CString::new(path.as_std_path().as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{what} path contains a NUL byte"),
+            )
+        })
+    };
+    let from = c_path(temporary, "temporary")?;
+    let to = c_path(target, "target")?;
     // SAFETY: both paths are valid NUL-terminated strings for this call.
     let rc = unsafe {
         libc::renameat2(
@@ -359,8 +360,7 @@ pub(crate) fn rename_no_replace(temporary: &Utf8Path, target: &Utf8Path) -> std:
 }
 
 /// Flushes the parent directory on Unix, surfacing open/sync failures.
-/// Other platforms currently have no directory flush here: success there
-/// does not promise directory-entry durability under power loss.
+/// Other platforms promise no directory-entry durability under power loss.
 pub(crate) fn fsync_parent_dir(target: &Utf8Path) -> std::io::Result<()> {
     let Some(parent) = target.parent() else {
         return Ok(());
@@ -378,47 +378,35 @@ pub(crate) fn fsync_parent_dir(target: &Utf8Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Pre-rename existence probe shared by the non-Linux fallback. Returns an
-/// `AlreadyExists` error when the target is present so a plain rename never
-/// silently replaces a concurrent install (E14). Testable on every
-/// platform; the residual check-then-rename window on non-Linux is
-/// documented on [`rename_no_replace`]. Linux uses `RENAME_NOREPLACE` and
-/// unit tests instead, so the helper is compiled out there.
+/// Pre-rename existence probe for the non-Linux fallback: `AlreadyExists`
+/// when the target is present, so a plain rename never silently replaces a
+/// concurrent install. Testable everywhere; Linux production uses
+/// `RENAME_NOREPLACE` instead.
 #[cfg(any(test, not(target_os = "linux")))]
 pub(crate) fn check_no_replace_target(
     target: &Utf8Path,
     replace_existing: bool,
 ) -> std::io::Result<()> {
-    if replace_existing {
-        return Ok(());
-    }
-    match std::fs::symlink_metadata(target) {
-        Ok(_) => Err(std::io::Error::new(
+    if !replace_existing && path_present(target)? {
+        return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!("install target `{target}` already exists"),
-        )),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        ));
     }
+    Ok(())
 }
 
-/// Non-Linux fallback: no `RENAME_NOREPLACE` exists, so the pre-check plus
-/// a directory-kind re-check narrow the window best-effort (E14-4). The
-/// temporary must be a real directory (O_NOFOLLOW `symlink_metadata`), the
-/// target is re-probed just before rename. Callers flush the parent separately.
-/// Hard-link-based NOREPLACE is infeasible for directories (hard links to
-/// directories are prohibited), so an atomic no-overwrite rename does not
-/// exist on this platform: the residual window below is truly unavoidable
-/// without OS support. Mitigation: `commit_install_locked` holds the per-id file
-/// lock (plus the in-process shard mutex) across the whole probe+rename
-/// window, so two concurrent same-id installs serialize — the second blocks
-/// on the lock, then observes the committed target and fails closed (or
-/// replaces under `--force` with serialization). Residual window remains
-/// only for lock-bypassing actors (manual filesystem meddling): two such
-/// actors can both observe NotFound and race; a plain rename can replace
-/// an empty directory planted by such an actor.
-/// Concurrent same-id installs on non-Linux without going through the CLI
-/// locks are operator error (serialize them).
+/// Non-Linux fallback: no atomic no-overwrite rename exists for directories
+/// (hard links to directories are prohibited), so the pre-check plus a
+/// directory-kind re-check narrow the window best-effort. The temporary must
+/// be a real directory and the target is re-probed just before rename;
+/// callers flush the parent separately. `commit_install_locked` holds the
+/// per-id file lock and shard mutex across probe+rename, so concurrent
+/// same-id installs serialize and the second observes the committed target.
+/// The residual window remains only for lock-bypassing actors: two such
+/// actors can both observe NotFound and race, and a plain rename can replace
+/// an empty directory planted by one of them. Concurrent same-id installs
+/// outside the CLI locks are operator error (serialize them).
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn rename_no_replace(temporary: &Utf8Path, target: &Utf8Path) -> std::io::Result<()> {
     check_no_replace_target(target, false)?;
@@ -519,9 +507,8 @@ pub(crate) fn with_closure_publication_hook<T>(
     publish()
 }
 
-/// Per-id cross-process lock file name. The id is sanitized so path
-/// separators can never escape the parent, with a hash suffix to keep
-/// distinct ids distinct after sanitization.
+/// Per-id cross-process lock file name: the id is sanitized so separators
+/// cannot escape the parent, with a hash suffix keeping distinct ids distinct.
 pub(crate) fn per_id_lock_name(id: &str) -> String {
     let mut safe = String::with_capacity(id.len());
     for c in id.chars() {
@@ -539,15 +526,14 @@ pub(crate) fn per_id_lock_name(id: &str) -> String {
 }
 
 /// Global cross-process publication lock: shared for closure publication,
-/// exclusive for uninstall's dependents recheck/removal. Per-ID locks keep
-/// selected dependencies stable. Preparation never holds this lock.
+/// exclusive for uninstall. Per-ID locks keep selected dependencies stable.
 pub(crate) fn global_lock_path(parent: &Utf8Path) -> Utf8PathBuf {
     parent.join(".install-global.lock")
 }
 
-/// In-process global lock matching the file lock above. Always acquired
-/// before the global file lock, then distinct shards by ascending index,
-/// then per-ID file locks by ascending ID. Never upgrade or reacquire global.
+/// In-process global lock matching the file lock above: always acquired
+/// before it, then shards by ascending index, then per-ID file locks by ID.
+/// Never upgrade or reacquire global.
 pub(crate) fn global_commit_rwlock() -> &'static std::sync::RwLock<()> {
     static GLOBAL_RWLOCK: OnceLock<std::sync::RwLock<()>> = OnceLock::new();
     GLOBAL_RWLOCK.get_or_init(|| std::sync::RwLock::new(()))
@@ -633,7 +619,7 @@ pub(crate) fn commit_install(
     )
 }
 
-/// Caller holds both global locks AND all closure shard/per-ID locks. Never
+/// Caller holds both global locks AND all closure shard/per-ID locks; never
 /// reacquire them here. Per-ID locks also exclude maintenance, which never
 /// acquires global after per-ID and only restores/deletes owned backups.
 fn commit_install_locked(
@@ -651,17 +637,7 @@ fn commit_install_locked(
         .parent()
         .context("install target must have a parent directory")?;
     recover_interrupted_backup(target, limits, operational_limits)?;
-    // No second generation while an earlier recovery record is pending.
-    let pending = backup_records_for(parent, id)?;
-    if !pending.is_empty() {
-        verify_backup_identity(target, id, limits, operational_limits).context(
-            "recovery cleanup pending; verify/repair the current target before retrying",
-        )?;
-        fsync_parent_dir(target)?;
-        for record in pending {
-            remove_backup_record(&record, limits, operational_limits)?;
-        }
-    }
+    retire_pending_backups(target, parent, id, limits, operational_limits)?;
     if replace_existing {
         match std::fs::symlink_metadata(target) {
             Ok(metadata) if metadata.file_type().is_dir() => {}
@@ -684,23 +660,7 @@ fn commit_install_locked(
         }
     }
     let backup = if replace_existing {
-        let path = unique_nonexistent_path(parent, "install-backup")?;
-        let mut record = write_backup_marker(&path, id)?;
-        // Bytes AND directory entry flushed before destructive rename.
-        backup_probe("marker-durable")?;
-        if let Err(error) = rename_no_replace(target, &path) {
-            // Preparation is not ownership: retain any colliding directory.
-            return Err(error).context("failed to move existing generator to backup");
-        }
-        // A crash here is indistinguishable from a pre-rename collision.
-        // Never adopt the directory from preparation metadata alone.
-        backup_probe("backup-renamed")?;
-        backup_probe("backup-sync")?;
-        fsync_parent_dir(target)
-            .context("backup rename durability uncertain; ambiguous recovery state retained")?;
-        confirm_backup_ownership(&mut record)?;
-        backup_probe("backup-owned")?;
-        Some(record)
+        Some(rename_target_to_backup(target, parent, id)?)
     } else {
         None
     };
@@ -724,6 +684,48 @@ fn commit_install_locked(
             .context("installed generator but recovery cleanup pending; retry install")?;
     }
     Ok(())
+}
+
+/// No second generation while an earlier recovery record is pending.
+fn retire_pending_backups(
+    target: &Utf8Path,
+    parent: &Utf8Path,
+    id: &str,
+    limits: &service::PackageLimits,
+    operational_limits: &policy::OperationalLimits,
+) -> Result<()> {
+    let pending = backup_records_for(parent, id)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    verify_backup_identity(target, id, limits, operational_limits)
+        .context("recovery cleanup pending; verify/repair the current target before retrying")?;
+    fsync_parent_dir(target)?;
+    for record in pending {
+        remove_backup_record(&record, limits, operational_limits)?;
+    }
+    Ok(())
+}
+
+/// Promotes the backup marker to ownership only after rename + directory sync.
+fn rename_target_to_backup(target: &Utf8Path, parent: &Utf8Path, id: &str) -> Result<BackupRecord> {
+    let path = unique_nonexistent_path(parent, "install-backup")?;
+    let mut record = write_backup_marker(&path, id)?;
+    // Bytes AND directory entry flushed before destructive rename.
+    backup_probe("marker-durable")?;
+    if let Err(error) = rename_no_replace(target, &path) {
+        // Preparation is not ownership: retain any colliding directory.
+        return Err(error).context("failed to move existing generator to backup");
+    }
+    // A crash here is indistinguishable from a pre-rename collision.
+    // Never adopt the directory from preparation metadata alone.
+    backup_probe("backup-renamed")?;
+    backup_probe("backup-sync")?;
+    fsync_parent_dir(target)
+        .context("backup rename durability uncertain; ambiguous recovery state retained")?;
+    confirm_backup_ownership(&mut record)?;
+    backup_probe("backup-owned")?;
+    Ok(record)
 }
 
 fn rollback_error(
@@ -834,7 +836,7 @@ pub(crate) fn uninstall(
 /// Lists installed generators whose manifest dependencies include `id`.
 /// Unreadable manifests fail closed (propagated) so a dependent cannot hide
 /// behind an IO error (E14-11).
-pub(crate) fn installed_dependents(
+fn installed_dependents(
     generators_dir: &Utf8Path,
     id: &str,
     operational_limits: &policy::OperationalLimits,
@@ -891,10 +893,17 @@ pub(crate) fn unique_stage_dir_in(parent: &Utf8Path) -> Result<Utf8PathBuf> {
     unique_directory_at(parent, "install-stage")
 }
 
-pub(crate) fn unique_directory_at(parent: &Utf8Path, prefix: &str) -> Result<Utf8PathBuf> {
-    let pid = std::process::id();
+fn unique_child_path(parent: &Utf8Path, prefix: &str) -> Utf8PathBuf {
+    parent.join(format!(
+        ".{prefix}-{}-{}",
+        std::process::id(),
+        Uuid::now_v7()
+    ))
+}
+
+fn unique_directory_at(parent: &Utf8Path, prefix: &str) -> Result<Utf8PathBuf> {
     loop {
-        let path = parent.join(format!(".{prefix}-{pid}-{}", Uuid::now_v7()));
+        let path = unique_child_path(parent, prefix);
         // Owner-only staging dir: Unix creates with 0700 atomically so no
         // umask window exposes staged content between creation and chmod.
         // Non-Unix has no directory mode bits; uniqueness is the isolation.
@@ -920,10 +929,9 @@ pub(crate) fn unique_directory_at(parent: &Utf8Path, prefix: &str) -> Result<Utf
     }
 }
 
-pub(crate) fn unique_nonexistent_path(parent: &Utf8Path, prefix: &str) -> Result<Utf8PathBuf> {
-    let pid = std::process::id();
+fn unique_nonexistent_path(parent: &Utf8Path, prefix: &str) -> Result<Utf8PathBuf> {
     loop {
-        let path = parent.join(format!(".{prefix}-{pid}-{}", Uuid::now_v7()));
+        let path = unique_child_path(parent, prefix);
         match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
             Ok(_) => continue,
@@ -945,6 +953,21 @@ struct BackupMetadata {
     id: String,
     backup: String,
     phase: BackupPhase,
+}
+
+impl BackupMetadata {
+    fn matches(&self, backup: &str) -> bool {
+        self.schema == 2 && self.backup == backup && policy::is_safe_path_component(&self.id)
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self)?;
+        anyhow::ensure!(
+            bytes.len() <= BACKUP_RECORD_LIMIT,
+            "oversized recovery record"
+        );
+        Ok(bytes)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -976,6 +999,15 @@ pub(crate) fn backup_sidecar_path(backup: &Utf8Path) -> Utf8PathBuf {
     backup.with_file_name(format!("{}.json", backup.file_name().unwrap_or_default()))
 }
 
+fn read_backup_metadata(sidecar: &Utf8Path) -> Result<BackupMetadata> {
+    anyhow::ensure!(
+        std::fs::symlink_metadata(sidecar)?.file_type().is_file(),
+        "recovery sidecar is not a regular file"
+    );
+    let bytes = files::read_nofollow_bounded(sidecar, Some(BACKUP_RECORD_LIMIT))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// Prepared/restoring/cleaning records report ambiguity, never directory ownership.
 /// With a verified target, missing backups allow sidecar-only cleanup.
 /// Non-directories, symlinks and invalid/legacy metadata prove no ownership.
@@ -987,16 +1019,8 @@ fn read_backup_record(parent: &Utf8Path, name: &str) -> Option<BackupRecord> {
         return None;
     }
     let sidecar = parent.join(name);
-    if !std::fs::symlink_metadata(&sidecar)
-        .ok()?
-        .file_type()
-        .is_file()
-    {
-        return None;
-    }
-    let bytes = files::read_nofollow_bounded(&sidecar, Some(BACKUP_RECORD_LIMIT)).ok()?;
-    let data: BackupMetadata = serde_json::from_slice(&bytes).ok()?;
-    if data.schema != 2 || data.backup != basename || !policy::is_safe_path_component(&data.id) {
+    let data = read_backup_metadata(&sidecar).ok()?;
+    if !data.matches(basename) {
         return None;
     }
     let backup = parent.join(basename);
@@ -1034,10 +1058,9 @@ pub(crate) fn backup_records(parent: &Utf8Path) -> Result<Vec<BackupRecord>> {
 }
 
 fn backup_records_for(parent: &Utf8Path, id: &str) -> Result<Vec<BackupRecord>> {
-    Ok(backup_records(parent)?
-        .into_iter()
-        .filter(|record| record.id == id)
-        .collect())
+    let mut records = backup_records(parent)?;
+    records.retain(|record| record.id == id);
+    Ok(records)
 }
 
 pub(crate) fn backup_freshness(record: &BackupRecord) -> Option<std::time::SystemTime> {
@@ -1058,11 +1081,7 @@ pub(crate) fn write_backup_marker(backup: &Utf8Path, id: &str) -> Result<BackupR
         backup: basename.to_string(),
         phase: BackupPhase::Prepared,
     };
-    let bytes = serde_json::to_vec(&data)?;
-    anyhow::ensure!(
-        bytes.len() <= BACKUP_RECORD_LIMIT,
-        "oversized recovery record"
-    );
+    let bytes = data.encode()?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1112,11 +1131,7 @@ fn persist_backup_phase(record: &mut BackupRecord, phase: BackupPhase) -> Result
             .to_string(),
         phase,
     };
-    let bytes = serde_json::to_vec(&data)?;
-    anyhow::ensure!(
-        bytes.len() <= BACKUP_RECORD_LIMIT,
-        "oversized recovery record"
-    );
+    let bytes = data.encode()?;
     files::write_sidecar_atomic(&record.sidecar, &bytes)
         .context("failed to persist backup phase; retained for inspection")?;
     record.phase = phase;
@@ -1144,22 +1159,21 @@ fn current_backup_record(record: &BackupRecord) -> Result<BackupRecord> {
 }
 
 fn require_owned_backup(record: &BackupRecord) -> Result<()> {
-    anyhow::ensure!(
-        record.phase != BackupPhase::Restoring,
-        "ambiguous restoring record `{}`; retained untouched for inspection",
-        record.sidecar
-    );
-    anyhow::ensure!(
-        record.phase != BackupPhase::Cleaning,
-        "ambiguous cleaning record `{}`; retained untouched for inspection",
-        record.sidecar
-    );
-    anyhow::ensure!(
-        record.phase == BackupPhase::Owned,
-        "ambiguous recovery directory `{}`: preparation does not prove ownership; retained untouched for inspection",
-        record.backup
-    );
-    Ok(())
+    match record.phase {
+        BackupPhase::Owned => Ok(()),
+        BackupPhase::Restoring => anyhow::bail!(
+            "ambiguous restoring record `{}`; retained untouched for inspection",
+            record.sidecar
+        ),
+        BackupPhase::Cleaning => anyhow::bail!(
+            "ambiguous cleaning record `{}`; retained untouched for inspection",
+            record.sidecar
+        ),
+        BackupPhase::Prepared => anyhow::bail!(
+            "ambiguous recovery directory `{}`: preparation does not prove ownership; retained untouched for inspection",
+            record.backup
+        ),
+    }
 }
 
 pub(crate) fn verify_backup_identity(
@@ -1203,13 +1217,11 @@ pub(crate) fn remove_backup_record(
         };
         // Ownership was relinquished before mutation. On retry only an absent
         // basename and verified target permit sidecar-only retirement.
-        match std::fs::symlink_metadata(&current.backup) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => anyhow::bail!(
+        if path_present(&current.backup)? {
+            anyhow::bail!(
                 "ambiguous {phase} record `{}`: backup path exists; retained untouched for inspection",
                 current.sidecar
-            ),
+            );
         }
         let target = current
             .sidecar
@@ -1232,18 +1244,20 @@ pub(crate) fn remove_backup_record(
     } else {
         // A missing prepared backup permits deleting only the sidecar, never
         // anything that appears at the chosen basename, even after this check.
-        match std::fs::symlink_metadata(&record.backup) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => require_owned_backup(&current)?,
+        if path_present(&record.backup)? {
+            require_owned_backup(&current)?;
         }
     }
     backup_probe("cleanup-backup-sync")?;
     fsync_parent_dir(&record.backup)?;
+    retire_sidecar(&record.sidecar)
+}
+
+fn retire_sidecar(sidecar: &Utf8Path) -> Result<()> {
     backup_probe("cleanup-sidecar")?;
-    std::fs::remove_file(&record.sidecar)?;
+    std::fs::remove_file(sidecar)?;
     backup_probe("cleanup-sidecar-sync")?;
-    fsync_parent_dir(&record.sidecar)?;
+    fsync_parent_dir(sidecar)?;
     Ok(())
 }
 
@@ -1265,17 +1279,9 @@ fn retire_vacated_backup_record(record: &BackupRecord) -> Result<()> {
         record.sidecar.file_name() == Some(expected_sidecar.as_str()),
         "recovery record paths changed"
     );
-    let metadata = std::fs::symlink_metadata(&record.sidecar)?;
+    let current = read_backup_metadata(&record.sidecar)?;
     anyhow::ensure!(
-        metadata.file_type().is_file(),
-        "recovery sidecar is not a regular file"
-    );
-    let bytes = files::read_nofollow_bounded(&record.sidecar, Some(BACKUP_RECORD_LIMIT))?;
-    let current: BackupMetadata = serde_json::from_slice(&bytes)?;
-    anyhow::ensure!(
-        current.schema == 2
-            && current.backup == backup_name
-            && policy::is_safe_path_component(&current.id)
+        current.matches(backup_name)
             && current.id == record.id
             && current.phase == record.phase
             && matches!(
@@ -1285,11 +1291,7 @@ fn retire_vacated_backup_record(record: &BackupRecord) -> Result<()> {
         "recovery ownership changed; retained for inspection"
     );
 
-    backup_probe("cleanup-sidecar")?;
-    std::fs::remove_file(&record.sidecar)?;
-    backup_probe("cleanup-sidecar-sync")?;
-    fsync_parent_dir(&record.sidecar)?;
-    Ok(())
+    retire_sidecar(&record.sidecar)
 }
 
 fn restore_backup(
@@ -1343,13 +1345,9 @@ pub(crate) fn recover_interrupted_backup(
             // Even an absent backup cannot resolve a missing target.
             require_owned_backup(&record)?;
         }
-        match std::fs::symlink_metadata(&record.backup) {
-            Ok(_) => {
-                require_owned_backup(&record)?;
-                candidates.push(record);
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("failed to inspect recovery backup"),
+        if path_present(&record.backup).context("failed to inspect recovery backup")? {
+            require_owned_backup(&record)?;
+            candidates.push(record);
         }
     }
     anyhow::ensure!(
