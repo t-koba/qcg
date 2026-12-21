@@ -223,7 +223,7 @@ fn validate_generate_node(contract: &Contract, registry: &StepRegistry) -> Resul
 }
 
 #[test]
-fn response_schema_is_limited_to_structured_llm_steps() {
+fn response_schema_is_limited_to_structured_steps_and_compiled_during_validation() {
     let root = TempRoot::new("llm-response-schema-scope");
     let contract = contract_with_llm_generate(root.as_std_path(), "fake");
     std::fs::write(root.join("schema.json"), r#"{"type":"object"}"#)
@@ -285,6 +285,33 @@ fn response_schema_is_limited_to_structured_llm_steps() {
             "{kind} should advertise its supported response schema"
         );
     }
+    // The same schema parameter is compiled when a structured step accepts it.
+    let root = TempRoot::new("llm-steps-invalid-schema");
+    let contract = contract_with_llm_generate(root.as_std_path(), "fake");
+    std::fs::write(
+        root.join("response.schema.json"),
+        r#"{"type":"object","required":"answer"}"#,
+    )
+    .expect("schema should be written");
+    let mut node = contract.manifest.flow[0].clone();
+    node.kind = StepType::literal("llm.fill");
+    node.params = serde_json::from_value(json!({
+        "prompt": "prompt.j2",
+        "schema": "response.schema.json",
+        "max_iterations": 1,
+        "max_tokens_total": 128
+    }))
+    .expect("LLM params should parse");
+    let registry = step_registry(LlmRuntime::builtins());
+    let executor = registry
+        .get(&node.kind)
+        .expect("llm.fill should be registered");
+
+    let error = executor
+        .validate(&node, &contract)
+        .expect_err("invalid response schema must fail before provider transport");
+    assert!(error.to_string().contains("response schema"), "{error}");
+    assert!(error.to_string().contains("invalid"), "{error}");
 }
 
 #[test]
@@ -430,36 +457,6 @@ fn dynamic_models_still_validate_media_and_fallback_providers() {
             .expect_err("dynamic models must not bypass validation");
         assert!(error.to_string().contains(expected), "{error}");
     }
-}
-
-#[test]
-fn llm_response_schema_is_compiled_during_step_validation() {
-    let root = TempRoot::new("llm-steps-invalid-schema");
-    let contract = contract_with_llm_generate(root.as_std_path(), "fake");
-    std::fs::write(
-        root.join("response.schema.json"),
-        r#"{"type":"object","required":"answer"}"#,
-    )
-    .expect("schema should be written");
-    let mut node = contract.manifest.flow[0].clone();
-    node.kind = StepType::literal("llm.fill");
-    node.params = serde_json::from_value(json!({
-        "prompt": "prompt.j2",
-        "schema": "response.schema.json",
-        "max_iterations": 1,
-        "max_tokens_total": 128
-    }))
-    .expect("LLM params should parse");
-    let registry = step_registry(LlmRuntime::builtins());
-    let executor = registry
-        .get(&node.kind)
-        .expect("llm.fill should be registered");
-
-    let error = executor
-        .validate(&node, &contract)
-        .expect_err("invalid response schema must fail before provider transport");
-    assert!(error.to_string().contains("response schema"), "{error}");
-    assert!(error.to_string().contains("invalid"), "{error}");
 }
 
 #[test]
@@ -1603,7 +1600,7 @@ fn web_search_results_are_normalized_untrusted_and_limited_to_http() {
 }
 
 #[test]
-fn credentialed_web_search_requires_https() {
+fn search_transport_configuration_is_registry_only_and_requires_https_with_credentials() {
     let error = llm::LlmRouter::parse_text(
         r#"
 [[search_provider]]
@@ -1616,6 +1613,16 @@ auth_header = "Authorization"
     )
     .expect_err("credentialed remote search must require HTTPS");
     assert!(error.to_string().contains("requires HTTPS"));
+    // Search transport settings are registry-only: a tool declaration accepts none.
+    let error = serde_json::from_value::<ToolDecl>(json!({
+        "name": "search_web",
+        "kind": "web.search",
+        "endpoint": "https://search.example.test/search",
+        "results_pointer": "/results"
+    }))
+    .expect_err("search transport must live only in the provider registry");
+    let message = error.to_string();
+    assert!(message.contains("unknown field"), "{message}");
 }
 
 #[test]
@@ -1662,19 +1669,6 @@ auth_header = "X-API-Key"
     validate_web_search_tool(&node, &contract, &runtime, &tool)
         .expect("credential and network permission should validate");
     unsafe { std::env::remove_var(&credential_env) };
-}
-
-#[test]
-fn web_search_rejects_inline_transport_configuration() {
-    let error = serde_json::from_value::<ToolDecl>(json!({
-        "name": "search_web",
-        "kind": "web.search",
-        "endpoint": "https://search.example.test/search",
-        "results_pointer": "/results"
-    }))
-    .expect_err("search transport must live only in the provider registry");
-    let message = error.to_string();
-    assert!(message.contains("unknown field"), "{message}");
 }
 
 #[tokio::test]
@@ -2023,10 +2017,7 @@ fn tool_call_event_preserves_details_and_sanitizes_sources() {
     assert_eq!(failed["phase"], "execution");
     assert_eq!(failed["error"]["code"], "execution_failed");
     assert_eq!(failed["error"]["message"], "transport failed");
-}
-
-#[test]
-fn tool_call_event_bounds_payloads_at_shipped_and_configured_limits() {
+    // Payloads are bounded at the shipped and the configured value limit.
     let boundary_value = Value::String("x".repeat(TOOL_EVENT_VALUE_LIMIT_BYTES - 2));
     let boundary_call = ChatToolCall {
         id: "call-default-boundary".into(),
@@ -2143,7 +2134,7 @@ fn raised_operational_limits() -> policy::OperationalLimits {
 }
 
 #[test]
-fn raised_audit_value_limit_retains_larger_tool_result() {
+fn audit_value_limits_accept_a_raised_ceiling_and_refuse_values_above_it() {
     // A deployment/contract must be able to raise the operational audit cap:
     // with a raised deployment ceiling, a 40 KiB tool result (above the
     // shipped 32 KiB default) is retained instead of truncated.
@@ -2181,10 +2172,7 @@ fn raised_audit_value_limit_retains_larger_tool_result() {
     );
     assert_eq!(event["result"], large, "raised limit must retain results");
     assert_eq!(event["truncated"], false);
-}
-
-#[test]
-fn audit_value_above_deployment_ceiling_is_refused() {
+    // A configured audit value above the deployment ceiling is refused.
     let raised = raised_operational_limits();
     let ceiling = raised
         .audit_tool_value_bytes
@@ -2432,7 +2420,7 @@ fn rendered_shipped_retry(attempt: u32, error: &str) -> String {
 }
 
 #[test]
-fn shipped_model_instructions_are_byte_identical_without_overrides() {
+fn model_instructions_default_to_shipped_text_and_contract_overrides_replace_them() {
     let root = TempRoot::new("default-instructions");
     let contract = try_contract_with_instruction_settings(root.as_std_path(), "")
         .expect("a contract without overrides should load");
@@ -2479,10 +2467,7 @@ fn shipped_model_instructions_are_byte_identical_without_overrides() {
             "the shipped retry wording must not change"
         );
     });
-}
-
-#[test]
-fn contract_overrides_replace_all_three_model_instructions() {
+    // Contract overrides replace all three shipped instructions.
     let root = TempRoot::new("override-instructions");
     let contract = try_contract_with_instruction_settings(
         root.as_std_path(),
@@ -2851,7 +2836,7 @@ fn iteration_exhaustion(validation: Option<&str>) -> StepError {
 }
 
 #[test]
-fn agent_iteration_exhaustion_is_a_typed_fact_not_a_message_substring() {
+fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
     // Pure max-iteration exhaustion carries resource/used/allowed as typed
     // fields and classifies without the message-substring match kept only
     // for previously persisted untyped failures.
@@ -2910,20 +2895,7 @@ fn agent_iteration_exhaustion_is_a_typed_fact_not_a_message_substring() {
             .to_string()
             .contains("failed final response validation after 3 iterations")
     );
-}
-
-fn local_exhaustion(resource: &'static str, message: &str, used: u64, allowed: u64) -> StepError {
-    StepError::LocalResourceExhausted {
-        node: "agent".into(),
-        message: message.into(),
-        resource,
-        used,
-        allowed,
-    }
-}
-
-#[test]
-fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
+    // Typed facts, not message numbers, classify every exhaustion.
     // Typed facts travel in fields, never parsed from message numbers: the
     // message here names different numbers than the fields carry.
     let token = local_exhaustion(
@@ -3099,6 +3071,16 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
     } if used == usize::MAX as u64));
     assert_eq!(total_count, usize::MAX);
     assert_eq!(counts["read"], usize::MAX);
+}
+
+fn local_exhaustion(resource: &'static str, message: &str, used: u64, allowed: u64) -> StepError {
+    StepError::LocalResourceExhausted {
+        node: "agent".into(),
+        message: message.into(),
+        resource,
+        used,
+        allowed,
+    }
 }
 
 #[tokio::test]
