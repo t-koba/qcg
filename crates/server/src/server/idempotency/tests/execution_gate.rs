@@ -3,6 +3,7 @@ use super::*;
 use camino::Utf8PathBuf;
 use std::{
     fs,
+    ops::AsyncFnMut,
     process::{Child, Command},
     time::{Duration, Instant},
 };
@@ -35,6 +36,16 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+async fn wait_async(what: &str, timeout: Duration, mut done: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(timeout, async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
 struct Process(Child);
 impl Process {
     fn success(&mut self) -> bool {
@@ -47,6 +58,10 @@ impl Process {
             None => false,
         });
         status.unwrap().success()
+    }
+    fn kill(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
     }
 }
 impl Drop for Process {
@@ -279,6 +294,15 @@ fn journal_events(path: &Utf8PathBuf) -> Vec<serde_json::Value> {
     engine::read_journal_values(path, engine::JournalLimits::default())
         .unwrap()
         .events
+}
+
+async fn response_snapshot(response: axum::response::Response) -> api::RunSnapshot {
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 fn answer_payload() -> api::AnswerPayload {
@@ -801,8 +825,7 @@ fn process_death_releases_gate_but_preserves_pending_evidence() {
         age_claim(runs);
         let before = fs::read(pending(runs)).unwrap();
         assert!(ExecutionGate::try_acquire(runs, KEY).unwrap().is_none());
-        owner.0.kill().unwrap();
-        owner.0.wait().unwrap();
+        owner.kill();
         let gate = ExecutionGate::try_acquire(runs, KEY).unwrap().unwrap();
         assert_eq!(fs::read(pending(runs)).unwrap(), before);
         // Preserve existing same-key adoption only; this is NOT evidence that
@@ -830,10 +853,28 @@ fn process_death_releases_gate_but_preserves_pending_evidence() {
 }
 
 #[tokio::test]
-async fn live_conflict_is_reported_without_waiting_for_the_gate() {
+async fn gate_waiters_report_conflict_or_configured_expiry_without_stealing() {
     let fixture = fixture_dir("qcg-gate-conflict");
-    let gate = ExecutionGate::try_acquire(&fixture.0, KEY)
-        .unwrap()
+    let runs = &fixture.0;
+    let timing = config::IdempotencyTiming {
+        peer_wait: Duration::from_millis(30),
+        peer_poll: Duration::from_secs(10),
+        ..config::IdempotencyTiming::DEFAULT
+    };
+    let gate = ExecutionGate::try_acquire(runs, KEY).unwrap().unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        acquire_execution_gate(runs.clone(), KEY.into(), "digest".into(), timing),
+    )
+    .await
+    .unwrap()
+    .err()
+    .expect("configured gate wait must expire");
+    assert_eq!(error.problem.status, 503);
+    assert!(ExecutionGate::try_acquire(runs, KEY).unwrap().is_none());
+    drop(gate);
+    let gate = acquire_execution_gate(runs.clone(), KEY.into(), "digest".into(), timing)
+        .await
         .unwrap();
     durable::claim_durable_pending_gated(
         &gate,
@@ -847,7 +888,7 @@ async fn live_conflict_is_reported_without_waiting_for_the_gate() {
     let error = tokio::time::timeout(
         Duration::from_secs(5),
         acquire_execution_gate(
-            fixture.0.clone(),
+            runs.clone(),
             KEY.into(),
             "different".into(),
             config::IdempotencyTiming::DEFAULT,
@@ -861,7 +902,7 @@ async fn live_conflict_is_reported_without_waiting_for_the_gate() {
     // Dropping a waiter cannot leave a blocking lock acquisition alive.
     {
         let wait = acquire_execution_gate(
-            fixture.0.clone(),
+            runs.clone(),
             KEY.into(),
             "original".into(),
             config::IdempotencyTiming::DEFAULT,
@@ -894,8 +935,7 @@ async fn cancel_process_crash_before_ready_reuses_mailbox_identity() {
         .join("meta/control")
         .join(format!("cancel-{operation}.json"));
     let original = fs::read(&mailbox).unwrap();
-    request.0.kill().unwrap();
-    request.0.wait().unwrap();
+    request.kill();
     assert_eq!(fs::read(&mailbox).unwrap(), original);
     age_claim(runs);
     drop(lease);
@@ -1043,16 +1083,12 @@ async fn aborted_interaction_request_after_acceptance(scope: &str) {
     );
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if !state.idempotency.lock().await.contains_key(&key) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("aborted request must withdraw its in-memory waiter");
+    wait_async(
+        "aborted request must withdraw its in-memory waiter",
+        Duration::from_secs(5),
+        async || !state.idempotency.lock().await.contains_key(&key),
+    )
+    .await;
     assert_eq!(fs::read(&pending_path).unwrap(), original);
     let released = ExecutionGate::try_acquire(&runs, &key).unwrap();
     assert!(released.is_some(), "aborted request must release its gate");
@@ -1161,17 +1197,12 @@ async fn aborted_denial_request_keeps_pending_and_gate_until_settlement_finishes
         "the detached settlement writer must retain the keyed gate"
     );
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(gate) = ExecutionGate::try_acquire(&runs, key).unwrap() {
-                drop(gate);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("settlement completion must release the keyed gate");
+    wait_async(
+        "settlement completion must release the keyed gate",
+        Duration::from_secs(5),
+        async || ExecutionGate::try_acquire(&runs, key).unwrap().is_some(),
+    )
+    .await;
     age_claim_for(&runs, key);
 
     let response = tokio::time::timeout(
@@ -1299,29 +1330,26 @@ async fn interaction_process_crash_with_lease(
     }
     if !hold_execution_lease {
         let journal = run_dir.join("meta/journal.jsonl");
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
+        wait_async(
+            "accepted operation must finish before the request process is killed",
+            Duration::from_secs(10),
+            async || {
                 // The writer may be mid-append: a torn last line folds as
                 // an error until the append lands, so retry instead of
                 // panicking; the timeout still bounds a corrupt journal.
-                if matches!(
+                matches!(
                     engine::RunState::fold_journal(&journal),
                     Ok(state) if state.terminal.is_some()
-                ) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("accepted operation must finish before the request process is killed");
+                )
+            },
+        )
+        .await;
         assert!(
             ready_record(runs, KEY).is_none(),
             "terminal run must still have no Ready while the request is blocked"
         );
     }
-    request.0.kill().unwrap();
-    request.0.wait().unwrap();
+    request.kill();
     assert_eq!(
         fs::read(pending(runs)).unwrap(),
         original,
@@ -1348,18 +1376,19 @@ async fn interaction_process_crash_with_lease(
     let state = shared_state(runs);
     if denial_prefix.is_some() {
         state.service.resume_recovered_runs().await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
+        wait_async(
+            "restart recovery must settle denial without a retry",
+            Duration::from_secs(5),
+            async || {
                 let snapshot = state.service.snapshot(id.clone()).await.unwrap();
-                if snapshot.state == api::RunStatus::Failed {
+                let failed = snapshot.state == api::RunStatus::Failed;
+                if failed {
                     assert!(snapshot.confirm.is_none());
-                    break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("restart recovery must settle denial without a retry");
+                failed
+            },
+        )
+        .await;
 
         assert_eq!(
             fs::read(pending(runs)).unwrap(),
@@ -1393,12 +1422,7 @@ async fn interaction_process_crash_with_lease(
     .unwrap()
     .unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let snapshot: api::RunSnapshot = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let snapshot = response_snapshot(response).await;
     assert_eq!(snapshot.run_id, id);
     if denial_prefix.is_some() {
         assert_eq!(snapshot.state, api::RunStatus::Failed);
@@ -1652,8 +1676,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
         expected
     );
     assert!(ExecutionGate::try_acquire(runs, KEY).unwrap().is_none());
-    child.0.kill().unwrap();
-    child.0.wait().unwrap();
+    child.kill();
     assert_eq!(
         fs::read(pending(runs)).unwrap(),
         aged,
@@ -1724,12 +1747,7 @@ async fn creation_process_crash_at(scope: &str, accepted: bool) {
             response.headers()[axum::http::header::LOCATION],
             format!("/api/runs/{reserved}")
         );
-        let snapshot: api::RunSnapshot = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let snapshot = response_snapshot(response).await;
         assert_eq!(snapshot.run_id, reserved);
         // Check the committed Ready mapping before checking Pending retirement.
         let ready = ready_record(runs, KEY).unwrap();
@@ -1880,36 +1898,18 @@ async fn initial_and_replay_snapshot_admission_survive_physical_ready_expiry() {
 }
 
 #[tokio::test]
-async fn stale_ready_is_revalidated_after_admission_wait() {
-    let fixture = fixture_dir("qcg-stale-retention");
-    let runs = &fixture.0;
-    let state = shared_state(runs);
-    let id = start_run(&state.service, "hello-template").await;
-    let admission = state.service.lock_idempotency_snapshot(&id).await.unwrap();
-    // No canonical Ready exists: a stale cached/observed identity cannot serve.
-    let publication = uuid::Uuid::now_v7().to_string();
-    let record = durable_record(KEY, "d", &id, &publication);
-    let request = {
-        let state = state.clone();
-        tokio::spawn(async move { replay_ready(&state, record, false, "d").await })
+async fn mutation_claim_rejects_busy_maintenance_deleted_target_and_unsafe_parent_paths() {
+    let claim = |gate: &ExecutionGate, target: Option<&str>| {
+        durable::claim_durable_pending_for_target_gated(
+            gate,
+            KEY,
+            "d",
+            target.map(str::to_owned),
+            policy::IDEMPOTENCY_TTL,
+            config::IdempotencyTiming::DEFAULT,
+            true,
+        )
     };
-    tokio::task::yield_now().await;
-    assert!(!request.is_finished());
-    drop(admission);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), request)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err()
-            .problem
-            .status
-            == 500
-    );
-}
-
-#[tokio::test]
-async fn mutation_claim_fails_fast_during_maintenance_and_rechecks_deleted_target() {
     let fixture = fixture_dir("qcg-target-retention");
     let runs = &fixture.0;
     fs::create_dir_all(runs.join("target/meta")).unwrap();
@@ -1918,31 +1918,54 @@ async fn mutation_claim_fails_fast_during_maintenance_and_rechecks_deleted_targe
     let maintenance = service::try_lock_store_maintenance(runs).unwrap().unwrap();
     // Holding metadata too proves the busy path never waits on it under the shard.
     let metadata = idempotency_metadata_lock(runs);
-    let claim = || {
-        durable::claim_durable_pending_for_target_gated(
-            &gate,
-            KEY,
-            "d",
-            Some("target".into()),
-            policy::IDEMPOTENCY_TTL,
-            config::IdempotencyTiming::DEFAULT,
-            true,
-        )
-    };
-    assert_eq!(claim().unwrap_err().problem.status, 503);
+    assert_eq!(
+        claim(&gate, Some("target")).unwrap_err().problem.status,
+        503
+    );
     assert!(!pending(runs).exists());
     fs::remove_dir_all(runs.join("target")).unwrap();
     metadata.unlock().unwrap();
     drop(maintenance);
-    assert_eq!(claim().unwrap_err().problem.status, 404);
+    assert_eq!(
+        claim(&gate, Some("target")).unwrap_err().problem.status,
+        404
+    );
     assert!(
         !pending(runs).exists(),
         "deleted target cannot receive dangling Pending"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for component in ["target", "target/meta", "target/meta/journal.jsonl"] {
+            for linked in [false, true] {
+                let fixture = fixture_dir("qcg-target-path");
+                let runs = &fixture.0;
+                fs::create_dir_all(runs.join("target/meta")).unwrap();
+                fs::write(runs.join("target/meta/journal.jsonl"), b"journal").unwrap();
+                let path = runs.join(component);
+                let original = runs.join("original");
+                fs::rename(&path, &original).unwrap();
+                if linked {
+                    symlink(&original, &path).unwrap();
+                } else if component.ends_with("jsonl") {
+                    fs::create_dir(&path).unwrap();
+                } else {
+                    fs::write(&path, b"not a directory").unwrap();
+                }
+                let gate = ExecutionGate::try_acquire(runs, KEY).unwrap().unwrap();
+                assert!(
+                    claim(&gate, Some("target")).is_err(),
+                    "{component}, linked={linked}"
+                );
+                assert!(!pending(runs).exists());
+            }
+        }
+    }
 }
 
 #[tokio::test]
-async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
+async fn ready_replay_distinguishes_loss_expiry_replacement_and_admission_wait() {
     let fixture = fixture_dir("qcg-ready-loss");
     let runs = &fixture.0;
     let state = shared_state(runs);
@@ -2020,73 +2043,28 @@ async fn ready_replay_distinguishes_loss_expiry_and_canonical_replacement() {
             .unwrap()
             .is_none()
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn mutation_claim_rejects_linked_and_non_directory_parents_before_publication() {
-    use std::os::unix::fs::symlink;
-    for component in ["target", "target/meta", "target/meta/journal.jsonl"] {
-        for linked in [false, true] {
-            let fixture = fixture_dir("qcg-target-path");
-            let runs = &fixture.0;
-            fs::create_dir_all(runs.join("target/meta")).unwrap();
-            fs::write(runs.join("target/meta/journal.jsonl"), b"journal").unwrap();
-            let path = runs.join(component);
-            let original = runs.join("original");
-            fs::rename(&path, &original).unwrap();
-            if linked {
-                symlink(&original, &path).unwrap();
-            } else if component.ends_with("jsonl") {
-                fs::create_dir(&path).unwrap();
-            } else {
-                fs::write(&path, b"not a directory").unwrap();
-            }
-            let gate = ExecutionGate::try_acquire(runs, KEY).unwrap().unwrap();
-            let result = durable::claim_durable_pending_for_target_gated(
-                &gate,
-                KEY,
-                "d",
-                Some("target".into()),
-                policy::IDEMPOTENCY_TTL,
-                config::IdempotencyTiming::DEFAULT,
-                true,
-            );
-            assert!(result.is_err(), "{component}, linked={linked}");
-            assert!(!pending(runs).exists());
-        }
-    }
-}
-
-#[tokio::test]
-async fn configured_gate_wait_expires_without_stealing_the_held_gate() {
-    let fixture = fixture_dir("configured-gate");
-    let gate = ExecutionGate::try_acquire(&fixture.0, KEY)
-        .unwrap()
-        .unwrap();
-    let timing = config::IdempotencyTiming {
-        peer_wait: Duration::from_millis(30),
-        peer_poll: Duration::from_secs(10),
-        ..config::IdempotencyTiming::DEFAULT
+    // A stale cached identity is revalidated after the admission wait.
+    let id = start_run(&state.service, "hello-template").await;
+    let admission = state.service.lock_idempotency_snapshot(&id).await.unwrap();
+    fs::remove_file(&ready).unwrap();
+    // No canonical Ready exists: a stale cached/observed identity cannot serve.
+    let publication = uuid::Uuid::now_v7().to_string();
+    let stale = durable_record(KEY, "d", &id, &publication);
+    let request = {
+        let state = state.clone();
+        tokio::spawn(async move { replay_ready(&state, stale, false, "d").await })
     };
-    let error = tokio::time::timeout(
-        Duration::from_secs(2),
-        acquire_execution_gate(fixture.0.clone(), KEY.into(), "digest".into(), timing),
-    )
-    .await
-    .unwrap()
-    .err()
-    .expect("configured gate wait must expire");
-    assert_eq!(error.problem.status, 503);
+    tokio::task::yield_now().await;
+    assert!(!request.is_finished());
+    drop(admission);
     assert!(
-        ExecutionGate::try_acquire(&fixture.0, KEY)
-            .unwrap()
-            .is_none()
-    );
-    drop(gate);
-    assert!(
-        acquire_execution_gate(fixture.0.clone(), KEY.into(), "digest".into(), timing)
+        tokio::time::timeout(Duration::from_secs(5), request)
             .await
-            .is_ok()
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .problem
+            .status
+            == 500
     );
 }
