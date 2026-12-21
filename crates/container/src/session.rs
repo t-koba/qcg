@@ -1406,44 +1406,46 @@ fn run_sync_without_stderr(
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn teardown_log_keeps_local_cause_not_daemon_output() {
-        let cause = run_admin_timed(
-            &["/bin/sh", "-c", "echo private-message >&2; exit 7"],
-            Duration::from_secs(5),
-            "test-instance",
-            "delete",
-        )
-        .await
-        .unwrap_err();
-        let TeardownCause::Exit(status, _) = &cause else {
-            panic!("expected nonzero exit")
-        };
-        assert_eq!(status.code(), Some(7));
-        assert_eq!(cause.to_string(), status.to_string());
-        let failure = TeardownFailure {
-            stage: "delete",
-            cause,
-        };
-        let error = failure.into_error("test-instance");
-        assert!(
-            matches!(error, ContainerError::StageFailed { stage: "delete", detail, .. } if detail.ends_with(": private-message"))
-        );
-
-        use std::os::unix::process::ExitStatusExt as _;
-        let signal = ExitStatus::from_raw(9);
-        let cause = TeardownCause::Exit(signal, "private-message".into());
-        assert_eq!(cause.to_string(), signal.to_string());
-    }
-
-    #[test]
-    fn teardown_log_keeps_os_errors_not_custom_text() {
+    async fn teardown_log_keeps_local_cause_not_custom_output() {
+        // OS errors keep their readable cause; custom I/O text never reaches
+        // diagnostics.
         let os = io::Error::from_raw_os_error(13);
         let expected = format!("teardown command failed to spawn: {os}");
         assert_eq!(TeardownCause::Spawn(os).to_string(), expected);
         let wait = TeardownCause::Wait(io::Error::other("private-message"));
         assert!(!wait.to_string().contains("private-message"));
+
+        // Exit causes keep the local status, not the daemon's stderr.
+        #[cfg(unix)]
+        {
+            let cause = run_admin_timed(
+                &["/bin/sh", "-c", "echo private-message >&2; exit 7"],
+                Duration::from_secs(5),
+                "test-instance",
+                "delete",
+            )
+            .await
+            .unwrap_err();
+            let TeardownCause::Exit(status, _) = &cause else {
+                panic!("expected nonzero exit")
+            };
+            assert_eq!(status.code(), Some(7));
+            assert_eq!(cause.to_string(), status.to_string());
+            let failure = TeardownFailure {
+                stage: "delete",
+                cause,
+            };
+            let error = failure.into_error("test-instance");
+            assert!(
+                matches!(error, ContainerError::StageFailed { stage: "delete", detail, .. } if detail.ends_with(": private-message"))
+            );
+
+            use std::os::unix::process::ExitStatusExt as _;
+            let signal = ExitStatus::from_raw(9);
+            let cause = TeardownCause::Exit(signal, "private-message".into());
+            assert_eq!(cause.to_string(), signal.to_string());
+        }
     }
 
     #[tokio::test]
@@ -1631,7 +1633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_provision_guard_cleanup_is_joinable() {
+    async fn detached_cleanup_is_joinable_and_aggregates_failures() {
         // B06: ownership held across a dropped provision still cleans up,
         // and shutdown can await the detached work.
         let guard = ProvisionGuard::new(Session {
@@ -1649,11 +1651,26 @@ mod tests {
         )
         .await
         .expect("detached provision cleanup must complete");
-    }
 
-    #[tokio::test]
-    async fn idle_cleanup_await_returns_immediately() {
-        await_outstanding_cleanups(std::time::Duration::from_secs(5)).await;
+        // C05: a finished cleanup thread is not proof the instance is gone.
+        // Failures aggregate separately so shutdown reports them. The idle
+        // await is the baseline and returns immediately when nothing is
+        // outstanding.
+        let before = await_outstanding_cleanups(std::time::Duration::from_secs(5)).await;
+        {
+            // Drop the guard: the detached backstop fails on the bogus
+            // binary and must record the failure.
+            let _guard = SessionGuard::new(bogus_docker_session());
+        }
+        let after = await_outstanding_cleanups(std::time::Duration::from_secs(30)).await;
+        assert_eq!(
+            after.outstanding, 0,
+            "detached cleanup must complete before shutdown proceeds"
+        );
+        assert!(
+            after.failed > before.failed,
+            "failed backstop cleanup must aggregate for shutdown reporting"
+        );
     }
 
     fn capture_warns(operation: impl FnOnce()) -> String {
@@ -1783,6 +1800,39 @@ mod tests {
             "missing config must stay silent, got: {logs}"
         );
 
+        // Credential path components are sanitized, never logged.
+        let tag = uuid::Uuid::now_v7().as_simple().to_string();
+        let secret = format!("SENTINEL_SECRET_{tag}");
+        let parent = root.join(format!("credential-{secret}"));
+        std::fs::create_dir(&parent).expect("credential parent should be creatable");
+        let obstructed = parent.join("obstructed.json");
+        std::fs::create_dir(&obstructed).expect("obstruction directory should be creatable");
+        let logs = capture_warns(|| remove_container_config(&session, &obstructed));
+        assert!(
+            logs.contains("container_config_remove_failed"),
+            "stranded config must warn, got: {logs}"
+        );
+        assert!(
+            readable_os_cause(&logs),
+            "warn must carry the readable OS cause, got: {logs}"
+        );
+        assert!(
+            logs.contains("[REDACTED]"),
+            "warn must sanitize the credential path component, got: {logs}"
+        );
+        assert!(
+            logs.contains("obstructed.json"),
+            "warn must keep the safe trailing path context, got: {logs}"
+        );
+        assert!(
+            !logs.contains(&secret) && !logs.contains("SENTINEL_SECRET"),
+            "credential path value must never reach the log, got: {logs}"
+        );
+        assert!(
+            obstructed.is_dir(),
+            "a failed removal must leave the obstructed path untouched"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1874,66 +1924,6 @@ mod tests {
         assert!(
             logs.contains("qcg-deadbeef"),
             "warn must identify the instance, got: {logs}"
-        );
-    }
-
-    #[test]
-    fn config_removal_failure_warn_sanitizes_credential_path() {
-        let root = config_test_root("secret-path");
-        let session = bogus_docker_session();
-        let tag = uuid::Uuid::now_v7().as_simple().to_string();
-        let secret = format!("SENTINEL_SECRET_{tag}");
-        let parent = root.join(format!("credential-{secret}"));
-        std::fs::create_dir(&parent).expect("credential parent should be creatable");
-        let obstructed = parent.join("obstructed.json");
-        std::fs::create_dir(&obstructed).expect("obstruction directory should be creatable");
-        let logs = capture_warns(|| remove_container_config(&session, &obstructed));
-        assert!(
-            logs.contains("container_config_remove_failed"),
-            "stranded config must warn, got: {logs}"
-        );
-        assert!(
-            readable_os_cause(&logs),
-            "warn must carry the readable OS cause, got: {logs}"
-        );
-        assert!(
-            logs.contains("[REDACTED]"),
-            "warn must sanitize the credential path component, got: {logs}"
-        );
-        assert!(
-            logs.contains("obstructed.json"),
-            "warn must keep the safe trailing path context, got: {logs}"
-        );
-        assert!(
-            !logs.contains(&secret) && !logs.contains("SENTINEL_SECRET"),
-            "credential path value must never reach the log, got: {logs}"
-        );
-        assert!(
-            obstructed.is_dir(),
-            "a failed removal must leave the obstructed path untouched"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn failed_detached_cleanup_is_counted_for_shutdown() {
-        // C05: a finished cleanup thread is not proof the instance is
-        // gone. Failures aggregate separately so shutdown reports them.
-        let before = await_outstanding_cleanups(std::time::Duration::from_secs(5)).await;
-        let session = bogus_docker_session();
-        {
-            // Drop the guard: the detached backstop fails on the bogus
-            // binary and must record the failure.
-            let _guard = SessionGuard::new(session);
-        }
-        let after = await_outstanding_cleanups(std::time::Duration::from_secs(30)).await;
-        assert_eq!(
-            after.outstanding, 0,
-            "detached cleanup must complete before shutdown proceeds"
-        );
-        assert!(
-            after.failed > before.failed,
-            "failed backstop cleanup must aggregate for shutdown reporting"
         );
     }
 
