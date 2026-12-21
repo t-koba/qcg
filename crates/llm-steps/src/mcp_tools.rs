@@ -296,6 +296,23 @@ fn settle_after_close(
     }
 }
 
+/// Close one owned session and settle its launch. A failed close is journaled
+/// for audit and returned so the caller decides whether it becomes primary.
+async fn close_session_and_settle(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    server: &str,
+    launch: Option<&str>,
+    session: McpSession,
+) -> Option<StepError> {
+    let error = settle_after_close(ctx, node, launch, session.close().await).err()?;
+    let _ = ctx.journal.event(
+        "mcp_discovery_cleanup_failed",
+        serde_json::json!({ "node": node.id, "server": server }),
+    );
+    Some(error)
+}
+
 /// Drain every owned session. A confirmed close settles that server's
 /// launch; an unconfirmed close leaves its launch Started. Cleanup failures
 /// are journaled for audit and reported by the caller when no primary error
@@ -307,24 +324,14 @@ async fn close_and_settle_sessions(
 ) -> Result<(), StepError> {
     let mut first_error = None;
     for (server, entry) in std::mem::take(sessions) {
-        let result = settle_after_close(
-            ctx,
-            node,
-            entry.launch.as_deref(),
-            entry.session.close().await,
-        );
-        if let Err(error) = result {
-            let _ = ctx.journal.event(
-                "mcp_discovery_cleanup_failed",
-                serde_json::json!({ "node": node.id, "server": server }),
-            );
+        if let Some(error) =
+            close_session_and_settle(ctx, node, &server, entry.launch.as_deref(), entry.session)
+                .await
+        {
             first_error.get_or_insert(error);
         }
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn agent_mcp_error_message(error: &McpError, task_continuation: bool) -> String {
@@ -349,7 +356,6 @@ fn decider_failure_refused(
     error: engine::GatewayError,
 ) -> StepError {
     match StepError::from_gateway(node.id.clone(), error) {
-        StepError::Cancelled => StepError::Cancelled,
         StepError::Failed { message, .. } => refused(
             node,
             format!(
@@ -366,14 +372,13 @@ impl McpAgentTools {
     /// schema can still bind its receiver-issued handle to the same server
     /// and remote tool without replaying `tools/call`.
     pub(crate) fn binding_for(&self, alias: &str) -> Option<(&str, &str)> {
-        for (server, entry) in &self.sessions {
-            for (name, remote, _) in &entry.bindings {
-                if name == alias {
-                    return Some((server.as_str(), remote.as_str()));
-                }
-            }
-        }
-        None
+        self.sessions.iter().find_map(|(server, entry)| {
+            entry
+                .bindings
+                .iter()
+                .find(|(name, _, _)| name == alias)
+                .map(|(_, remote, _)| (server.as_str(), remote.as_str()))
+        })
     }
 
     /// Server and remote tool for an alias: the live catalog entry when
@@ -413,9 +418,7 @@ impl McpAgentTools {
     }
 
     pub(crate) fn cancel_task(&self, alias: &str, handle: &McpTaskHandle) {
-        if let Some((server, _)) = self.resolve_alias(alias)
-            && let Some(entry) = self.sessions.get(server)
-        {
+        if let Some(entry) = self.session_for_alias(alias) {
             entry.session.cancel_task(handle);
         }
     }
@@ -470,10 +473,10 @@ impl McpAgentTools {
             .map_err(|message| refused(node, message.into()))?
             .into_iter()
             .collect();
-        let narrowing = match self.declared.get(alias) {
-            Some(Some(narrow)) => Some(narrow.as_slice()),
-            _ => None,
-        };
+        let narrowing = self
+            .declared
+            .get(alias)
+            .and_then(|declared| declared.as_deref());
         let ceiling_denied: Vec<&str> = extracted
             .iter()
             .filter(|host| !policy::mcp_destination_is_allowed(allowed, host))
@@ -482,7 +485,7 @@ impl McpAgentTools {
         let narrowing_denied: Vec<&str> = narrowing.map_or_else(Vec::new, |narrow| {
             extracted
                 .iter()
-                .filter(|host| !narrow.iter().any(|allowed| allowed == *host))
+                .filter(|host| !narrow.contains(*host))
                 .map(String::as_str)
                 .collect()
         });
@@ -609,19 +612,20 @@ impl McpAgentTools {
                         profile.command(),
                     ) && let Some(isolation) = permission.isolation.as_ref()
                     {
+                        let (isolation, runtime) = match isolation {
+                            CommandIsolation::Container => (
+                                McpCommandIsolation::Container,
+                                ctx.run.contract.manifest.permissions.containers.runtime,
+                            ),
+                            CommandIsolation::TrustedHost => {
+                                (McpCommandIsolation::TrustedHost, None)
+                            }
+                        };
                         permitted_commands.push(McpCommandAccess {
                             argv: profile.command().to_vec(),
-                            isolation: match isolation {
-                                CommandIsolation::Container => McpCommandIsolation::Container,
-                                CommandIsolation::TrustedHost => McpCommandIsolation::TrustedHost,
-                            },
+                            isolation,
                             image: permission.image.clone(),
-                            runtime: match isolation {
-                                CommandIsolation::TrustedHost => None,
-                                CommandIsolation::Container => {
-                                    ctx.run.contract.manifest.permissions.containers.runtime
-                                }
-                            },
+                            runtime,
                         });
                     }
                 }
@@ -784,19 +788,15 @@ impl McpAgentTools {
                     // launch can settle; an unconfirmed close leaves the launch
                     // Started. Cleanup is journaled but never displaces the
                     // discovery error already chosen as primary.
-                    if let Some(session) = failure.session
-                        && settle_after_close(
+                    if let Some(session) = failure.session {
+                        let _ = close_session_and_settle(
                             ctx,
                             node,
+                            &failure.server,
                             failure.launch.as_deref(),
-                            session.close().await,
+                            session,
                         )
-                        .is_err()
-                    {
-                        let _ = ctx.journal.event(
-                            "mcp_discovery_cleanup_failed",
-                            serde_json::json!({ "node": node.id, "server": failure.server }),
-                        );
+                        .await;
                     }
                 }
             }
@@ -923,8 +923,7 @@ impl McpAgentTools {
         args: &Value,
     ) -> Result<(), StepError> {
         let server = self
-            .resolve_alias(alias)
-            .map(|(server, _)| server)
+            .server_for(alias)
             .ok_or_else(|| alias_not_resolved(node, alias))?;
         // Keep one policy owner for validation and execution: a deferred
         // static miss is the only non-static success returned by this gate.
@@ -1023,9 +1022,10 @@ impl McpAgentTools {
                 format!("MCP server `{server}` has no active session"),
             )
         })?;
+        let task_continuation = resume.task.is_some();
         // A durable task always uses its sidecar schema, including explicit None.
         let preserved_validator = preserved_output_schema
-            .filter(|_| resume.task.is_some())
+            .filter(|_| task_continuation)
             .map(|schema| {
                 policy::compile_bounded_validator(schema).map_err(|message| {
                     StepError::failed(
@@ -1035,7 +1035,7 @@ impl McpAgentTools {
                 })
             })
             .transpose()?;
-        let output_validator = if resume.task.is_some() {
+        let output_validator = if task_continuation {
             preserved_validator.as_ref()
         } else {
             tool.and_then(|tool| tool.output_validator.as_ref())
@@ -1102,14 +1102,11 @@ impl McpAgentTools {
         if private && outcome.is_err() {
             return Err(private_failure());
         }
-        if resume.task.is_some() && matches!(&outcome, Err(McpError::ToolFailed { .. })) {
+        if task_continuation && matches!(&outcome, Err(McpError::ToolFailed { .. })) {
             return Err(task_failed());
         }
         let result = agent_mcp_result(outcome).map_err(|error| {
-            StepError::failed(
-                &node.id,
-                agent_mcp_error_message(&error, resume.task.is_some()),
-            )
+            StepError::failed(&node.id, agent_mcp_error_message(&error, task_continuation))
         })?;
         let value = match result {
             McpCallOutcome::Complete(value) => value,
@@ -1211,41 +1208,26 @@ pub(crate) fn validate_mcp_complete_result(
     output_validator: Option<&jsonschema::Validator>,
     value: &Value,
 ) -> Result<(), StepError> {
+    let fail = |message: &str| StepError::failed(node_id, format!("MCP tool `{alias}` {message}"));
     let is_error = match value.get("isError") {
         None => false,
         Some(Value::Bool(is_error)) => *is_error,
-        Some(_) => {
-            return Err(StepError::failed(
-                node_id,
-                format!("MCP tool `{alias}` result contained non-boolean isError"),
-            ));
-        }
+        Some(_) => return Err(fail("result contained non-boolean isError")),
     };
     let content = value
         .get("content")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            StepError::failed(
-                node_id,
-                format!("MCP tool `{alias}` result omitted content array"),
-            )
-        })?;
-    if content.is_empty() && value.get("structuredContent").is_none() {
-        return Err(StepError::failed(
-            node_id,
-            format!("MCP tool `{alias}` result contained no content"),
-        ));
+        .ok_or_else(|| fail("result omitted content array"))?;
+    let structured = value.get("structuredContent");
+    if content.is_empty() && structured.is_none() {
+        return Err(fail("result contained no content"));
     }
     if is_error {
         return Ok(());
     }
     if let Some(validator) = output_validator {
-        let structured = value.get("structuredContent").ok_or_else(|| {
-            StepError::failed(
-                node_id,
-                format!("MCP tool `{alias}` declared outputSchema but omitted structuredContent"),
-            )
-        })?;
+        let structured = structured
+            .ok_or_else(|| fail("declared outputSchema but omitted structuredContent"))?;
         validate_mcp_value(node_id, alias, validator, structured, "result")?;
     }
     Ok(())
@@ -1255,9 +1237,8 @@ pub(crate) fn agent_mcp_result(
     result: Result<McpCallOutcome, McpError>,
 ) -> Result<McpCallOutcome, McpError> {
     match result {
-        Ok(result) => Ok(result),
         Err(McpError::ToolFailed { result, .. }) => Ok(McpCallOutcome::Complete(result)),
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
