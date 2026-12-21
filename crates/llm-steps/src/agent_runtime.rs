@@ -182,8 +182,8 @@ pub(crate) fn redact_agent_tool_args_for_journal(
     name: &str,
     args: &Value,
 ) -> Value {
-    match declared_tool(tools, name).map(|tool| tool.kind()) {
-        Some("http") => {
+    match declared_tool(tools, name) {
+        Some(ToolDecl::Http { .. }) => {
             let mut redacted = engine::redact_http_args_for_journal(args);
             if let Some(url) = redacted
                 .get("url")
@@ -198,8 +198,8 @@ pub(crate) fn redact_agent_tool_args_for_journal(
             }
             redacted
         }
-        Some("fs.write") => engine::redact_fs_write_args_for_journal(args),
-        Some("fs.patch") => engine::redact_fs_patch_args_for_journal(args),
+        Some(ToolDecl::FsWrite { .. }) => engine::redact_fs_write_args_for_journal(args),
+        Some(ToolDecl::FsPatch { .. }) => engine::redact_fs_patch_args_for_journal(args),
         _ => engine::redact_credential_values(args),
     }
 }
@@ -212,18 +212,14 @@ pub(crate) fn redact_agent_tool_args_for_journal(
 /// unrecorded work (E07-3). A present-but-invalid method is never treated
 /// as safe: fail-closed to the guarded path (E07).
 pub(crate) fn is_safe_http_tool_call(tools: &[ToolDecl], name: &str, args: &Value) -> bool {
-    let is_http =
-        declared_tool(tools, name).is_some_and(|tool| matches!(tool, ToolDecl::Http { .. }));
-    if !is_http {
+    if !matches!(declared_tool(tools, name), Some(ToolDecl::Http { .. })) {
         return false;
     }
-    let Some(method) = args.get("method") else {
-        return true;
-    };
-    let Some(method) = method.as_str() else {
-        return false;
-    };
-    matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+    args.get("method").is_none_or(|method| {
+        method
+            .as_str()
+            .is_some_and(|method| matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD"))
+    })
 }
 
 /// Full (unredacted) minimized builtin AskUser args for identity binding
@@ -239,14 +235,10 @@ pub(crate) fn is_safe_http_tool_call(tools: &[ToolDecl], name: &str, args: &Valu
 /// `validate_agent_tool_call_args` is a programming error outside the
 /// supported path.
 pub(crate) fn minimized_builtin_full_args(args: &Value) -> Value {
-    let mut kept = serde_json::Map::new();
-    if let Some(object) = args.as_object() {
-        for key in ["question", "options", "fields", "notes"] {
-            if let Some(value) = object.get(key) {
-                kept.insert(key.to_string(), value.clone());
-            }
-        }
-    }
+    let kept = ["question", "options", "fields", "notes"]
+        .into_iter()
+        .filter_map(|key| args.get(key).map(|value| (key.to_string(), value.clone())))
+        .collect();
     Value::Object(kept)
 }
 
@@ -422,11 +414,9 @@ pub(crate) fn executed_http_positions_hold_marker(
 /// guard-first route would refuse every legitimate redacted resend. The
 /// guard still decides all non-cached redacted resumes below (E07/E08).
 fn redacted_success_resend(record: Option<&engine::OperationRecord>) -> Option<Value> {
-    let record = record?;
-    if !matches!(record.status, engine::OperationStatus::Succeeded) {
-        return None;
-    }
-    record.result.clone()
+    record
+        .filter(|record| matches!(record.status, engine::OperationStatus::Succeeded))
+        .and_then(|record| record.result.clone())
 }
 
 /// Redacts a tool call for journaling, preserving its identity (E09).
@@ -451,9 +441,6 @@ pub(crate) fn redact_messages_for_journal(
     messages
         .iter()
         .map(|message| {
-            if message.tool_calls.is_empty() {
-                return message.clone();
-            }
             let mut redacted = message.clone();
             redacted.tool_calls = message
                 .tool_calls
@@ -481,41 +468,38 @@ pub(crate) fn restore_pending_call_from_sidecar(
     let Some(sidecar) = sidecar else {
         return stored.clone();
     };
+    let sidecar_str = |key: &str, fallback: &str| {
+        sidecar
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(fallback)
+            .to_string()
+    };
     let restored = llm::ChatToolCall {
-        id: sidecar
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or(&stored.id)
-            .to_string(),
-        name: sidecar
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(&stored.name)
-            .to_string(),
+        id: sidecar_str("id", &stored.id),
+        name: sidecar_str("name", &stored.name),
         args: sidecar.get("args").cloned().unwrap_or(Value::Null),
     };
-    if restored.id != stored.id || restored.name != stored.name {
-        return stored.clone();
-    }
     // The restored payload must redact to the journaled copy: otherwise
     // the sidecar names a different operation than the journaled one.
-    let redacted_restored = redact_tool_call_for_journal(tools, &restored);
-    if redacted_restored.id != stored.id
-        || redacted_restored.name != stored.name
-        || redacted_restored.args != stored.args
-    {
-        return stored.clone();
-    }
+    let redacted = redact_tool_call_for_journal(tools, &restored);
+    let matches_journal = restored.id == stored.id
+        && restored.name == stored.name
+        && redacted.id == stored.id
+        && redacted.name == stored.name
+        && redacted.args == stored.args;
     // When a confirmation binds the original content digest, the restored
     // payload must recompute to it; otherwise a swapped payload could ride
     // the same approval.
-    if let Some(confirm) = confirm
-        && let Some(expected) = pending_call_digest(tools, node, run_id, &restored)
-        && expected != confirm.operation_digest
-    {
-        return stored.clone();
+    let matches_confirmation = confirm.is_none_or(|confirm| {
+        pending_call_digest(tools, node, run_id, &restored)
+            .is_none_or(|expected| expected == confirm.operation_digest)
+    });
+    if matches_journal && matches_confirmation {
+        restored
+    } else {
+        stored.clone()
     }
-    restored
 }
 
 /// Canonical `edits` array for `fs.patch` approval binding.
@@ -637,9 +621,9 @@ pub(crate) async fn execute_agent_http_request(
         .http
         .request(HttpRequest {
             method,
-            url: url.to_string(),
+            url,
             headers,
-            sensitive_query: sensitive.clone(),
+            sensitive_query: sensitive,
             body,
             follow_redirects: false,
             idempotency_key: operation_id.clone(),
@@ -765,60 +749,52 @@ pub(crate) async fn execute_agent_tool(
             // (E07): the checkpoint alone is not a durable record. Approval,
             // guard, and completion records decide resend, clean retry, and
             // indeterminate refusal instead of bypassing them.
-            {
-                // The call id salts the content digest via the operation id
-                // so identical file bytes in different calls do not share a
-                // journaled digest (E09).
-                // Run-scoped salt: identical content in this run binds
-                // identically so content-scope approval reuse works, while
-                // different runs never share a digest. Invocation separation
-                // comes from the operation id, not the salt (E09/Q1).
-                let salt = ctx.run.run_id.clone();
-                let details = Some(json!({
-                    "path_prefix": path_prefix,
-                    "content_sha256": engine::salted_binding_digest(
-                        "fswrite-content-v1",
-                        &salt,
-                        content.as_bytes()
-                    ),
-                }));
-                // Placeholder bytes from a journaled redacted copy must never
-                // be executed as file content (E07/E09): cached successes and
-                // guard resends replay their result; any other resume refuses.
-                if args_contain_redaction_marker(args) {
-                    return resume_redacted_write(ctx, node, call_id, path, &details, writes);
-                }
-                if let Some(confirm) = ctx.run.require_side_effect(
-                    ctx.journal,
-                    node,
-                    "fs.write",
-                    path,
-                    details.clone(),
-                    call_id,
-                )? {
-                    return Ok(AgentToolOutcome::NeedsConfirm(confirm));
-                }
-                let operation_id = match ctx.run.guard_external_operation(
-                    ctx.journal,
-                    node,
-                    "fs.write",
-                    path,
-                    &details,
-                    call_id,
-                )? {
-                    engine::GuardDecision::Proceed { operation_id } => operation_id,
-                    engine::GuardDecision::Resend { result, .. } => {
-                        record_replayed_write(ctx, node, path, writes)?;
-                        return Ok(AgentToolOutcome::Result(result));
-                    }
-                };
-                ctx.run
-                    .fs
-                    .resolve_write(path)
-                    .map_err(|error| StepError::from_gateway(&node.id, error))?;
-                return execute_agent_fs_write(ctx, node, path, content, &operation_id, writes)
-                    .await;
+            // The call id salts the content digest via the operation id
+            // so identical file bytes in different calls do not share a
+            // journaled digest (E09).
+            // Run-scoped salt: identical content in this run binds
+            // identically so content-scope approval reuse works, while
+            // different runs never share a digest. Invocation separation
+            // comes from the operation id, not the salt (E09/Q1).
+            let details = Some(json!({
+                "path_prefix": path_prefix,
+                "content_sha256": engine::salted_binding_digest(
+                    "fswrite-content-v1",
+                    &ctx.run.run_id,
+                    content.as_bytes()
+                ),
+            }));
+            // Placeholder bytes from a journaled redacted copy must never
+            // be executed as file content (E07/E09): cached successes and
+            // guard resends replay their result; any other resume refuses.
+            if args_contain_redaction_marker(args) {
+                return resume_redacted_write(ctx, node, call_id, path, &details, writes);
             }
+            if let Some(confirm) = ctx.run.require_side_effect(
+                ctx.journal,
+                node,
+                "fs.write",
+                path,
+                details.clone(),
+                call_id,
+            )? {
+                return Ok(AgentToolOutcome::NeedsConfirm(confirm));
+            }
+            let operation_id = match ctx.run.guard_external_operation(
+                ctx.journal,
+                node,
+                "fs.write",
+                path,
+                &details,
+                call_id,
+            )? {
+                engine::GuardDecision::Proceed { operation_id } => operation_id,
+                engine::GuardDecision::Resend { result, .. } => {
+                    record_replayed_write(ctx, node, path, writes)?;
+                    return Ok(AgentToolOutcome::Result(result));
+                }
+            };
+            execute_agent_fs_write(ctx, node, path, content, &operation_id, writes).await
         }
         ToolDecl::FsRead { path_prefix, .. } => {
             let path = required_str_arg(node, args, "fs.read", "path")?;
@@ -1102,12 +1078,12 @@ pub(crate) async fn execute_agent_tool(
                                 code,
                                 &error,
                                 call_number,
-                                AgentToolFailureLimits {
-                                    max_calls: *max_calls,
-                                    max_iterations: *max_iterations,
-                                    max_tokens_total: *max_tokens_total,
-                                    max_tool_calls_total: *max_tool_calls_total,
-                                },
+                                AgentToolFailureLimits::new(
+                                    *max_calls,
+                                    *max_iterations,
+                                    *max_tokens_total,
+                                    *max_tool_calls_total,
+                                ),
                                 true,
                             )))
                         }
@@ -1242,6 +1218,22 @@ pub(crate) struct AgentToolFailureLimits {
     pub(crate) max_tool_calls_total: usize,
 }
 
+impl AgentToolFailureLimits {
+    fn new(
+        max_calls: usize,
+        max_iterations: usize,
+        max_tokens_total: u64,
+        max_tool_calls_total: usize,
+    ) -> Self {
+        Self {
+            max_calls,
+            max_iterations,
+            max_tokens_total,
+            max_tool_calls_total,
+        }
+    }
+}
+
 // Strip URL secrets and credential assignments before truncation (E09-2).
 fn redacted_agent_error(error: &StepError) -> String {
     utf8_head(&redact_text_for_journal(&error.to_string()), 2_048).into()
@@ -1367,12 +1359,12 @@ pub(crate) fn agent_tool_failure_resolution(
     };
     Some((
         on_failure.action(code),
-        AgentToolFailureLimits {
-            max_calls: *max_calls,
-            max_iterations: *max_iterations,
-            max_tokens_total: *max_tokens_total,
-            max_tool_calls_total: *max_tool_calls_total,
-        },
+        AgentToolFailureLimits::new(
+            *max_calls,
+            *max_iterations,
+            *max_tokens_total,
+            *max_tool_calls_total,
+        ),
     ))
 }
 
