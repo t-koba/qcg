@@ -263,7 +263,7 @@ const MODELS_DEV_TIER_FIXTURE: &str = r#"
 "#;
 
 #[test]
-fn models_dev_tiers_are_read_from_the_published_band() {
+fn models_dev_tier_bands_are_read_and_unusable_ones_are_reported() {
     let catalog = map_models_dev(MODELS_DEV_TIER_FIXTURE).expect("fixture must map");
     let tiered = &catalog.providers["openai"]["tiered"];
     assert_eq!(tiered.cost_tiers.len(), 1);
@@ -294,11 +294,8 @@ fn models_dev_tiers_are_read_from_the_published_band() {
         .map(|tier| tier.threshold_tokens)
         .collect::<Vec<_>>();
     assert_eq!(thresholds, vec![200_001, 400_001]);
-}
 
-#[test]
-fn an_unreadable_tier_keeps_the_flat_rates_and_is_reported() {
-    let catalog = map_models_dev(MODELS_DEV_TIER_FIXTURE).expect("fixture must map");
+    // An unusable band keeps the flat rates and is reported per model.
     let unreadable = &catalog.providers["openai"]["unreadable"];
     assert!(unreadable.cost_tiers.is_empty());
     assert_eq!(unreadable.input_cost_per_million_usd, Some(1.0));
@@ -399,9 +396,11 @@ fn catalog_tiers_show_effective_rates_at_inclusive_thresholds() {
 }
 
 #[test]
-fn a_registry_pinned_rate_prices_every_inherited_tier() {
+fn registry_rates_and_tier_lists_override_the_external_schedule() {
     let catalog = map_models_dev(MODELS_DEV_TIER_FIXTURE).expect("fixture must map");
     let external = catalog.providers["openai"]["tiered"].clone();
+
+    // A pinned rate prices every inherited tier.
     let registry = ModelSpec {
         id: external.id.clone(),
         input_cost_per_million_usd: Some(0.5),
@@ -431,12 +430,8 @@ fn a_registry_pinned_rate_prices_every_inherited_tier() {
     assert_eq!(tier.cache_read_input_cost_per_million_usd, Some(0.2));
     assert_eq!(tier.cache_creation_input_cost_per_million_usd, Some(2.5));
     assert_eq!(tier.output_cost_per_million_usd, Some(4.0));
-}
 
-#[test]
-fn a_registry_tier_list_replaces_the_external_one() {
-    let catalog = map_models_dev(MODELS_DEV_TIER_FIXTURE).expect("fixture must map");
-    let external = catalog.providers["openai"]["tiered"].clone();
+    // An explicit tier list replaces the external one.
     let registry = ModelSpec {
         id: external.id.clone(),
         cost_tiers: vec![policy::CostTier {
@@ -502,16 +497,33 @@ input_cost_per_million_usd = 3.0
 }
 
 #[tokio::test]
-async fn discovery_failure_hides_credential_file_path() {
-    let dir = temp_catalog_dir("discovery-credential-path");
+async fn discovery_failures_hide_credential_and_base_url_paths() {
+    /// Views one provider after a discovery failure and checks that only the
+    /// static failure message is exposed, never `sentinels`.
+    async fn assert_redacted(toml: &str, id: &str, sentinels: &[&str]) {
+        let service = catalog_service(toml);
+        let view = service.view(false).await;
+        let provider = provider_view(&view, id);
+        assert_eq!(provider.error.as_deref(), Some("model discovery failed"));
+        let output = serde_json::to_string(provider).expect("provider serializes");
+        for sentinel in sentinels {
+            assert!(
+                !output.contains(sentinel),
+                "discovery error leaked `{sentinel}`: {output}"
+            );
+        }
+    }
+
+    let dir = temp_catalog_dir("discovery-redaction");
     let credential_path = dir.join("private-credential-path-sentinel");
     let env_name = format!("QCG_TEST_CATALOG_CREDENTIAL_FILE_{}", std::process::id());
     // SAFETY: this test uses a process-unique environment name.
     unsafe {
         std::env::set_var(&env_name, &credential_path);
     }
-    let service = catalog_service(&format!(
-        r#"
+    assert_redacted(
+        &format!(
+            r#"
 [[provider]]
 id = "openai"
 api = "chat_completions"
@@ -519,24 +531,12 @@ base_url = "https://example.test/v1"
 api_key_file_env = "{env_name}"
 models_discovery = "openai"
 "#
-    ));
-    let view = service.view(false).await;
-    let provider = provider_view(&view, "openai");
-    assert_eq!(provider.error.as_deref(), Some("model discovery failed"));
-    let output = serde_json::to_string(provider).expect("provider serializes");
-    assert!(
-        !output.contains("private-credential-path-sentinel") && !output.contains("No such file"),
-        "discovery error leaked a credential path or OS detail: {output}"
-    );
-    // SAFETY: restore only the unique test variable.
-    unsafe {
-        std::env::remove_var(&env_name);
-    }
-}
-
-#[tokio::test]
-async fn discovery_transport_errors_hide_base_url_paths() {
-    let service = catalog_service(
+        ),
+        "openai",
+        &["private-credential-path-sentinel", "No such file"],
+    )
+    .await;
+    assert_redacted(
         r#"
 [[provider]]
 id = "local"
@@ -544,72 +544,14 @@ api = "chat_completions"
 base_url = "http://127.0.0.1:0/sentinel-private-path"
 models_discovery = "openai"
 "#,
-    );
-    let view = service.view(false).await;
-    let provider = provider_view(&view, "local");
-    let error = provider
-        .error
-        .as_deref()
-        .expect("transport failure remains visible");
-    assert_eq!(error, "model discovery failed");
-    assert!(
-        !error.contains("sentinel-private-path"),
-        "the configured URL path must not be exposed: {error}"
-    );
-}
-
-#[test]
-fn cached_external_catalog_refines_capabilities_and_pricing() {
-    let dir = temp_catalog_dir("cached-external");
-    let cache = dir.join("catalog.json");
-    // Fingerprint for a sourceless config (F09-02).
-    // The cache is only trusted when it names the current sources.
-    let cache_content = serde_json::json!({
-        "fetched_at": chrono::Utc::now().to_rfc3339(),
-        "fingerprint": config_fingerprint(&CatalogConfig::default()),
-        "providers": {"openai": {"gpt-from-cache": {
-            "id": "gpt-from-cache",
-            "reasoning_effort": ["low", "high"],
-            "input_cost_per_million_usd": 3.0,
-            "cache_read_input_cost_per_million_usd": 0.0,
-            "cache_creation_input_cost_per_million_usd": 4.0,
-            "output_cost_per_million_usd": 12.0
-        }}}
-    });
-    std::fs::write(
-        &cache,
-        serde_json::to_vec(&cache_content).expect("cache serializes"),
+        "local",
+        &["sentinel-private-path"],
     )
-    .expect("cache write");
-    let service = catalog_service(&format!(
-        r#"
-[catalog]
-cache = {:?}
-
-[[provider]]
-id = "openai"
-api = "chat_completions"
-base_url = "https://example.test/v1"
-chat_token_limit_field = "max_completion_tokens"
-capabilities = {{ tool_use = true, reasoning_effort = ["low"] }}
-"#,
-        cache.to_string_lossy()
-    ));
-    let capabilities = service
-        .model_capabilities("openai", "gpt-from-cache")
-        .expect("capabilities");
-    assert!(capabilities.tool_use);
-    assert_eq!(
-        capabilities.reasoning_effort,
-        vec![ReasoningEffort::Low, ReasoningEffort::High]
-    );
-    let pricing = service
-        .model_pricing("openai", "gpt-from-cache")
-        .expect("pricing");
-    assert_eq!(pricing.input_cost_per_million_usd, Some(3.0));
-    assert_eq!(pricing.cache_read_input_cost_per_million_usd, Some(0.0));
-    assert_eq!(pricing.cache_creation_input_cost_per_million_usd, Some(4.0));
-    assert_eq!(pricing.output_cost_per_million_usd, Some(12.0));
+    .await;
+    // SAFETY: restore only the unique test variable.
+    unsafe {
+        std::env::remove_var(&env_name);
+    }
 }
 
 /// Serves `bodies` in order over loopback, one connection each, and returns
@@ -637,35 +579,14 @@ async fn serve_discovery_bodies(
 }
 
 #[tokio::test]
-async fn openai_discovery_lists_models_over_loopback() {
-    let (address, server) = serve_discovery_bodies(vec![
-        r#"{"data":[{"id":"alpha"},{"id":"beta"},{"id":"alpha"}]}"#.to_string(),
-    ])
-    .await;
-    let service = catalog_service(&format!(
-        r#"
-[[provider]]
-id = "local"
-api = "chat_completions"
-base_url = "http://{address}/v1"
-models_discovery = "openai"
-"#
-    ));
-    let spec = service.provider("local").expect("provider");
-    let models = service.discover(spec).await.expect("discovery");
-    assert_eq!(models, vec!["alpha".to_string(), "beta".to_string()]);
-    server.await.expect("server does not panic");
-}
-
-#[tokio::test]
-async fn discovery_normal_rotation_and_limits_share_one_path() {
+async fn discovery_lists_deduped_models_and_shares_rotation_and_limit_path() {
     if env_process::isolated() {
         return;
     }
-    // F03-03: normal listings, credential rotation, and the body limit
-    // all flow through the same credentialed discovery path.
+    // F03-03: normal listings (deduplicated), credential rotation, and the
+    // body limit all flow through the same credentialed discovery path.
     let (address, server) = serve_discovery_bodies(vec![
-        r#"{"data":[{"id":"alpha"}]}"#.to_string(),
+        r#"{"data":[{"id":"alpha"},{"id":"beta"},{"id":"alpha"}]}"#.to_string(),
         r#"{"data":[{"id":"alpha"}]}"#.to_string(),
         "x".repeat(2 * 1024 * 1024 + 1),
         r#"{"data":[{"id":"TEST-E2E-ROTATED-KEY-2"}]}"#.to_string(),
@@ -687,7 +608,7 @@ models_discovery = "openai"
         std::env::set_var("TEST_DISCOVER_E2E_KEY", "TEST-E2E-KEY-1");
     }
     let models = service.discover(spec).await.expect("listing should pass");
-    assert_eq!(models, vec!["alpha".to_string()]);
+    assert_eq!(models, vec!["alpha".to_string(), "beta".to_string()]);
     // Rotation uses the same path with the new credential.
     unsafe {
         std::env::set_var("TEST_DISCOVER_E2E_KEY", "TEST-E2E-ROTATED-KEY-2");
@@ -864,7 +785,16 @@ label = "Explicit label"
     let view = service.view(false).await;
     let model = model_row(provider_view(&view, "openai"), "gpt-5");
     assert_eq!(
-        model.input_cost_per_million_usd, runtime_pricing.input_cost_per_million_usd,
+        (
+            model.input_cost_per_million_usd,
+            model.cache_read_input_cost_per_million_usd,
+            model.cache_creation_input_cost_per_million_usd,
+        ),
+        (
+            runtime_pricing.input_cost_per_million_usd,
+            runtime_pricing.cache_read_input_cost_per_million_usd,
+            runtime_pricing.cache_creation_input_cost_per_million_usd,
+        ),
         "view pricing must equal runtime pricing"
     );
     assert_eq!(
@@ -874,14 +804,6 @@ label = "Explicit label"
     assert_eq!(
         runtime_pricing.cache_creation_input_cost_per_million_usd,
         Some(3.0)
-    );
-    assert_eq!(
-        model.cache_read_input_cost_per_million_usd,
-        runtime_pricing.cache_read_input_cost_per_million_usd
-    );
-    assert_eq!(
-        model.cache_creation_input_cost_per_million_usd,
-        runtime_pricing.cache_creation_input_cost_per_million_usd
     );
     assert_eq!(model.label.as_deref(), Some("Explicit label"));
 }
@@ -898,6 +820,7 @@ async fn advisory_cache_survives_an_unavailable_source() {
         "fingerprint": config_fingerprint(&config),
         "providers": {"openai": {"cached": {
             "id": "cached", "label": "Cached model",
+            "reasoning_effort": ["low", "high"],
             "input_cost_per_million_usd": 3.0,
             "output_cost_per_million_usd": 12.0,
             "cache_read_input_cost_per_million_usd": 0.0,
@@ -906,7 +829,9 @@ async fn advisory_cache_survives_an_unavailable_source() {
         "model_errors": {"openai": {"cached": [warning]}}
     });
     std::fs::write(&cache, serde_json::to_vec(&cache_content).unwrap()).unwrap();
-    let file = custom_openai_registry();
+    let mut file = custom_openai_registry();
+    file.provider[0].capabilities.tool_use = true;
+    file.provider[0].capabilities.reasoning_effort = vec![ReasoningEffort::Low];
     let service = CatalogService::new(file.provider, Some(config.clone())).unwrap();
     assert!(
         service.read_snapshot().sources.is_empty(),
@@ -940,6 +865,14 @@ async fn advisory_cache_survives_an_unavailable_source() {
     assert_eq!(
         model.output_cost_per_million_usd,
         pricing.output_cost_per_million_usd
+    );
+    let capabilities = service
+        .model_capabilities("custom", "cached")
+        .expect("capabilities");
+    assert!(capabilities.tool_use);
+    assert_eq!(
+        capabilities.reasoning_effort,
+        vec![ReasoningEffort::Low, ReasoningEffort::High]
     );
     let (loaded, error) = load_cached_external(&config);
     assert!(error.is_none());
@@ -1015,36 +948,22 @@ base_url = "https://example.test/v1"
     let service = CatalogService::empty();
     let mut spec = file.provider[0].clone();
     spec.base_url_env = Some(NAME.into());
+    /// The discovery error; every case stops at URL validation, before any
+    /// network request.
+    async fn error(service: &CatalogService, spec: &crate::provider::ProviderSpec) -> String {
+        service.discover_openai(spec).await.unwrap_err()
+    }
     unsafe {
         std::env::remove_var(NAME);
     }
-    // Stop at URL validation, before any network request.
     spec.base_url = Some("not a URL".into());
-    assert!(
-        service
-            .discover_openai(&spec)
-            .await
-            .unwrap_err()
-            .contains("base URL is invalid")
-    );
+    assert!(error(&service, &spec).await.contains("base URL is invalid"));
     spec.base_url = None;
-    assert!(
-        service
-            .discover_openai(&spec)
-            .await
-            .unwrap_err()
-            .contains("has no base URL")
-    );
+    assert!(error(&service, &spec).await.contains("has no base URL"));
     unsafe {
         std::env::set_var(NAME, "not a URL");
     }
-    assert!(
-        service
-            .discover_openai(&spec)
-            .await
-            .unwrap_err()
-            .contains("base URL is invalid")
-    );
+    assert!(error(&service, &spec).await.contains("base URL is invalid"));
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -1053,13 +972,7 @@ base_url = "https://example.test/v1"
         }
         // Non-Unicode must not silently fall back to the registry URL.
         spec.base_url = Some("not a URL".into());
-        assert!(
-            service
-                .discover_openai(&spec)
-                .await
-                .unwrap_err()
-                .contains("not valid UTF-8")
-        );
+        assert!(error(&service, &spec).await.contains("not valid UTF-8"));
     }
     unsafe {
         std::env::remove_var(NAME);
@@ -1185,22 +1098,28 @@ fn write_models_dev(path: &std::path::Path, model: &str) {
 
 #[tokio::test]
 async fn cache_cannot_replace_its_local_file_source() {
+    /// Refreshes with `cache` pointing at `source` and checks the write is
+    /// refused without touching the source; returns the rejected service.
+    async fn assert_rejected(cache: &std::path::Path, source: &std::path::Path) -> CatalogService {
+        let original = std::fs::read(source).expect("source should read");
+        let config = file_source_config(cache, source);
+        let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
+        let error = service
+            .refresh()
+            .await
+            .expect_err("cache must not replace its source");
+        assert!(error.contains("must not replace"), "{error}");
+        assert_eq!(
+            std::fs::read(source).expect("source should remain"),
+            original
+        );
+        service
+    }
+
     let dir = temp_catalog_dir("cache-source-collision");
     let source = dir.join("api.json");
     write_models_dev(&source, "gpt-source");
-    let original = std::fs::read(&source).expect("source should read");
-    let config = file_source_config(&source, &source);
-    let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
-
-    let error = service
-        .refresh()
-        .await
-        .expect_err("cache must not replace its source");
-    assert!(error.contains("must not replace"), "{error}");
-    assert_eq!(
-        std::fs::read(&source).expect("source should remain"),
-        original
-    );
+    let service = assert_rejected(&source, &source).await;
     assert!(
         service.is_stale(),
         "a rejected cache write must not publish fresh data"
@@ -1217,21 +1136,9 @@ async fn cache_cannot_replace_its_local_file_source() {
         std::fs::create_dir(&real).expect("source directory should create");
         let source = real.join("api.json");
         write_models_dev(&source, "gpt-source");
-        let original = std::fs::read(&source).expect("source should read");
         let alias = dir.join("alias");
         symlink(&real, &alias).expect("directory symlink should create");
-        let config = file_source_config(&alias.join("api.json"), &source);
-        let service = CatalogService::new(Vec::new(), Some(config)).expect("service should build");
-
-        let error = service
-            .refresh()
-            .await
-            .expect_err("aliased cache must not replace its source");
-        assert!(error.contains("must not replace"), "{error}");
-        assert_eq!(
-            std::fs::read(&source).expect("source should remain"),
-            original
-        );
+        assert_rejected(&alias.join("api.json"), &source).await;
     }
 }
 
@@ -1435,33 +1342,37 @@ async fn local_catalog_paths_and_errors_are_redacted_from_statuses() {
     );
     let service = CatalogService::new(Vec::new(), Some(config)).expect("catalog service");
 
-    let cache_view = service.view(false).await;
-    assert_eq!(cache_view.sources[0].kind, "cache");
-    assert_eq!(cache_view.sources[0].location, "<catalog cache>");
-    assert_eq!(
-        cache_view.sources[0].error.as_deref(),
-        Some("catalog cache unavailable or invalid")
-    );
-    let cache_output = serde_json::to_string(&cache_view).expect("cache view serializes");
-    assert!(
-        !cache_output.contains("private-cache-sentinel")
-            && !cache_output.contains("invalid-cache-secret"),
-        "cache status leaked its path or contents: {cache_output}"
-    );
-
-    let source_view = service.view(true).await;
-    assert_eq!(source_view.sources[0].kind, "models_dev");
-    assert_eq!(source_view.sources[0].location, "<local file>");
-    assert_eq!(
-        source_view.sources[0].error.as_deref(),
-        Some("catalog source unavailable or invalid")
-    );
-    let source_output = serde_json::to_string(&source_view).expect("source view serializes");
-    assert!(
-        !source_output.contains("private-source-sentinel")
-            && !source_output.contains("could not be read"),
-        "source status leaked its path or dynamic failure details: {source_output}"
-    );
+    // (case, force refresh, kind, location, error, leaked fragments)
+    for (case, stale, kind, location, error, secrets) in [
+        (
+            "cache",
+            false,
+            "cache",
+            "<catalog cache>",
+            "catalog cache unavailable or invalid",
+            &["private-cache-sentinel", "invalid-cache-secret"][..],
+        ),
+        (
+            "source",
+            true,
+            "models_dev",
+            "<local file>",
+            "catalog source unavailable or invalid",
+            &["private-source-sentinel", "could not be read"][..],
+        ),
+    ] {
+        let view = service.view(stale).await;
+        assert_eq!(view.sources[0].kind, kind, "{case}");
+        assert_eq!(view.sources[0].location, location, "{case}");
+        assert_eq!(view.sources[0].error.as_deref(), Some(error), "{case}");
+        let output = serde_json::to_string(&view).expect("view serializes");
+        for secret in secrets {
+            assert!(
+                !output.contains(secret),
+                "{case} status leaked `{secret}`: {output}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1550,44 +1461,45 @@ async fn refresh_url_source(
 }
 
 #[tokio::test]
-async fn catalog_url_paths_and_credentials_are_hidden_from_source_status() {
-    let (result, output, address) = refresh_url_source(
-        Some(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
-        "path-secret-sentinel/models.json?api_key=query-sentinel&version=1",
-    )
-    .await;
-    assert!(result.is_err(), "HTTP failure should remain visible");
-    assert!(output.contains(&address.to_string()));
-    assert!(output.contains("<path-redacted>"));
-    assert!(
-        ![
-            "path-secret-sentinel",
-            "models.json",
-            "query-sentinel",
-            "api_key"
-        ]
-        .iter()
-        .any(|secret| output.contains(secret)),
-        "source status or error leaked URL path/query data: {output}"
+async fn catalog_url_paths_and_credentials_are_hidden_from_status_and_errors() {
+    // (case, served response, configured path, leaked fragments)
+    type Case = (
+        &'static str,
+        Option<&'static [u8]>,
+        &'static str,
+        &'static [&'static str],
     );
-}
-
-#[tokio::test]
-async fn catalog_transport_errors_hide_url_paths_and_credentials() {
-    let (result, output, address) = refresh_url_source(
-        None,
-        "path-transport-secret/models.json?token=transport-secret",
-    )
-    .await;
-    let error = result.expect_err("server close should fail the response");
-    assert!(
-        !["path-transport-secret", "transport-secret", "models.json"]
-            .iter()
-            .any(|secret| error.contains(secret) || output.contains(secret)),
-        "transport diagnostic leaked URL path/query data: {error}; {output}"
-    );
-    assert!(output.contains("<path-redacted>"));
-    assert!(output.contains(&address.to_string()));
+    let cases: [Case; 2] = [
+        (
+            "HTTP failure",
+            Some(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+            "path-secret-sentinel/models.json?api_key=query-sentinel&version=1",
+            &[
+                "path-secret-sentinel",
+                "models.json",
+                "query-sentinel",
+                "api_key",
+            ],
+        ),
+        (
+            "transport close",
+            None,
+            "path-transport-secret/models.json?token=transport-secret",
+            &["path-transport-secret", "transport-secret", "models.json"],
+        ),
+    ];
+    for (case, response, path, secrets) in cases {
+        let (result, output, address) = refresh_url_source(response, path).await;
+        let error = result.expect_err("the refresh must fail");
+        assert!(output.contains(&address.to_string()), "{case}");
+        assert!(output.contains("<path-redacted>"), "{case}");
+        for secret in secrets {
+            assert!(
+                !error.contains(secret) && !output.contains(secret),
+                "{case}: URL path/query data leaked `{secret}`: {error}; {output}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1686,6 +1598,13 @@ async fn cache_publish_outcomes_are_atomic_across_failures() {
         }
     }
 
+    fn has_model(catalog: &ExternalCatalog, model: &str) -> bool {
+        catalog
+            .providers
+            .get("openai")
+            .is_some_and(|models| models.contains_key(model))
+    }
+
     // Baseline: a successful publish writes the cache with the current
     // fingerprint and leaves no owned temp behind.
     {
@@ -1777,11 +1696,11 @@ async fn cache_publish_outcomes_are_atomic_across_failures() {
         let (loaded, load_error) = load_cached_external(&config);
         assert!(load_error.is_none(), "old cache must still reload");
         assert!(
-            loaded.providers["openai"].contains_key("old-model"),
+            has_model(&loaded, "old-model"),
             "old data must be preserved"
         );
         assert!(
-            !loaded.providers["openai"].contains_key("new-model"),
+            !has_model(&loaded, "new-model"),
             "new data must not be published"
         );
         assert!(
@@ -1809,12 +1728,7 @@ async fn cache_publish_outcomes_are_atomic_across_failures() {
             .await
             .expect("initial refresh should succeed");
         assert!(
-            service
-                .read_snapshot()
-                .external
-                .providers
-                .get("openai")
-                .is_some_and(|models| models.contains_key("gpt-old")),
+            has_model(&service.read_snapshot().external, "gpt-old"),
             "old snapshot must publish"
         );
         write_models_dev(&source, "gpt-new");
@@ -1830,19 +1744,11 @@ async fn cache_publish_outcomes_are_atomic_across_failures() {
         {
             let snapshot = service.read_snapshot();
             assert!(
-                snapshot
-                    .external
-                    .providers
-                    .get("openai")
-                    .is_some_and(|models| models.contains_key("gpt-old")),
+                has_model(&snapshot.external, "gpt-old"),
                 "refresh must retain its previous snapshot on durability failure"
             );
             assert!(
-                !snapshot
-                    .external
-                    .providers
-                    .get("openai")
-                    .is_some_and(|models| models.contains_key("gpt-new")),
+                !has_model(&snapshot.external, "gpt-new"),
                 "un-durable data must not publish in memory"
             );
             assert!(
@@ -1856,7 +1762,7 @@ async fn cache_publish_outcomes_are_atomic_across_failures() {
         let stored: ExternalCatalog =
             serde_json::from_slice(&bytes).expect("new cache must be complete JSON");
         assert!(
-            stored.providers["openai"].contains_key("gpt-new"),
+            has_model(&stored, "gpt-new"),
             "the complete new cache must remain after parent sync failure"
         );
         assert!(
