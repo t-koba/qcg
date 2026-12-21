@@ -2395,7 +2395,7 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
 }
 
 #[tokio::test]
-async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
+async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     let runs = fresh_runs("dedicated-bounds");
     let service = detail_service(&runs);
     let run_id = "bounds-run".to_string();
@@ -2704,87 +2704,6 @@ async fn dedicated_list_and_single_bounds_reject_before_conditionals() {
         get_artifacts(&overridden, &run_id).await.unwrap().status(),
         StatusCode::OK
     );
-    let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
-async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
-    let runs = fresh_runs("dedicated-zip-stream");
-    let service = detail_service(&runs);
-    let run_id = "zip-stream-run".to_string();
-    let run_dir = runs.join(&run_id);
-    write_started_journal(&runs, &run_id);
-    std::fs::create_dir_all(run_dir.join("workspace")).expect("workspace");
-    let mut payload = vec![0u8; 4096];
-    let mut st: u32 = 0x9e3779b9;
-    for b in payload.iter_mut() {
-        st = st.wrapping_mul(1103515245).wrapping_add(12345);
-        *b = (st >> 16) as u8;
-    }
-    std::fs::write(run_dir.join("workspace/a.bin"), &payload).expect("artifact");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            run_dir.join("workspace/a.bin"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .expect("mode");
-    }
-    let digest = sha256_hex(&payload);
-    let manifest = serde_json::json!({
-        "artifacts": [{ "path": "a.bin", "sha256": digest, "bytes": 4096, "label": "A", "required": true }]
-    });
-    std::fs::write(
-        run_dir.join("meta/outputs.json"),
-        serde_json::to_vec(&manifest).expect("manifest"),
-    )
-    .expect("manifest write");
-    let mut probe = std::io::Cursor::new(Vec::new());
-    service::write_artifacts_zip_stream_with_limits(
-        &run_dir,
-        &mut probe,
-        &service::ArtifactZipLimits {
-            max_bytes: None,
-            max_entries: None,
-        },
-    )
-    .expect("full zip must succeed to size the overrun cap");
-    let full_bytes = service::read_artifacts_zip_with_limits(
-        &run_dir,
-        &service::ArtifactZipLimits {
-            max_bytes: None,
-            max_entries: None,
-        },
-    )
-    .expect("full bytes");
-    let capped = (full_bytes.len() - 1) as u64;
-    let state = Arc::new(detail_state(
-        service.clone(),
-        runs.clone(),
-        service::ArtifactZipLimits {
-            max_bytes: Some(capped),
-            max_entries: None,
-        },
-        Default::default(),
-    ));
-    let response = get_zip(&state, &run_id)
-        .await
-        .expect("zip handler sends headers before the stream fails");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
-    assert!(
-        body.is_err(),
-        "crossing the cap after headers must be a body stream error, not truncated 200"
-    );
-    let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
-async fn dedicated_bounds_reject_before_conditionals_on_real_run_views() {
-    let runs = fresh_runs("real-run-bounds");
-    let service = detail_service(&runs);
-    let make_state = |limits| limited_state(&service, &runs, limits);
     let state = make_state(service::ArtifactZipLimits::default());
     let run_id = start_hello_run(&state.service).await;
     wait_terminal(&state.service, &run_id).await;
@@ -2906,6 +2825,79 @@ async fn dedicated_bounds_reject_before_conditionals_on_real_run_views() {
     )
     .expect("CLI unbounded must stream");
     assert!(!cli_buf.is_empty(), "CLI body must drain");
+    let _ = std::fs::remove_dir_all(&runs);
+}
+
+#[tokio::test]
+async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
+    let runs = fresh_runs("dedicated-zip-stream");
+    let service = detail_service(&runs);
+    let run_id = "zip-stream-run".to_string();
+    let run_dir = runs.join(&run_id);
+    write_started_journal(&runs, &run_id);
+    std::fs::create_dir_all(run_dir.join("workspace")).expect("workspace");
+    let mut payload = vec![0u8; 4096];
+    let mut st: u32 = 0x9e3779b9;
+    for b in payload.iter_mut() {
+        st = st.wrapping_mul(1103515245).wrapping_add(12345);
+        *b = (st >> 16) as u8;
+    }
+    std::fs::write(run_dir.join("workspace/a.bin"), &payload).expect("artifact");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            run_dir.join("workspace/a.bin"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .expect("mode");
+    }
+    let digest = sha256_hex(&payload);
+    let manifest = serde_json::json!({
+        "artifacts": [{ "path": "a.bin", "sha256": digest, "bytes": 4096, "label": "A", "required": true }]
+    });
+    std::fs::write(
+        run_dir.join("meta/outputs.json"),
+        serde_json::to_vec(&manifest).expect("manifest"),
+    )
+    .expect("manifest write");
+    let mut probe = std::io::Cursor::new(Vec::new());
+    service::write_artifacts_zip_stream_with_limits(
+        &run_dir,
+        &mut probe,
+        &service::ArtifactZipLimits {
+            max_bytes: None,
+            max_entries: None,
+        },
+    )
+    .expect("full zip must succeed to size the overrun cap");
+    let full_bytes = service::read_artifacts_zip_with_limits(
+        &run_dir,
+        &service::ArtifactZipLimits {
+            max_bytes: None,
+            max_entries: None,
+        },
+    )
+    .expect("full bytes");
+    let capped = (full_bytes.len() - 1) as u64;
+    let state = Arc::new(detail_state(
+        service.clone(),
+        runs.clone(),
+        service::ArtifactZipLimits {
+            max_bytes: Some(capped),
+            max_entries: None,
+        },
+        Default::default(),
+    ));
+    let response = get_zip(&state, &run_id)
+        .await
+        .expect("zip handler sends headers before the stream fails");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    assert!(
+        body.is_err(),
+        "crossing the cap after headers must be a body stream error, not truncated 200"
+    );
     let _ = std::fs::remove_dir_all(&runs);
 }
 
