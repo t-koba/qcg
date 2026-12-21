@@ -96,6 +96,26 @@ async fn confirming_run(name: &str) -> (TempGuard, LocalService, String, api::Co
     (runs, service, id, confirm)
 }
 
+/// Answers the pending `question` with `value` and requires acceptance.
+async fn answer_question(
+    service: &LocalService,
+    id: &str,
+    question: &api::FormSpec,
+    value: Value,
+    what: &str,
+) {
+    service
+        .answer(
+            id.to_string(),
+            question.id.clone(),
+            AnswerPayload {
+                values: BTreeMap::from([("answer".into(), value)]),
+            },
+        )
+        .await
+        .expect(what);
+}
+
 /// Accepts a denial while the pinned package is hidden, then restores it.
 /// Returns the settlement result.
 #[cfg(unix)]
@@ -249,13 +269,31 @@ enabled = false"#,
     .await;
     let snapshot = wait_for_terminal_snapshot(&service, &id).await;
     assert_eq!(snapshot.state, RunStatus::Succeeded);
-    for path in ["emit_sites[0]/write_site", "emit_sites[1]/write_site"] {
+    let workspace = run_workspace_dir(&runs.join(&id));
+    for (path, file, expected, what) in [
+        (
+            "emit_sites[0]/write_site",
+            "sites/a.txt",
+            "site=a",
+            "site a should render",
+        ),
+        (
+            "emit_sites[1]/write_site",
+            "sites/b.txt",
+            "site=b",
+            "site b should render",
+        ),
+    ] {
         assert_eq!(
             snapshot.step_summaries[path].status,
             api::StepSummaryStatus::Success,
             "each foreach iteration must keep its canonical child path"
         );
         assert!(snapshot.step_summaries[path].reason.is_none());
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(file)).expect(what),
+            expected
+        );
     }
     assert_eq!(
         snapshot
@@ -265,15 +303,6 @@ enabled = false"#,
             .count(),
         2,
         "the two foreach children must not collapse to one node id"
-    );
-    let workspace = run_workspace_dir(&runs.join(&id));
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("sites/a.txt")).expect("site a should render"),
-        "site=a"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("sites/b.txt")).expect("site b should render"),
-        "site=b"
     );
     drop(service);
     let _ = std::fs::remove_dir_all(&root);
@@ -559,16 +588,14 @@ name = "ask_ok"
     let (service,id) = start_note_agent(&root.0,6,&tools,REMOVE_PERMISSIONS,r#"[{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"},"id":"call-1"},{"name":"remove_note","args":{},"id":"call-2"},{"name":"ask_ok","args":{"question":"Continue?","options":["yes"]},"id":"call-3"},{"name":"write_note","args":{"path":"out/note.txt","content":"scratch"},"id":"call-1"}]"#).await;
     let waiting = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
     let question = waiting.question.expect("the agent must ask the user");
-    service
-        .answer(
-            id.clone(),
-            question.id.clone(),
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("yes"))]),
-            },
-        )
-        .await
-        .expect("the answer should be accepted");
+    answer_question(
+        &service,
+        &id,
+        &question,
+        json!("yes"),
+        "the answer should be accepted",
+    )
+    .await;
     let terminal = wait_for_terminal_snapshot(&service, &id).await;
     let run_dir = service.run_dir_for(&id).await.expect("run dir");
     // The merged view: a tool call is an observation record, so it lives
@@ -685,16 +712,14 @@ done
         matches!(producer, engine::NodeOutcome::Success { files, .. } if files.len() == 1 && files[0].path == "out/note.txt")
     );
     assert!(!run_workspace_dir(&run_dir).join("out/note.txt").exists());
-    service
-        .answer(
-            id.clone(),
-            question.id.clone(),
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("yes"))]),
-            },
-        )
-        .await
-        .expect("the answer should be accepted");
+    answer_question(
+        &service,
+        &id,
+        &question,
+        json!("yes"),
+        "the answer should be accepted",
+    )
+    .await;
     let terminal = wait_for_terminal_snapshot(&service, &id).await;
     // The removal must remain durable even with minimal observation audit.
     let events =
@@ -900,16 +925,7 @@ type = "file""#, None).await;
             .expect("input should exist"),
         "updated\n"
     );
-    service
-        .answer(
-            id.clone(),
-            question.id,
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("yes"))]),
-            },
-        )
-        .await
-        .expect("answer");
+    answer_question(&service, &id, &question, json!("yes"), "answer").await;
     let terminal = wait_for_terminal_snapshot(&service, &id).await;
     assert_eq!(terminal.state, RunStatus::Succeeded);
     assert_eq!(
@@ -1100,6 +1116,57 @@ command_timeout_seconds = 300"#,
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Writes and starts an `await` generator `id` joining `runs`, followed by
+/// `extra` flow text, and returns the run id.
+async fn start_await_run(
+    service: &LocalService,
+    root: &camino::Utf8Path,
+    id: &str,
+    name: &str,
+    runs: &str,
+    extra: &str,
+) -> String {
+    let generator = root.join(id);
+    std::fs::create_dir_all(&generator).expect("waiter dir should be created");
+    std::fs::write(
+        generator.join(contract::MANIFEST_FILE),
+        format!(
+            r#"
+[generator]
+id = "{id}"
+name = "{name}"
+version = "0.1.0"
+
+[[flow]]
+id = "join"
+type = "await"
+
+[flow.params]
+runs = {runs}
+{extra}
+[permissions]
+fs_read = []
+network = []
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+fs_write = ["workspace"]
+
+[permissions.containers]
+enabled = false"#
+        ),
+    )
+    .expect("waiter manifest should be written");
+    service
+        .start_run(StartRun {
+            generator_id: id.into(),
+            inputs: BTreeMap::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("waiter run should start")
+}
+
 #[tokio::test]
 async fn await_node_joins_sibling_runs() {
     let root = fresh_root("await-join");
@@ -1120,95 +1187,39 @@ async fn await_node_joins_sibling_runs() {
         wait_for_terminal_snapshot(&service, &child).await.state,
         RunStatus::Succeeded
     );
-    let waiter_root = root.join("waiter");
-    std::fs::create_dir_all(&waiter_root).expect("waiter dir should be created");
-    std::fs::write(
-        waiter_root.join(contract::MANIFEST_FILE),
-        format!(
-            r#"
-[generator]
-id = "waiter"
-name = "Waiter"
-version = "0.1.0"
-
-[[flow]]
-id = "join_children"
-type = "await"
-
-[flow.params]
-runs = ["{child}"]
-timeout_secs = 30
-
+    let waiter = start_await_run(
+        &service,
+        &root,
+        "waiter",
+        "Waiter",
+        &format!(
+            r#"["{child}"]
+timeout_secs = 30"#
+        ),
+        r#"
 [[flow]]
 id = "done"
 type = "write"
-needs = ["join_children"]
-artifact = {{ label = "Done", required = true }}
+needs = ["join"]
+artifact = { label = "Done", required = true }
 
 [flow.params]
 content = "joined"
 output_file = "done.txt"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
-        ),
+"#,
     )
-    .expect("waiter manifest should be written");
-    let waiter = service
-        .start_run(StartRun {
-            generator_id: "waiter".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("waiter run should start");
+    .await;
     let snapshot = wait_for_terminal_snapshot(&service, &waiter).await;
     assert_eq!(snapshot.state, RunStatus::Succeeded);
-    let unknown_root = root.join("waiter-unknown");
-    std::fs::create_dir_all(&unknown_root).expect("waiter dir should be created");
-    std::fs::write(
-        unknown_root.join(contract::MANIFEST_FILE),
-        r#"
-[generator]
-id = "waiter-unknown"
-name = "Waiter Unknown"
-version = "0.1.0"
-
-[[flow]]
-id = "join_missing"
-type = "await"
-
-[flow.params]
-runs = ["does-not-exist"]
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-[permissions.containers]
-enabled = false"#,
+    let unknown = start_await_run(
+        &service,
+        &root,
+        "waiter-unknown",
+        "Waiter Unknown",
+        r#"["does-not-exist"]"#,
+        "",
     )
-    .expect("waiter manifest should be written");
-    let unknown = service
-        .start_run(StartRun {
-            generator_id: "waiter-unknown".into(),
-            inputs: BTreeMap::new(),
-            ..Default::default()
-        })
-        .await
-        .expect("waiter run should start");
+    .await;
     assert_eq!(
         wait_for_terminal_snapshot(&service, &unknown).await.state,
         RunStatus::Failed
@@ -1364,9 +1375,9 @@ async fn approved_confirmation_is_digest_bound_and_executes_the_side_effect_once
 #[tokio::test]
 async fn foreach_questions_and_confirmations_are_scoped_per_iteration() {
     let root = fresh_root("foreach-interactions");
-    let runs = root.join("runs");
-    write_generator(
-        &root.join("generator"),
+    let (service, id) = start_manifest_run(
+        &root,
+        BTreeMap::from([("items".into(), json!(["alpha", "beta"]))]),
         r#"
 [generator]
 id = "foreach-interactions"
@@ -1432,16 +1443,9 @@ isolation = "trusted_host"
 
 [permissions.containers]
 enabled = false"#,
-    );
-    let service = test_service(vec![root.clone()], runs);
-    let id = service
-        .start_run(StartRun {
-            generator_id: "generator".into(),
-            inputs: BTreeMap::from([("items".into(), json!(["alpha", "beta"]))]),
-            ..Default::default()
-        })
-        .await
-        .expect("foreach run should start");
+        None,
+    )
+    .await;
 
     // Per-iteration question ids stay distinct: same node, different
     // resolved content per item, so no iteration can consume another's
@@ -1460,16 +1464,14 @@ enabled = false"#,
             question.id
         );
         asked.push(question.id.clone());
-        service
-            .answer(
-                id.clone(),
-                question.id,
-                AnswerPayload {
-                    values: BTreeMap::from([("answer".into(), json!("yes"))]),
-                },
-            )
-            .await
-            .expect("iteration answer should resume the run");
+        answer_question(
+            &service,
+            &id,
+            &question,
+            json!("yes"),
+            "iteration answer should resume the run",
+        )
+        .await;
 
         let snapshot = wait_for_snapshot(&service, &id, RunStatus::Confirming).await;
         let confirm = snapshot
@@ -1610,14 +1612,12 @@ content = "{{ item }}""#,
     .await;
     wait_for_snapshot(&service, &id, RunStatus::Succeeded).await;
     let workspace = run_workspace_dir(&runs.join(&id));
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("outer-a.txt")).unwrap(),
-        "a"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("outer-b.txt")).unwrap(),
-        "b"
-    );
+    for (file, content) in [("outer-a.txt", "a"), ("outer-b.txt", "b")] {
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(file)).unwrap(),
+            content
+        );
+    }
     let journal = std::fs::read_to_string(run_meta_dir(&runs.join(&id)).join("journal.jsonl"))
         .expect("journal should be readable");
     assert!(journal.contains("outer[0]/inner[0]/write_inner"));
@@ -1670,14 +1670,17 @@ async fn rehydrate_restores_accepted_answers_from_journal() {
     )
     .expect("waiting event should append");
     let runs_dir = root.join("runs");
-    let pending = rehydrate_runs(
-        &runs_dir,
-        DEFAULT_MAX_TRACKED_RUNS,
-        policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .expect("rehydrate should succeed");
+    let rehydrate = || {
+        rehydrate_runs(
+            &runs_dir,
+            DEFAULT_MAX_TRACKED_RUNS,
+            policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
+            policy::LIVE_EVENT_CHANNEL_CAPACITY,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("rehydrate should succeed")
+    };
+    let pending = rehydrate();
     let waiting = pending.get(&run_id).expect("run should rehydrate");
     assert_eq!(waiting.state, RunStatus::Waiting);
     assert!(waiting.answers.is_empty());
@@ -1687,14 +1690,7 @@ async fn rehydrate_restores_accepted_answers_from_journal() {
         json!({ "question_id": "q1", "values": { "answer": "brief" } }),
     )
     .expect("answer event should append");
-    let pending = rehydrate_runs(
-        &runs_dir,
-        DEFAULT_MAX_TRACKED_RUNS,
-        policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY,
-        &policy::OperationalLimits::default(),
-    )
-    .expect("rehydrate should succeed");
+    let pending = rehydrate();
     let queued = pending.get(&run_id).expect("run should rehydrate");
     assert_eq!(queued.state, RunStatus::Queued);
     assert_eq!(
@@ -2111,16 +2107,7 @@ async fn e08_6_two_questions_restart_and_late_refusal_end_to_end() {
         Some(question1.id.as_str()),
         "the restarted run must present the same question identity"
     );
-    service
-        .answer(
-            id.clone(),
-            question1.id.clone(),
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("tokyo"))]),
-            },
-        )
-        .await
-        .expect("first answer");
+    answer_question(&service, &id, &question1, json!("tokyo"), "first answer").await;
     let mut question2 = None;
     for _ in 0..400 {
         let snapshot = service.snapshot(id.clone()).await.expect("snapshot");
@@ -2164,16 +2151,7 @@ async fn e08_6_two_questions_restart_and_late_refusal_end_to_end() {
         late.is_err(),
         "a late answer for the first question must be refused"
     );
-    restored
-        .answer(
-            id.clone(),
-            question2.id.clone(),
-            AnswerPayload {
-                values: BTreeMap::from([("answer".into(), json!("100"))]),
-            },
-        )
-        .await
-        .expect("second answer");
+    answer_question(&restored, &id, &question2, json!("100"), "second answer").await;
     let terminal = wait_for_terminal_snapshot(&restored, &id).await;
     assert_eq!(terminal.state, RunStatus::Succeeded);
     let run_dir = restored.run_dir_for(&id).await.expect("run dir");
@@ -2570,15 +2548,22 @@ enabled = false"#,
 
 #[cfg(unix)]
 #[tokio::test]
-async fn accepted_denial_cannot_be_overtaken_by_cancel() {
-    let (_runs, service, id, confirm) = confirming_run("denial-cancel-order").await;
+async fn accepted_denial_settles_failed_and_cannot_be_overtaken_by_cancel_or_approval() {
+    // Force a settlement failure after durable acceptance without adding a
+    // production fault seam: admission uses the already loaded record, while
+    // reconciliation must verify the pinned package before writing settlement.
+    let (_runs, service, id, confirm) = confirming_run("denial-settlement").await;
     let run_dir = service.run_dir_for(&id).await.unwrap();
+    let deny = || ConfirmDecision {
+        decision: ConfirmationDecision::Deny,
+    };
     assert!(
         deny_with_parked_package(&service, &id, &confirm.id)
             .await
             .is_err(),
         "package fault interrupts settlement after acceptance"
     );
+    // The denial is durably accepted but unsettled, with no observed cancel.
     let events = engine::read_journal_values(
         &run_meta_dir(&run_dir).join("journal.jsonl"),
         engine::JournalLimits::default(),
@@ -2587,7 +2572,10 @@ async fn accepted_denial_cannot_be_overtaken_by_cancel() {
     .events;
     let accepted = engine::RunState::fold_values(&events).unwrap();
     assert_eq!(accepted.confirmations.get(&confirm.id), Some(&false));
-    assert!(accepted.terminal.is_none());
+    assert!(
+        accepted.terminal.is_none(),
+        "failure must not fake settlement"
+    );
     assert!(
         !events
             .iter()
@@ -2595,15 +2583,39 @@ async fn accepted_denial_cannot_be_overtaken_by_cancel() {
     );
     assert_eq!(
         service.snapshot(id.clone()).await.unwrap().state,
-        RunStatus::Queued
+        RunStatus::Queued,
+        "unsettled denial must not look terminal in memory"
     );
-
-    service
-        .cancel(id.clone())
-        .await
-        .expect("cancel after a durable denial should observe the winning decision");
+    assert!(
+        service
+            .confirm(
+                id.clone(),
+                confirm.id.clone(),
+                ConfirmDecision {
+                    decision: ConfirmationDecision::Approve
+                }
+            )
+            .await
+            .is_err(),
+        "accepted denial must reject conflicting approval"
+    );
+    // A cancel races the accepted denial while identical retries settle it:
+    // cancel observes the winning decision and never crosses it, and the
+    // retries do not duplicate the settlement.
+    let (cancelled, first, second) = tokio::join!(
+        service.cancel(id.clone()),
+        service.confirm(id.clone(), confirm.id.clone(), deny()),
+        service.confirm(id.clone(), confirm.id.clone(), deny()),
+    );
+    cancelled.expect("cancel after a durable denial should observe the winning decision");
+    first.expect("same-decision retry must complete settlement");
+    second.expect("concurrent identical retry must not duplicate it");
     let snapshot = wait_for_terminal_snapshot(&service, &id).await;
     assert_eq!(snapshot.state, RunStatus::Failed);
+    assert!(
+        snapshot.confirm.is_none(),
+        "a denied run must not keep its confirmation prompt"
+    );
     let journal = read_journal_string(&service, id.clone()).await;
     assert!(
         !journal.lines().any(|line| {
@@ -2612,16 +2624,56 @@ async fn accepted_denial_cannot_be_overtaken_by_cancel() {
         }),
         "a later cancel must not cross the accepted denial"
     );
-    service
-        .confirm(
-            id.clone(),
-            confirm.id,
-            ConfirmDecision {
-                decision: ConfirmationDecision::Deny,
-            },
-        )
-        .await
-        .expect("the same denial retry must complete its original settlement");
+    let values = read_merged_journal_events(&service, id.clone()).await;
+    assert_eq!(
+        values
+            .iter()
+            .filter(|event| event["t"] == "user_confirmed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        values
+            .iter()
+            .filter(|event| event["decision"] == "denied_by_user")
+            .count(),
+        1
+    );
+    assert_eq!(
+        values
+            .iter()
+            .filter(|event| event["t"] == "run_finished" && event["status"] == "failed")
+            .count(),
+        1
+    );
+    assert!(
+        !values
+            .iter()
+            .any(|event| event["decision"] == "approved_by_user")
+    );
+    assert!(!run_dir.join("workspace/after.txt").exists());
+
+    // A mismatched denial detail is evidence, not permission to invent a
+    // successful replay. Preserve the journal byte-for-byte on refusal.
+    let journal_path = run_dir.join("meta/journal.jsonl");
+    let mut corrupt = values;
+    let event = corrupt
+        .iter_mut()
+        .find(|event| event["decision"] == "denied_by_user")
+        .unwrap();
+    event["target"] = "different-target".into();
+    let bytes = corrupt
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect::<String>();
+    std::fs::write(&journal_path, &bytes).unwrap();
+    assert!(
+        service
+            .confirm(id.clone(), confirm.id.clone(), deny())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(journal_path).unwrap(), bytes);
 }
 
 #[tokio::test]
@@ -2794,110 +2846,6 @@ async fn shutdown_preserves_denial_order_and_ambiguous_legacy_evidence() {
             );
         }
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn denied_confirmation_settles_failed_without_executing_side_effect() {
-    // Force a settlement failure after durable acceptance without adding a
-    // production fault seam: admission uses the already loaded record, while
-    // reconciliation must verify the pinned package before writing settlement.
-    let (_runs, service, id, confirm) = confirming_run("denied-confirmation").await;
-    let run_dir = service.run_dir_for(&id).await.unwrap();
-    let deny = || ConfirmDecision {
-        decision: ConfirmationDecision::Deny,
-    };
-    assert!(
-        deny_with_parked_package(&service, &id, &confirm.id)
-            .await
-            .is_err()
-    );
-    let accepted = crate::summaries::fold_run_state(&run_dir).unwrap();
-    assert_eq!(accepted.confirmations.get(&confirm.id), Some(&false));
-    assert!(
-        accepted.terminal.is_none(),
-        "failure must not fake settlement"
-    );
-    assert!(
-        service
-            .confirm(
-                id.clone(),
-                confirm.id.clone(),
-                ConfirmDecision {
-                    decision: ConfirmationDecision::Approve
-                }
-            )
-            .await
-            .is_err(),
-        "accepted denial must reject conflicting approval"
-    );
-    assert_eq!(
-        service.snapshot(id.clone()).await.unwrap().state,
-        RunStatus::Queued,
-        "unsettled denial must not look terminal in memory"
-    );
-    let (first, second) = tokio::join!(
-        service.confirm(id.clone(), confirm.id.clone(), deny()),
-        service.confirm(id.clone(), confirm.id.clone(), deny()),
-    );
-    first.expect("same-decision retry must complete settlement");
-    second.expect("concurrent identical retry must not duplicate it");
-    let snapshot = wait_for_terminal_snapshot(&service, &id).await;
-    assert_eq!(snapshot.state, RunStatus::Failed);
-    assert!(
-        snapshot.confirm.is_none(),
-        "a denied run must not keep its confirmation prompt"
-    );
-    let values = read_merged_journal_events(&service, id.clone()).await;
-    assert_eq!(
-        values
-            .iter()
-            .filter(|event| event["t"] == "user_confirmed")
-            .count(),
-        1
-    );
-    assert_eq!(
-        values
-            .iter()
-            .filter(|event| event["decision"] == "denied_by_user")
-            .count(),
-        1
-    );
-    assert_eq!(
-        values
-            .iter()
-            .filter(|event| event["t"] == "run_finished" && event["status"] == "failed")
-            .count(),
-        1
-    );
-    assert!(
-        !values
-            .iter()
-            .any(|event| event["decision"] == "approved_by_user")
-    );
-    assert!(!run_dir.join("workspace/after.txt").exists());
-
-    // A mismatched denial detail is evidence, not permission to invent a
-    // successful replay. Preserve the journal byte-for-byte on refusal.
-    let journal_path = run_dir.join("meta/journal.jsonl");
-    let mut corrupt = values;
-    let event = corrupt
-        .iter_mut()
-        .find(|event| event["decision"] == "denied_by_user")
-        .unwrap();
-    event["target"] = "different-target".into();
-    let bytes = corrupt
-        .iter()
-        .map(|event| format!("{event}\n"))
-        .collect::<String>();
-    std::fs::write(&journal_path, &bytes).unwrap();
-    assert!(
-        service
-            .confirm(id.clone(), confirm.id.clone(), deny())
-            .await
-            .is_err()
-    );
-    assert_eq!(std::fs::read_to_string(journal_path).unwrap(), bytes);
 }
 
 #[cfg(unix)]
