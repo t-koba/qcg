@@ -124,6 +124,26 @@ enum ToolCallMode {
     Attempt(Option<u64>),
 }
 
+impl ToolCallMode {
+    /// The catalog revision this call must still observe at dispatch.
+    fn revision(&self) -> Option<u64> {
+        match self {
+            Self::Attempt(revision) => *revision,
+            _ => None,
+        }
+    }
+
+    /// Whether a session stop abandons this attempt's task polling.
+    fn cancels_task_on_stop(&self) -> bool {
+        !matches!(self, Self::Attempt(_))
+    }
+
+    /// Whether a started task is polled to completion for the caller.
+    fn drives_task(&self) -> bool {
+        matches!(self, Self::DriveTask)
+    }
+}
+
 // A scheduler may drop the poll without ever polling its cancellation arm.
 // The guard starts cleanup before the enclosing session can close or drop.
 struct TerminalTaskPoll<'a, F: FnOnce() -> bool> {
@@ -162,6 +182,35 @@ async fn finish_poll_cancels(cancels: &mut Vec<JoinHandle<()>>) {
     }
 }
 
+/// Connect-time credential values, bounded by the handshake deadline.
+///
+/// OAuth reads its token directly so a typed authorization outcome survives
+/// instead of being rediscovered from `McpError` text; every other guard uses
+/// the shared bounded wait. Cancellation and timeout are selected before the
+/// token future, so they cannot be misclassified as an authorization requirement.
+async fn connect_credential_values(
+    profile: &McpProfile,
+    credential_guard: &CredentialGuard,
+    cancellation: &CancellationToken,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<String>, McpError> {
+    let seconds = profile.spec.timeout_seconds;
+    #[cfg(feature = "mcp-oauth")]
+    if let CredentialGuard::OAuth(client) = credential_guard {
+        return tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(McpError::Canceled),
+            _ = wait_for_deadline(deadline) => Err(McpError::TimedOut { seconds }),
+            result = client.get_access_token() => result
+                .map(|token| vec![token])
+                .map_err(|error| {
+                    oauth_session_credential_error(profile.id(), profile.spec.auth, error)
+                }),
+        };
+    }
+    bounded_credential_values(credential_guard, cancellation, seconds, deadline).await
+}
+
 impl McpSession {
     pub(crate) async fn serve<T, E, A>(
         profile: McpProfile,
@@ -176,32 +225,8 @@ impl McpSession {
     {
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(tokio::time::Instant::now(), seconds);
-        // Preserve the typed `AuthError` for OAuth without reparsing `McpError`
-        // text. Cancellation and timeout are mapped here before any `AuthError`
-        // exists, so they cannot be misclassified as authorization-required.
-        #[cfg(feature = "mcp-oauth")]
-        let sensitive_values = match &credential_guard {
-            CredentialGuard::OAuth(client) => {
-                let token = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(McpError::Canceled),
-                    _ = wait_for_deadline(deadline) => {
-                        return Err(McpError::TimedOut { seconds });
-                    }
-                    result = client.get_access_token() => result.map_err(|error| {
-                        oauth_session_credential_error(profile.id(), profile.spec.auth, error)
-                    })?,
-                };
-                vec![token]
-            }
-            _ => {
-                bounded_credential_values(&credential_guard, &cancellation, seconds, deadline)
-                    .await?
-            }
-        };
-        #[cfg(not(feature = "mcp-oauth"))]
         let sensitive_values =
-            bounded_credential_values(&credential_guard, &cancellation, seconds, deadline).await?;
+            connect_credential_values(&profile, &credential_guard, &cancellation, deadline).await?;
         let client = tokio::select! {
             _ = cancellation.cancelled() => return Err(McpError::Canceled),
             result = tokio::time::timeout(
@@ -296,6 +321,23 @@ impl McpSession {
     pub fn supports_tasks(&self) -> Option<bool> {
         self.peer_info()
             .map(|info| info.capabilities.supports_tasks())
+    }
+
+    /// Whether task support is confirmed, not merely unknown.
+    fn tasks_supported(&self) -> bool {
+        self.supports_tasks() == Some(true)
+    }
+
+    /// A handle this session may poll: supported, addressable and bound to
+    /// this session's recipient.
+    fn ensure_task_binding(&self, handle: &McpTaskHandle) -> Result<(), McpError> {
+        if handle.task_id().is_empty()
+            || !self.tasks_supported()
+            || !handle.matches_recipient(self.task_recipient_scope(), &self.task_origin)
+        {
+            return Err(McpError::TaskUnrecoverable);
+        }
+        Ok(())
     }
 
     /// Whether a task can be resumed after this session is closed and recreated.
@@ -598,12 +640,7 @@ impl McpSession {
         }
         let task = input.task;
         if let Some(handle) = task {
-            if handle.task_id().is_empty()
-                || self.supports_tasks() != Some(true)
-                || !handle.matches_recipient(self.task_recipient_scope(), &self.task_origin)
-            {
-                return Err(McpError::TaskUnrecoverable);
-            }
+            self.ensure_task_binding(handle)?;
         } else {
             // Polling a task does not send arguments. New tools/call requests
             // must fit even before looking up credentials (which may refresh OAuth).
@@ -616,14 +653,8 @@ impl McpSession {
         let sensitive_values = self.call_sensitive_values(deadline, task).await?;
         let result = if let Some(handle) = task {
             self.check_tool_response(handle, "task handle", &sensitive_values)?;
-            self.poll_task(
-                handle,
-                input,
-                deadline,
-                !matches!(mode, ToolCallMode::Attempt(_)),
-                || {},
-            )
-            .await?
+            self.poll_task(handle, input, deadline, mode.cancels_task_on_stop(), || {})
+                .await?
         } else {
             let Value::Object(arguments) = arguments else {
                 return Err(McpError::Configuration(format!(
@@ -633,10 +664,7 @@ impl McpSession {
             let mut params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments);
             params.input_responses = input.input_responses;
             params.request_state = input.request_state;
-            let revision = match mode {
-                ToolCallMode::Attempt(revision) => revision,
-                _ => None,
-            };
+            let revision = mode.revision();
             match self
                 .start_tool_call(
                     params,
@@ -653,12 +681,10 @@ impl McpSession {
                         handle: (!terminal).then_some(&handle),
                     };
                     self.check_task_handle(&handle, &sensitive_values)?;
-                    if self.supports_tasks() != Some(true) {
-                        return Err(McpError::TaskUnrecoverable);
-                    }
+                    self.ensure_task_binding(&handle)?;
                     let current = self.sensitive_values_until(deadline).await?;
                     self.check_task_handle(&handle, &current)?;
-                    if !matches!(mode, ToolCallMode::DriveTask) {
+                    if !mode.drives_task() {
                         unreturned.handle = None;
                         drop(unreturned);
                         return Ok(McpCallOutcome::TaskStarted(handle));
@@ -933,14 +959,12 @@ impl McpSession {
                         answered.clear();
                         continue;
                     }
-                    if input_responses.is_some()
-                        && expected_input_requests != Some(&input.input_requests)
-                    {
-                        // Same-ID requests can change their URL, message, or form schema.
-                        // Never apply an answer to a request the user did not see.
-                        return Ok(ToolCallResult::InputRequired(input));
-                    }
                     if let Some(mut responses) = input_responses.take() {
+                        if expected_input_requests != Some(&input.input_requests) {
+                            // Same-ID requests can change their URL, message, or form schema.
+                            // Never apply an answer to a request the user did not see.
+                            return Ok(ToolCallResult::InputRequired(input));
+                        }
                         // A request may have been superseded while the caller was away.
                         responses.retain(|id, _| input.input_requests.contains_key(id));
                         if !responses.is_empty() {
@@ -1058,7 +1082,7 @@ impl McpSession {
     /// request is returned so the caller can report it without changing this
     /// best-effort contract (no retry, no effect on the primary outcome).
     pub(crate) async fn cancel_paused_task(&self, handle: &McpTaskHandle) -> Result<(), McpError> {
-        if self.supports_tasks() == Some(true)
+        if self.tasks_supported()
             && let Some(client) = self.client.as_ref()
             && let Err(error) = send_task_cancel(client.peer(), handle).await
         {
@@ -1151,12 +1175,12 @@ async fn send_private_request(
     await_private_response(peer, handle).await
 }
 
-fn queue_private_request<'a>(
-    peer: &'a Peer<RoleClient>,
+async fn queue_private_request(
+    peer: &Peer<RoleClient>,
     mut request: ClientRequest,
     pin: Option<&TaskSessionPin>,
     traceparent: Option<&str>,
-) -> impl Future<Output = Result<RequestHandle<RoleClient>, ServiceError>> + use<'a> {
+) -> Result<RequestHandle<RoleClient>, ServiceError> {
     if let Some(traceparent) = traceparent {
         request.get_meta_mut().set_traceparent(traceparent);
     }
@@ -1164,6 +1188,7 @@ fn queue_private_request<'a>(
         request.extensions_mut().insert(pin.clone());
     }
     peer.send_cancellable_request(request, PeerRequestOptions::no_options())
+        .await
 }
 
 async fn await_private_response(
