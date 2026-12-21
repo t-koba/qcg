@@ -26,6 +26,40 @@ fn temp_root(prefix: &str) -> Utf8PathBuf {
         .join(format!("{prefix}-{}", uuid::Uuid::now_v7()))
 }
 
+/// A temporary directory removed on drop, so a failed assertion cannot leak it.
+struct IdempotencyTempGuard(Utf8PathBuf);
+
+impl std::ops::Deref for IdempotencyTempGuard {
+    type Target = camino::Utf8Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for IdempotencyTempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.as_std_path());
+    }
+}
+
+/// Fixture-backed state in a fresh temporary runs directory.
+fn fixture_state_in(prefix: &str) -> (IdempotencyTempGuard, Arc<AppState>) {
+    let runs = IdempotencyTempGuard(temp_root(prefix));
+    let state = fixture_state(&workspace_root().join("fixtures/generators"), &runs);
+    (runs, state)
+}
+
+/// Number of runs the service currently lists.
+async fn run_count(state: &AppState) -> usize {
+    state
+        .service
+        .list_run_items()
+        .await
+        .expect("runs should be listable")
+        .len()
+}
+
 fn state_with(
     service: LocalService,
     runs_dir: &camino::Utf8Path,
@@ -275,6 +309,14 @@ fn install_hello_template(
     package
 }
 
+/// Calls an axum handler with a cloned shared state, as the router's
+/// `State` extractor would, so each call site does not repeat the clone.
+macro_rules! with_state {
+    ($handler:path, $state:expr $(, $argument:expr)*) => {
+        $handler(State(Arc::clone(&$state))$(, $argument)*)
+    };
+}
+
 /// Asserts a created-response error is the expected problem+json status
 /// and still carries the created run's Location, then returns it.
 fn created_error_location(response: axum::response::Response, expected: StatusCode) -> String {
@@ -315,9 +357,7 @@ macro_rules! stable_created_error {
 
 #[tokio::test]
 async fn start_rejects_missing_malformed_and_mismatched_identity_before_reservation() {
-    let workspace = workspace_root();
-    let runs = temp_root("package-preflight");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let (runs, state) = fixture_state_in("package-preflight");
     let detail = state
         .service
         .describe("hello-template")
@@ -380,19 +420,11 @@ async fn start_rejects_missing_malformed_and_mismatched_identity_before_reservat
         state.idempotency.lock().await.is_empty(),
         "preflight must not touch idempotency state"
     );
-    assert!(
-        state
-            .service
-            .list_run_items()
-            .await
-            .expect("run list")
-            .is_empty()
-    );
+    assert_eq!(run_count(&state).await, 0);
     assert!(
         !runs.join("idempotency").exists(),
         "preflight must not create idempotency files"
     );
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 /// `LocalService` for a test that must admit exactly one active run, so
@@ -425,34 +457,7 @@ async fn snapshot_and_artifact_etags_track_the_served_body() {
     let root = temp_root("etag-queue");
     let generators = root.join("generators");
     write_slow_generator(&generators, "queue test");
-    std::fs::create_dir_all(generators.join("fast")).expect("fast generator dir");
-    std::fs::write(
-        generators.join("fast/qcg.toml"),
-        r#"
-[generator]
-id = "fast"
-name = "Fast"
-version = "0.1.0"
-
-[permissions]
-fs_read = []
-network = []
-commands = []
-side_effects = "none"
-side_effects_scope = "invocation"
-fs_write = ["workspace"]
-
-
-[permissions.containers]
-enabled = false
-[[flow]]
-id = "write"
-type = "write"
-[flow.params]
-output_file = "result.txt"
-content = "done""#,
-    )
-    .expect("fast manifest");
+    install_hello_template(&workspace_root(), &generators);
     let runs = root.join("runs");
     let state = state_with(
         single_run_service(generators.clone(), runs.clone()),
@@ -478,12 +483,12 @@ content = "done""#,
     // both stay queued, so the target stably observes position 2.
     let front = state
         .service
-        .start_run(start("fast"))
+        .start_run(start("hello-template"))
         .await
         .expect("front run should start");
     let target = state
         .service
-        .start_run(start("fast"))
+        .start_run(start("hello-template"))
         .await
         .expect("target run should start");
     wait_for_snapshot(
@@ -638,8 +643,7 @@ async fn shutdown_rejects_mutating_requests_and_closes_sse() {
     use tower::ServiceExt as _;
 
     let workspace = workspace_root();
-    let runs = temp_root("shutdown");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let (runs, state) = fixture_state_in("shutdown");
     let config = server_config(&workspace.join("fixtures/generators"), &runs);
     let app = test_router(&state, &config);
     let waiting = state
@@ -702,7 +706,6 @@ async fn shutdown_rejects_mutating_requests_and_closes_sse() {
         "mutating requests must be refused during shutdown"
     );
     let _ = state.service.cancel(waiting).await;
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
@@ -839,8 +842,7 @@ async fn router_implements_every_documented_route() {
     use tower::ServiceExt as _;
 
     let workspace = workspace_root();
-    let runs = temp_root("router-routes");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let (runs, state) = fixture_state_in("router-routes");
     let config = server_config(&workspace.join("fixtures/generators"), &runs);
     let app = test_router(&state, &config);
 
@@ -887,7 +889,6 @@ async fn router_implements_every_documented_route() {
             "{path} is not routed"
         );
     }
-    let _ = std::fs::remove_dir_all(runs);
 }
 
 #[test]
@@ -933,9 +934,7 @@ async fn explicit_providers_path_is_authoritative() {
 
 #[tokio::test]
 async fn concurrent_idempotent_start_creates_one_run() {
-    let workspace = workspace_root();
-    let runs = temp_root("idempotency");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let (runs, state) = fixture_state_in("idempotency");
     let headers = keyed_start_headers(&state.service, "same-run").await;
     let request = hello_template_run("test");
 
@@ -955,15 +954,7 @@ async fn concurrent_idempotent_start_creates_one_run() {
         first.headers().get(header::LOCATION),
         second.headers().get(header::LOCATION)
     );
-    assert_eq!(
-        state
-            .service
-            .list_run_items()
-            .await
-            .expect("runs should be listable")
-            .len(),
-        1
-    );
+    assert_eq!(run_count(&state).await, 1);
 
     let invalid_since = list_runs(
         State(Arc::clone(&state)),
@@ -1000,13 +991,9 @@ async fn concurrent_idempotent_start_creates_one_run() {
     }
     let headers = keyed_start_headers(&state.service, "at-capacity").await;
     let capacity_request = hello_template_run("test");
-    let error = start_run(
-        State(Arc::clone(&state)),
-        headers,
-        Json(capacity_request.clone()),
-    )
-    .await
-    .expect_err("pending entries must not be evicted at capacity");
+    let error = with_state!(start_run, state, headers, Json(capacity_request.clone()))
+        .await
+        .expect_err("pending entries must not be evicted at capacity");
     assert_eq!(
         error.problem.status,
         StatusCode::SERVICE_UNAVAILABLE.as_u16()
@@ -1053,24 +1040,15 @@ async fn concurrent_idempotent_start_creates_one_run() {
         // claim as Peer (not Absent/Owner): the retry rejoins the kept
         // claim instead of starting a fresh chain.
         let body = serde_json::to_vec(&capacity_request).expect("request should serialize");
-        let mut digest_input = Vec::with_capacity("start_run".len() + body.len() + 2);
-        digest_input.extend_from_slice(b"start_run");
-        digest_input.push(0);
-        digest_input.push(0);
-        digest_input.extend_from_slice(&body);
-        digest_input.push(0);
-        digest_input.extend_from_slice(
-            state
-                .service
-                .describe("hello-template")
-                .await
-                .expect("detail")
-                .package_sha256
-                .as_bytes(),
-        );
-        let digest = hex::encode(sha2::Sha256::digest(&digest_input));
+        let package_sha256 = state
+            .service
+            .describe("hello-template")
+            .await
+            .expect("detail")
+            .package_sha256;
+        let digest = crate::request_digest("start_run", "", &body, Some(package_sha256.as_bytes()));
         match crate::server::claim_durable_pending(
-            &runs,
+            &runs.to_path_buf(),
             "at-capacity",
             &digest,
             None,
@@ -1082,15 +1060,6 @@ async fn concurrent_idempotent_start_creates_one_run() {
             crate::server::ClaimOutcome::Peer => {}
             other => panic!("the kept claim must re-claim as peer, got {other:?}"),
         }
-    }
-}
-
-/// Removes the temp runs dir on drop so a failed assertion cannot leak
-/// test directories (E04).
-struct IdempotencyTempGuard(Utf8PathBuf);
-impl Drop for IdempotencyTempGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.0.as_std_path());
     }
 }
 
@@ -1111,13 +1080,9 @@ async fn idempotent_start_replays_after_package_changes_or_disappears() {
         );
         let headers = keyed_start_headers(&state.service, "reviewed-run").await;
         let request = hello_template_run("test");
-        let first = start_run(
-            State(Arc::clone(&state)),
-            headers.clone(),
-            Json(request.clone()),
-        )
-        .await
-        .expect("first request should start");
+        let first = with_state!(start_run, state, headers.clone(), Json(request.clone()))
+            .await
+            .expect("first request should start");
         let location = first.headers()[header::LOCATION].clone();
         let run_id = location
             .to_str()
@@ -1143,13 +1108,9 @@ async fn idempotent_start_replays_after_package_changes_or_disappears() {
                 // reads without relying on the old service's cached run/package.
                 state = reopen_state(&generators, &runs).await;
             }
-            let replay = start_run(
-                State(Arc::clone(&state)),
-                headers.clone(),
-                Json(request.clone()),
-            )
-            .await
-            .expect("committed start must replay independently of installed package");
+            let replay = with_state!(start_run, state, headers.clone(), Json(request.clone()))
+                .await
+                .expect("committed start must replay independently of installed package");
             assert_eq!(replay.status(), StatusCode::CREATED);
             assert_eq!(replay.headers().get(header::LOCATION), Some(&location));
 
@@ -1166,42 +1127,26 @@ async fn idempotent_start_replays_after_package_changes_or_disappears() {
                 (changed_hash, request.clone()),
                 (headers.clone(), changed_body),
             ] {
-                let error = start_run(
-                    State(Arc::clone(&state)),
-                    conflict_headers,
-                    Json(conflict_body),
-                )
-                .await
-                .expect_err("same key with different hash or body must conflict");
+                let error = with_state!(start_run, state, conflict_headers, Json(conflict_body))
+                    .await
+                    .expect_err("same key with different hash or body must conflict");
                 assert_eq!(error.problem.status, StatusCode::CONFLICT.as_u16());
             }
-            assert_eq!(
-                state
-                    .service
-                    .list_run_items()
-                    .await
-                    .expect("list runs")
-                    .len(),
-                1
-            );
+            assert_eq!(run_count(&state).await, 1);
             // With the in-memory map cleared the durable claim alone must
             // still conflict on different content instead of starting a run.
             state.idempotency.lock().await.clear();
-            let error = start_run(
-                State(Arc::clone(&state)),
+            let error = with_state!(
+                start_run,
+                state,
                 headers.clone(),
-                Json(hello_template_run("someone-else")),
+                Json(hello_template_run("someone-else"))
             )
             .await
             .expect_err("durable path must conflict on different content");
             assert_eq!(error.problem.status, StatusCode::CONFLICT.as_u16());
             assert_eq!(
-                state
-                    .service
-                    .list_run_items()
-                    .await
-                    .expect("listable")
-                    .len(),
+                run_count(&state).await,
                 1,
                 "durable conflict must not have started a second run"
             );
@@ -1280,13 +1225,9 @@ async fn matching_pending_start_waits_after_package_removal() {
         "x-qcg-package-sha256",
         HeaderValue::from_str(&package_sha256).expect("package identity header"),
     );
-    let conflict = start_run(
-        State(Arc::clone(&state)),
-        changed_headers,
-        Json(changed_request),
-    )
-    .await
-    .expect_err("different body must conflict with the pending claim");
+    let conflict = with_state!(start_run, state, changed_headers, Json(changed_request))
+        .await
+        .expect_err("different body must conflict with the pending claim");
     assert_eq!(conflict.problem.status, StatusCode::CONFLICT.as_u16());
 
     let ready_record = crate::durable::DurableIdempotencyRecord {
@@ -1326,12 +1267,7 @@ async fn matching_pending_start_waits_after_package_removal() {
         Some(&HeaderValue::from_str(&format!("/api/runs/{run_id}")).expect("location"))
     );
     assert_eq!(
-        state
-            .service
-            .list_run_items()
-            .await
-            .expect("run list")
-            .len(),
+        run_count(&state).await,
         1,
         "pending retry must not create a second run"
     );
@@ -1340,11 +1276,15 @@ async fn matching_pending_start_waits_after_package_removal() {
 #[tokio::test]
 async fn idempotent_start_reuses_run_after_restart() {
     let workspace = workspace_root();
-    let runs = temp_root("idempotency-restart");
+    let runs = IdempotencyTempGuard(temp_root("idempotency-restart"));
     let make_state = || {
         state_with(
-            crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None)
-                .expect("service should initialize"),
+            crate::test_service(
+                workspace.join("fixtures/generators"),
+                runs.to_path_buf(),
+                None,
+            )
+            .expect("service should initialize"),
             &runs,
             None,
         )
@@ -1352,13 +1292,9 @@ async fn idempotent_start_reuses_run_after_restart() {
     let state = make_state();
     let headers = keyed_start_headers(&state.service, "restart-run").await;
     let request = hello_template_run("test");
-    let first = start_run(
-        State(Arc::clone(&state)),
-        headers.clone(),
-        Json(request.clone()),
-    )
-    .await
-    .expect("first request should start");
+    let first = with_state!(start_run, state, headers.clone(), Json(request.clone()))
+        .await
+        .expect("first request should start");
     let first_location = first
         .headers()
         .get(header::LOCATION)
@@ -1380,25 +1316,16 @@ async fn idempotent_start_reuses_run_after_restart() {
         }
         state.idempotency.lock().await.clear();
     }
-    let adopted = start_run(
-        State(Arc::clone(&state)),
-        headers.clone(),
-        Json(request.clone()),
-    )
-    .await
-    .expect("retry after Ready loss must reuse the run");
+    let adopted = with_state!(start_run, state, headers.clone(), Json(request.clone()))
+        .await
+        .expect("retry after Ready loss must reuse the run");
     assert_eq!(
         adopted.headers().get(header::LOCATION),
         Some(&first_location),
         "same key after Ready loss must return the same run"
     );
     assert_eq!(
-        state
-            .service
-            .list_run_items()
-            .await
-            .expect("runs should be listable")
-            .len(),
+        run_count(&state).await,
         1,
         "retry must not create a duplicate run"
     );
@@ -1409,13 +1336,9 @@ async fn idempotent_start_reuses_run_after_restart() {
     let restarted = reopen_state(&workspace.join("fixtures/generators"), &runs).await;
     let marker = runs.join("idempotency/.expiry-complete");
     std::fs::remove_file(&marker).expect("new stores initialize the index");
-    let error = start_run(
-        State(Arc::clone(&restarted)),
-        headers.clone(),
-        Json(request.clone()),
-    )
-    .await
-    .expect_err("unmarked stores cannot replay Ready");
+    let error = with_state!(start_run, restarted, headers.clone(), Json(request.clone()))
+        .await
+        .expect_err("unmarked stores cannot replay Ready");
     assert_eq!(error.problem.status, 503);
     assert!(
         error
@@ -1425,13 +1348,9 @@ async fn idempotent_start_reuses_run_after_restart() {
     );
     assert!(!marker.exists());
     assert!(crate::migrate_idempotency_index(&runs).unwrap());
-    let retry = start_run(
-        State(Arc::clone(&restarted)),
-        headers.clone(),
-        Json(request.clone()),
-    )
-    .await
-    .expect("retry after restart must reuse the run");
+    let retry = with_state!(start_run, restarted, headers.clone(), Json(request.clone()))
+        .await
+        .expect("retry after restart must reuse the run");
     assert_eq!(
         retry.headers().get(header::LOCATION),
         Some(&first_location),
@@ -1454,10 +1373,11 @@ async fn idempotent_start_reuses_run_after_restart() {
     let replay = start_run(State(Arc::clone(&restarted)), headers, Json(request))
         .await
         .expect("settled replay must converge");
-    let get = crate::server::run_snapshot(
-        State(Arc::clone(&restarted)),
+    let get = with_state!(
+        crate::server::run_snapshot,
+        restarted,
         Path(run_id),
-        HeaderMap::new(),
+        HeaderMap::new()
     )
     .await
     .expect("snapshot GET should succeed");
@@ -1467,16 +1387,10 @@ async fn idempotent_start_reuses_run_after_restart() {
         "idempotent replay and GET must share one validator"
     );
     assert_eq!(
-        restarted
-            .service
-            .list_run_items()
-            .await
-            .expect("runs should be listable")
-            .len(),
+        run_count(&restarted).await,
         1,
         "retry must not create a duplicate run"
     );
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
@@ -1486,11 +1400,11 @@ async fn concurrent_same_key_starts_converge_on_one_run() {
     // directory. Separate memories force the durable protocol (no
     // in-memory short-circuit decides the race).
     let workspace = workspace_root();
-    let runs = temp_root("idempotency-race");
+    let runs = IdempotencyTempGuard(temp_root("idempotency-race"));
     let make_state = || {
         let service = service::LocalService::with_generator_roots_policy_and_store_mode(
             vec![workspace.join("fixtures/generators")],
-            runs.clone(),
+            runs.to_path_buf(),
             None,
             policy::DEFAULT_MAX_ACTIVE_RUNS,
             policy::DEFAULT_MAX_TRACKED_RUNS,
@@ -1501,7 +1415,7 @@ async fn concurrent_same_key_starts_converge_on_one_run() {
         state_with(service, &runs, None)
     };
     let before: std::collections::BTreeSet<String> =
-        std::fs::read_dir(&runs).map_or(BTreeSet::new(), |entries| {
+        std::fs::read_dir(runs.as_std_path()).map_or(BTreeSet::new(), |entries| {
             entries
                 .flatten()
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -1524,7 +1438,7 @@ async fn concurrent_same_key_starts_converge_on_one_run() {
         second.headers().get(header::LOCATION),
         "concurrent same-key starts must return the same run"
     );
-    let after: std::collections::BTreeSet<String> = std::fs::read_dir(&runs)
+    let after: std::collections::BTreeSet<String> = std::fs::read_dir(runs.as_std_path())
         .expect("runs dir should be readable")
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -1539,7 +1453,6 @@ async fn concurrent_same_key_starts_converge_on_one_run() {
         1,
         "concurrent same-key starts must create exactly one run, created: {created:?}"
     );
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
@@ -1547,9 +1460,7 @@ async fn descending_history_pages_cover_newest_runs_without_gaps() {
     // B12: newest-first pages with a real advancing cursor. Three runs
     // across two pages must cover every id exactly once in
     // non-increasing time order.
-    let workspace = workspace_root();
-    let runs = temp_root("history-desc");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let (_runs, state) = fixture_state_in("history-desc");
     for _ in 0..3 {
         state
             .service
@@ -1611,14 +1522,11 @@ async fn descending_history_pages_cover_newest_runs_without_gaps() {
         times.windows(2).all(|pair| pair[0] >= pair[1]),
         "descending pages must not go back in time"
     );
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
 async fn idempotent_fork_reuses_run_and_conflicts_on_digest() {
-    let workspace = workspace_root();
-    let runs = temp_root("idempotency-fork");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let (runs, state) = fixture_state_in("idempotency-fork");
     let source_id = state
         .service
         .start_run(hello_template_run("test"))
@@ -1632,19 +1540,21 @@ async fn idempotent_fork_reuses_run_and_conflicts_on_digest() {
         state_patch: Default::default(),
         ..Default::default()
     };
-    let first = fork_run(
-        State(Arc::clone(&state)),
+    let first = with_state!(
+        fork_run,
+        state,
         headers.clone(),
         Path(source_id.clone()),
-        Json(body.clone()),
+        Json(body.clone())
     )
     .await
     .expect("first fork should succeed");
-    let second = fork_run(
-        State(Arc::clone(&state)),
+    let second = with_state!(
+        fork_run,
+        state,
         headers.clone(),
         Path(source_id.clone()),
-        Json(body),
+        Json(body)
     )
     .await
     .expect("retried fork should reuse the run");
@@ -1680,16 +1590,10 @@ async fn idempotent_fork_reuses_run_and_conflicts_on_digest() {
         state_patch: Default::default(),
         ..Default::default()
     };
-    let conflict = fork_run(
-        State(Arc::clone(&state)),
-        headers,
-        Path(source_id),
-        Json(divergent),
-    )
-    .await
-    .expect_err("reused key with different body must conflict");
+    let conflict = with_state!(fork_run, state, headers, Path(source_id), Json(divergent))
+        .await
+        .expect_err("reused key with different body must conflict");
     assert_eq!(conflict.problem.status, StatusCode::CONFLICT.as_u16());
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 /// A refusal is a fixed redacted category, never the source id or a path
@@ -1767,10 +1671,11 @@ enabled = false
         IDEMPOTENCY_HEADER,
         HeaderValue::from_static("continue-unknown"),
     );
-    let refusal = crate::continue_run(
-        State(Arc::clone(&state)),
+    let refusal = with_state!(
+        crate::continue_run,
+        state,
         refusal_headers,
-        Path(format!("{}/missing-source", runs)),
+        Path(format!("{}/missing-source", runs))
     )
     .await
     .expect_err("unknown source must be refused");
@@ -1823,10 +1728,11 @@ enabled = false
     // below to judge, so a real regression still fails the test.
     let response = tokio::time::timeout(TEST_LIVENESS_GUARD, async {
         loop {
-            let response = crate::continue_run(
-                State(Arc::clone(&state)),
+            let response = with_state!(
+                crate::continue_run,
+                state,
                 headers.clone(),
-                Path(source_id.clone()),
+                Path(source_id.clone())
             )
             .await
             .expect("failed source should continue over HTTP");
@@ -1873,9 +1779,7 @@ enabled = false
 
 #[tokio::test]
 async fn idempotent_answer_replays_identical_payload() {
-    let workspace = workspace_root();
-    let runs = temp_root("idempotency-answer");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let (_runs, state) = fixture_state_in("idempotency-answer");
     let run_id = state
         .service
         .start_run(StartRun {
@@ -1891,52 +1795,53 @@ async fn idempotent_answer_replays_identical_payload() {
     let payload = AnswerPayload {
         values: BTreeMap::from([("answer".into(), json!("brief"))]),
     };
-    answer_run(
-        State(Arc::clone(&state)),
+    with_state!(
+        answer_run,
+        state,
         headers.clone(),
         Path((run_id.clone(), question_id.clone())),
-        Json(payload.clone()),
+        Json(payload.clone())
     )
     .await
     .expect("first answer should apply");
-    answer_run(
-        State(Arc::clone(&state)),
+    with_state!(
+        answer_run,
+        state,
         headers.clone(),
         Path((run_id.clone(), question_id.clone())),
-        Json(payload),
+        Json(payload)
     )
     .await
     .expect("retried answer should replay");
     let divergent = AnswerPayload {
         values: BTreeMap::from([("answer".into(), json!("detailed"))]),
     };
-    let conflict = answer_run(
-        State(Arc::clone(&state)),
+    let conflict = with_state!(
+        answer_run,
+        state,
         headers,
         Path((run_id, question_id)),
-        Json(divergent),
+        Json(divergent)
     )
     .await
     .expect_err("reused key with different values must conflict");
     assert_eq!(conflict.problem.status, StatusCode::CONFLICT.as_u16());
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
 async fn cost_metrics_endpoint_reports_terminal_totals() {
-    let workspace = workspace_root();
-    let runs = temp_root("cost-metrics");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
+    let (_runs, state) = fixture_state_in("cost-metrics");
     let run_id = state
         .service
         .start_run(hello_template_run("test"))
         .await
         .expect("run should start");
     wait_for_terminal(&state.service, &run_id).await;
-    let response = read_cost_metrics(
-        State(Arc::clone(&state)),
+    let response = with_state!(
+        read_cost_metrics,
+        state,
         Path(run_id.clone()),
-        HeaderMap::new(),
+        HeaderMap::new()
     )
     .await
     .expect("cost metrics should load");
@@ -1950,7 +1855,6 @@ async fn cost_metrics_endpoint_reports_terminal_totals() {
     assert_eq!(costs.cost_usd, Some(0.0));
     assert!(costs.priced);
     assert_eq!(costs.metrics.unwrap().llm_calls, 0);
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 async fn wait_for_terminal(service: &LocalService, run_id: &str) {
@@ -2242,10 +2146,7 @@ async fn created_snapshot_errors_keep_location_for_start_and_fork() {
             }
         ));
     }
-    assert_eq!(
-        byte_limited.service.list_run_items().await.unwrap().len(),
-        2
-    );
+    assert_eq!(run_count(&byte_limited).await, 2);
     let source = locations[0].strip_prefix("/api/runs/").unwrap().to_string();
     wait_for_terminal(&byte_limited.service, &source).await;
     for keyed in [false, true] {
@@ -2270,10 +2171,7 @@ async fn created_snapshot_errors_keep_location_for_start_and_fork() {
             }
         ));
     }
-    assert_eq!(
-        byte_limited.service.list_run_items().await.unwrap().len(),
-        4
-    );
+    assert_eq!(run_count(&byte_limited).await, 4);
     for location in &locations {
         let id = location.strip_prefix("/api/runs/").unwrap();
         wait_for_terminal(&byte_limited.service, id).await;
@@ -2338,38 +2236,36 @@ async fn created_snapshot_errors_keep_location_for_start_and_fork() {
     );
     limited.artifact_limits.max_entries = Some(0);
     let limited = Arc::new(limited);
-    for _ in 0..2 {
-        let start_error = stable_created_error!(
-            1,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            start_run(
-                State(limited.clone()),
-                start_headers.clone(),
-                Json(request.clone()),
-            ),
-            |error| {
-                assert_eq!(error.problem.code, "validation_failed");
-                assert_eq!(error.problem.errors[0].field, "artifacts");
-            }
-        );
-        let fork_error = stable_created_error!(
-            1,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            fork_run(
-                State(limited.clone()),
-                fork_headers.clone(),
-                Path(source.clone()),
-                Json(fork_body.clone()),
-            ),
-            |error| {
-                assert_eq!(error.problem.code, "validation_failed");
-                assert_eq!(error.problem.errors[0].field, "artifacts");
-            }
-        );
-        assert_eq!(start_error, start_location);
-        assert_eq!(fork_error, fork_location);
-    }
-    assert_eq!(state.service.list_run_items().await.unwrap().len(), 6);
+    let start_error = stable_created_error!(
+        2,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        start_run(
+            State(limited.clone()),
+            start_headers.clone(),
+            Json(request.clone()),
+        ),
+        |error| {
+            assert_eq!(error.problem.code, "validation_failed");
+            assert_eq!(error.problem.errors[0].field, "artifacts");
+        }
+    );
+    let fork_error = stable_created_error!(
+        2,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        fork_run(
+            State(limited.clone()),
+            fork_headers.clone(),
+            Path(source.clone()),
+            Json(fork_body.clone()),
+        ),
+        |error| {
+            assert_eq!(error.problem.code, "validation_failed");
+            assert_eq!(error.problem.errors[0].field, "artifacts");
+        }
+    );
+    assert_eq!(start_error, start_location);
+    assert_eq!(fork_error, fork_location);
+    assert_eq!(run_count(&state).await, 6);
     let _ = std::fs::remove_dir_all(&runs);
 }
 
