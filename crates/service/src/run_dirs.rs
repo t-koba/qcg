@@ -56,24 +56,20 @@ fn fork_admission_marker(run_dir: &Utf8Path) -> Utf8PathBuf {
 /// Readers check this marker while preparation copies the source journal.
 pub(crate) fn fork_admission_pending(run_dir: &Utf8Path) -> Result<bool, ServiceError> {
     let metadata = run_meta_dir(run_dir);
-    match std::fs::symlink_metadata(&metadata) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            return Err(ServiceError::Invalid(format!(
-                "run metadata `{metadata}` is not a plain directory"
-            )));
-        }
-        Ok(_) => {}
-        Err(error) => return Err(ServiceError::Io(error)),
+    if !plain_directory_exists(&metadata, || {
+        format!("run metadata `{metadata}` is not a plain directory")
+    })? {
+        return Ok(false);
     }
     let marker = fork_admission_marker(run_dir);
-    match std::fs::symlink_metadata(&marker) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(ServiceError::Invalid(
-            format!("fork admission marker `{marker}` is not a plain file"),
-        )),
-        Ok(_) => Ok(true),
-        Err(error) => Err(ServiceError::Io(error)),
+    match plain_file_type(&marker)? {
+        None => Ok(false),
+        Some(file_type) if file_type.is_symlink() || !file_type.is_file() => {
+            Err(ServiceError::Invalid(format!(
+                "fork admission marker `{marker}` is not a plain file"
+            )))
+        }
+        Some(_) => Ok(true),
     }
 }
 
@@ -106,7 +102,7 @@ pub(crate) fn clear_fork_admission_pending(run_dir: &Utf8Path) -> Result<(), Ser
 
 pub(crate) fn discard_pending_fork(run_dir: &Utf8Path) -> Result<(), ServiceError> {
     if fork_admission_pending(run_dir)? {
-        let _ = wipe_incomplete_run_dir(run_dir)?;
+        wipe_incomplete_run_dir(run_dir)?;
     }
     Ok(())
 }
@@ -120,22 +116,18 @@ pub(crate) fn resolve_write_bounds(
 ) -> Result<engine::RunReadBounds, ServiceError> {
     let metadata_dir = run_meta_dir(run_dir);
     let identity_path = metadata_dir.join(engine::JOURNAL_IDENTITY_FILE);
-    match std::fs::symlink_metadata(&identity_path) {
-        Ok(_) => ReadStore::resolve_bounds(run_dir),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Without an identity sidecar only an absent or empty journal may
-            // derive bounds from the manifest; any other journal refuses.
-            let journal_path = metadata_dir.join("journal.jsonl");
-            match std::fs::symlink_metadata(&journal_path) {
-                Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 0 => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(_) => return Err(ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into())),
-                Err(error) => return Err(ServiceError::Io(error)),
-            }
-            Ok(engine::RunReadBounds::from_manifest_with_operational_limits(manifest, limits)?)
-        }
-        Err(error) => Err(ServiceError::Io(error)),
+    if plain_metadata(&identity_path)?.is_some() {
+        return ReadStore::resolve_bounds(run_dir);
     }
+    // Without an identity sidecar only an absent or empty journal may
+    // derive bounds from the manifest; any other journal refuses.
+    let journal_path = metadata_dir.join("journal.jsonl");
+    if plain_metadata(&journal_path)?
+        .is_some_and(|metadata| !metadata.file_type().is_file() || metadata.len() != 0)
+    {
+        return Err(ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into()));
+    }
+    Ok(engine::RunReadBounds::from_manifest_with_operational_limits(manifest, limits)?)
 }
 
 fn journal_target(
@@ -277,13 +269,32 @@ pub(crate) fn is_direct_run(run_dir: &Utf8Path, state: &engine::RunState) -> boo
         })
 }
 
-/// No-follow file-type probe shared by the regular directory/file
-/// predicates: a missing path is `None`; any other probe failure surfaces.
-fn plain_file_type(path: &Utf8Path) -> Result<Option<std::fs::FileType>, ServiceError> {
+/// No-follow metadata probe shared by every plain-entry check: a missing
+/// path is `None`; any other probe failure surfaces.
+fn plain_metadata(path: &Utf8Path) -> Result<Option<std::fs::Metadata>, ServiceError> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(ServiceError::Io(error)),
+    }
+}
+
+fn plain_file_type(path: &Utf8Path) -> Result<Option<std::fs::FileType>, ServiceError> {
+    Ok(plain_metadata(path)?.map(|metadata| metadata.file_type()))
+}
+
+/// No-follow directory probe: a missing path is `false`; a symlink or any
+/// non-directory entry refuses with `message`.
+fn plain_directory_exists(
+    path: &Utf8Path,
+    message: impl FnOnce() -> String,
+) -> Result<bool, ServiceError> {
+    match plain_file_type(path)? {
+        None => Ok(false),
+        Some(file_type) if file_type.is_symlink() || !file_type.is_dir() => {
+            Err(ServiceError::Invalid(message()))
+        }
+        Some(_) => Ok(true),
     }
 }
 
@@ -395,11 +406,12 @@ fn create_directory_if_missing(path: &Utf8Path) -> Result<(), ServiceError> {
 
 pub(crate) fn prepare_api_run_directory(run_dir: &Utf8Path) -> Result<(), ServiceError> {
     ensure_run_directory(run_dir)?;
-    create_directory_if_missing(&run_meta_dir(run_dir))?;
+    let metadata_dir = run_meta_dir(run_dir);
+    create_directory_if_missing(&metadata_dir)?;
     OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(run_meta_dir(run_dir).join("journal.jsonl"))?;
+        .open(metadata_dir.join("journal.jsonl"))?;
     Ok(())
 }
 
@@ -415,14 +427,10 @@ fn wipe_incomplete_run_dir(
     run_dir: &Utf8Path,
 ) -> Result<Vec<api::RunDiagnosticCause>, ServiceError> {
     let binding = engine::host_cgroup::binding_path(&run_meta_dir(run_dir));
-    match std::fs::symlink_metadata(&binding) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-        Ok(_) => {
-            return Err(ServiceError::Invalid(format!(
-                "host-cgroup evidence at `{binding}`; refusing incomplete-admission wipe; reconcile/delete under exclusive ownership"
-            )));
-        }
+    if plain_metadata(&binding)?.is_some() {
+        return Err(ServiceError::Invalid(format!(
+            "host-cgroup evidence at `{binding}`; refusing incomplete-admission wipe; reconcile/delete under exclusive ownership"
+        )));
     }
     let keep = run_meta_dir(run_dir).join("control");
     // Refuse linked mailboxes, including swaps; never follow them during wiping.
@@ -453,22 +461,19 @@ fn wipe_incomplete_run_dir(
             })?;
             if path == keep {
                 // Revalidate against swaps since the outer probe.
-                match std::fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
+                match plain_metadata(&path)? {
+                    Some(meta) if meta.file_type().is_symlink() => {
                         return Err(ServiceError::Invalid(format!(
                             "cancel control directory `{keep}` became a symlink; refusing wipe"
                         )));
                     }
-                    Ok(_) => continue,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(ServiceError::Io(error)),
+                    Some(_) | None => continue,
                 }
             }
             // Vanished entries are races; other inspection failures must surface.
-            let is_real_dir = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata.is_dir(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(ServiceError::Io(error)),
+            let is_real_dir = match plain_metadata(&path)? {
+                Some(metadata) => metadata.is_dir(),
+                None => continue,
             };
             if is_real_dir && keep.starts_with(&path) {
                 wipe_except(&path, keep)?;
@@ -484,11 +489,7 @@ fn wipe_incomplete_run_dir(
     wipe_except(run_dir, &keep)?;
     // Remove only empty directories; concurrent mailbox publication survives.
     // No-follow probing must not mistake a linked mailbox for absence.
-    let keep_missing = match std::fs::symlink_metadata(&keep) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Ok(_) => false,
-        Err(error) => return Err(ServiceError::Io(error)),
-    };
+    let keep_missing = plain_metadata(&keep)?.is_none();
     let mut cleanup_failures = Vec::new();
     if keep_missing {
         // Cleanup failure leaves an adoptable directory; warn without losing
@@ -497,12 +498,8 @@ fn wipe_incomplete_run_dir(
         // state; cleanup, result, and settlement semantics are unchanged.
         // `NotFound` means already gone: not a failure, no diagnostic.
         let meta = run_meta_dir(run_dir);
-        if let Some(cause) = try_remove_empty_dir(&meta, true, run_dir) {
-            cleanup_failures.push(cause);
-        }
-        if let Some(cause) = try_remove_empty_dir(run_dir, false, run_dir) {
-            cleanup_failures.push(cause);
-        }
+        cleanup_failures.extend(try_remove_empty_dir(&meta, true, run_dir));
+        cleanup_failures.extend(try_remove_empty_dir(run_dir, false, run_dir));
     }
     Ok(cleanup_failures)
 }
@@ -521,19 +518,24 @@ pub(crate) fn cleanup_remove_cause(
     if kind == std::io::ErrorKind::NotFound {
         return None;
     }
-    if is_meta {
-        match kind {
-            std::io::ErrorKind::DirectoryNotEmpty => Some(AdmissionMetaCleanupNotEmpty),
-            std::io::ErrorKind::PermissionDenied => Some(AdmissionMetaCleanupDenied),
-            _ => Some(AdmissionMetaCleanupFailed),
-        }
+    let (not_empty, denied, failed) = if is_meta {
+        (
+            AdmissionMetaCleanupNotEmpty,
+            AdmissionMetaCleanupDenied,
+            AdmissionMetaCleanupFailed,
+        )
     } else {
-        match kind {
-            std::io::ErrorKind::DirectoryNotEmpty => Some(AdmissionRunCleanupNotEmpty),
-            std::io::ErrorKind::PermissionDenied => Some(AdmissionRunCleanupDenied),
-            _ => Some(AdmissionRunCleanupFailed),
-        }
-    }
+        (
+            AdmissionRunCleanupNotEmpty,
+            AdmissionRunCleanupDenied,
+            AdmissionRunCleanupFailed,
+        )
+    };
+    Some(match kind {
+        std::io::ErrorKind::DirectoryNotEmpty => not_empty,
+        std::io::ErrorKind::PermissionDenied => denied,
+        _ => failed,
+    })
 }
 
 fn cleanup_remove_diagnostic_code(cause: api::RunDiagnosticCause) -> &'static str {
@@ -652,16 +654,20 @@ impl AdoptSnapshot {
             }
         }
         Self {
-            adopted: false,
-            events: Vec::new(),
-            state: None,
             cleanup,
+            ..Self::empty()
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
+}
+
+/// Incomplete preparation is wiped under admission ownership, preserving the
+/// cancel mailbox; the cleaned snapshot carries that wipe evidence.
+fn wiped_snapshot(run_dir: &Utf8Path) -> Result<AdoptSnapshot, ServiceError> {
+    Ok(AdoptSnapshot::cleaned(wipe_incomplete_run_dir(run_dir)?))
 }
 
 /// Adopt only the reserved identity with its own run_queued after all run_forked
@@ -671,57 +677,39 @@ pub(crate) fn try_adopt_run_dir_with_snapshot(
     run_dir: &Utf8Path,
     run_id: &str,
 ) -> Result<AdoptSnapshot, ServiceError> {
-    use crate::summaries::{read_events_from_meta, run_meta_dir};
+    use crate::summaries::read_events_from_meta;
     // Single attempt (E03): every caller holds the per-run admission lock,
     // which serializes prepare/wipe/adopt for one run id, so no concurrent
     // admission can complete a journal while this probe runs.
-    match std::fs::symlink_metadata(run_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AdoptSnapshot::empty());
-        }
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(ServiceError::Invalid(
-                "run directory is not a plain directory; refusing adoption".into(),
-            ));
-        }
-        Ok(_) => {}
-        Err(error) => return Err(ServiceError::Io(error)),
+    if !plain_directory_exists(run_dir, || {
+        "run directory is not a plain directory; refusing adoption".into()
+    })? {
+        return Ok(AdoptSnapshot::empty());
     }
     let metadata_dir = run_meta_dir(run_dir);
-    match std::fs::symlink_metadata(&metadata_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // Incomplete preparation: preserve the cancel mailbox.
-            let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
-            return Ok(AdoptSnapshot::cleaned(cleanup_failures));
-        }
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(ServiceError::Invalid(
-                "run metadata is not a plain directory; refusing adoption".into(),
-            ));
-        }
-        Ok(_) => {}
-        Err(error) => return Err(ServiceError::Io(error)),
+    if !plain_directory_exists(&metadata_dir, || {
+        "run metadata is not a plain directory; refusing adoption".into()
+    })? {
+        // Incomplete preparation: preserve the cancel mailbox.
+        return wiped_snapshot(run_dir);
     }
     let journal_path = metadata_dir.join("journal.jsonl");
     // No-follow metadata suffices under admission ownership.
-    match std::fs::symlink_metadata(&journal_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    match plain_metadata(&journal_path)? {
+        None => {
             // Incomplete preparation: preserve the cancel mailbox.
-            let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
-            return Ok(AdoptSnapshot::cleaned(cleanup_failures));
+            return wiped_snapshot(run_dir);
         }
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Some(meta) if meta.file_type().is_symlink() => {
             return Err(ServiceError::Invalid(format!(
                 "run journal `{journal_path}` is a symlink; refusing adoption"
             )));
         }
-        Ok(metadata) if metadata.len() == 0 => {
+        Some(metadata) if metadata.len() == 0 => {
             // Empty preparation: preserve the cancel mailbox.
-            let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
-            return Ok(AdoptSnapshot::cleaned(cleanup_failures));
+            return wiped_snapshot(run_dir);
         }
-        Ok(_) => {}
-        Err(error) => return Err(ServiceError::Io(error)),
+        Some(_) => {}
     }
     let admission_pending = fork_admission_pending(run_dir)?;
     if admission_pending {
@@ -729,22 +717,14 @@ pub(crate) fn try_adopt_run_dir_with_snapshot(
         // `run_queued`. A marker with no package is therefore incomplete;
         // clean it without resolving journal limits from missing state.
         let package_dir = crate::run_package::package_dir(run_dir);
-        match std::fs::symlink_metadata(&package_dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
-                return Ok(AdoptSnapshot::cleaned(cleanup_failures));
-            }
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                return Err(ServiceError::Invalid(
-                    "fork generator package is not a plain directory; refusing adoption".into(),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) => return Err(ServiceError::Io(error)),
+        if !plain_directory_exists(&package_dir, || {
+            "fork generator package is not a plain directory; refusing adoption".into()
+        })? {
+            return wiped_snapshot(run_dir);
         }
     }
     // Reuse one read for folding and admission identity.
-    let events = read_events_from_meta(&run_meta_dir(run_dir))?;
+    let events = read_events_from_meta(&metadata_dir)?;
     let state = if admission_pending {
         RunState::fold_admission_values(&events)
     } else {
@@ -820,25 +800,22 @@ pub(crate) fn check_run_admission(
                 .and_then(|fork| fork.get("binding"))
                 .and_then(|binding| binding.get("reset_candidate_sha256"))
                 .is_some();
-            let mut state_patched = false;
-            let mut overlay_seen = false;
+            let expected = if reset_bound {
+                "child_reset_overlay"
+            } else {
+                "state_patched"
+            };
+            let mut seen = false;
             for event in events
                 .iter()
                 .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq > fork_seq))
             {
-                match event["t"].as_str() {
-                    Some("state_patched") if !reset_bound && !state_patched && !overlay_seen => {
-                        state_patched = true;
-                    }
-                    Some("child_reset_overlay") if reset_bound && !overlay_seen => {
-                        overlay_seen = true;
-                    }
-                    _ => {
-                        return Err(ServiceError::Invalid(format!(
-                            "incomplete fork `{run_id}` has unexpected post-marker history; refusing cleanup"
-                        )));
-                    }
+                if seen || event["t"].as_str() != Some(expected) {
+                    return Err(ServiceError::Invalid(format!(
+                        "incomplete fork `{run_id}` has unexpected post-marker history; refusing cleanup"
+                    )));
                 }
+                seen = true;
             }
         }
         // Under admission ownership, non-admission writers cannot change this verdict.
@@ -966,8 +943,7 @@ pub fn app_registry(runtime: Arc<llm::LlmRuntime>) -> engine::StepRegistry {
 pub fn resolve_operational_limits(
     providers_path: Option<&Utf8Path>,
 ) -> Result<policy::OperationalLimits, ServiceError> {
-    llm::LlmRouter::resolve_operational_limits(providers_path)
-        .map_err(|error| ServiceError::Invalid(error.to_string()))
+    llm::LlmRouter::resolve_operational_limits(providers_path).map_err(ServiceError::invalid)
 }
 
 /// Resolves the standalone subscription OIDC inputs for `qcg auth`. Missing
@@ -976,8 +952,7 @@ pub fn resolve_operational_limits(
 pub fn subscription_auth_config(
     providers_path: Option<&Utf8Path>,
 ) -> Result<policy::SubscriptionAuthConfig, ServiceError> {
-    llm::LlmRouter::subscription_auth_config(providers_path)
-        .map_err(|error| ServiceError::Invalid(error.to_string()))
+    llm::LlmRouter::subscription_auth_config(providers_path).map_err(ServiceError::invalid)
 }
 
 /// Loads the authoritative provider registry (or built-ins when none is
@@ -997,7 +972,7 @@ pub fn load_llm_runtime_with_container_timeouts(
     let mut runtime = match llm::LlmRouter::load_optional(providers_path) {
         Ok(Some(router)) => router.into_runtime(),
         Ok(None) => llm::LlmRuntime::builtins(),
-        Err(error) => return Err(ServiceError::Invalid(error.to_string())),
+        Err(error) => return Err(ServiceError::invalid(error)),
     };
     runtime.mcp = runtime.mcp.with_container_timeouts(timeouts);
     Ok(Arc::new(runtime))
