@@ -790,18 +790,10 @@ async fn populated_bucket_replacement_found_across_filters() {
     for &(name, old_generator, guard_started_at, replacement_started_at, warm, expected) in
         since_cases
     {
-        let (root, _guard, reader) = warm_runs(
+        let (root, _guard, reader) = warm_since_bucket(
             &format!("run-page-since-{old_generator}"),
-            &[
-                (
-                    "old",
-                    "2026-01-01T00:00:00Z",
-                    old_generator,
-                    Some("success"),
-                ),
-                ("guard", guard_started_at, "B", Some("success")),
-            ],
-            since_page(None),
+            old_generator,
+            guard_started_at,
             warm,
         )
         .await;
@@ -817,83 +809,66 @@ async fn populated_bucket_replacement_found_across_filters() {
 }
 
 #[tokio::test]
-async fn skipped_validation_rescan_drops_completeness_for_since_filtered_page() {
-    let (root, _guard, reader) = warm_since_bucket(
-        "run-page-skipped-validation-rescan",
-        "B",
-        "2026-01-03T00:00:00Z",
-        &["guard", "old"],
-    )
-    .await;
-    // Replace `old` out of band with a newer `B` journal above the since
-    // bound. Same run ID and generator, so the stale fact still names `B`
-    // with the old started_at; only the stamp moved.
-    replace_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
-    // Hold an unrelated membership writer across the rescan. The writers
-    // counter alone orders the overlap on this thread: no sleeps, no
-    // channels. Stamp validation is skipped, so the pass must drop
-    // completeness instead of leaving the stale `B` bucket authoritative;
-    // the admitted writer retains only its own `other`-generator fact.
-    let mut writer = reader.inner.read_store.membership_write();
-    write_run(&root, "c", "2026-01-05T00:00:00Z", "other", Some("success"));
-    reader.refresh_shared_runs().await.unwrap();
-    writer.admitted(&root.join("c"));
-    drop(writer);
-    // The stale bucket would serve only `guard` here (`old` still sorts
-    // below the bound on its stale fact). The census after the invalidated
-    // rescan finds the replacement first.
-    let response = reader
-        .list_run_page(since_page(Some(since_bound())))
-        .await
-        .unwrap();
-    assert_eq!(item_ids(&response), ["old", "guard"]);
-    assert_eq!(response.next_cursor, None);
-}
-
-#[tokio::test]
-async fn rescan_snapshot_drop_covers_writer_released_mid_pass() {
-    // Boundary (A): the snapshot observes active writers and drops the
-    // complete index under the same lock, so a writer admitted and dropped
-    // between the old gate and its separate invalidating lock can no longer
-    // leave completeness stale. The hook drops the held writer after the
-    // snapshot decision but before the fenced completion.
-    let (root, _guard, reader) = warm_since_bucket(
-        "run-page-rescan-mid-pass-release",
-        "B",
-        "2026-01-03T00:00:00Z",
-        &["guard", "old"],
-    )
-    .await;
-    // Same out-of-band replacement as the held-writer test: only the stamp
-    // moved, so stale facts still sort `old` below the since bound.
-    replace_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
-    write_run(&root, "c", "2026-01-05T00:00:00Z", "other", Some("success"));
-    let writer = reader.inner.read_store.membership_write();
-    let hook_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(writer)));
-    let hook_root = root.clone();
-    reader
-        .inner
-        .read_store
-        .set_rescan_race_hook(Some(crate::read_store::RescanRaceHook::new(move || {
-            let mut slot = hook_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(mut writer) = slot.take() {
-                writer.admitted(&hook_root.join("c"));
-            }
-        })));
-    reader.refresh_shared_runs().await.unwrap();
-    reader.inner.read_store.set_rescan_race_hook(None);
-    assert!(
-        !reader.inner.read_store.has_any_complete_index(),
-        "snapshot drop under one lock must survive the mid-pass release"
-    );
-    let response = reader
-        .list_run_page(since_page(Some(since_bound())))
-        .await
-        .unwrap();
-    assert_eq!(item_ids(&response), ["old", "guard"]);
-    assert_eq!(response.next_cursor, None);
+async fn rescan_drops_completeness_for_a_writer_active_at_its_snapshot() {
+    // The snapshot observes active writers and drops the complete index under
+    // the same lock, so a writer admitted and dropped between the old gate and
+    // its separate invalidating lock can no longer leave completeness stale.
+    // Run once with the writer still held at completion and once with it
+    // released mid-pass by the race hook.
+    for mid_pass in [false, true] {
+        let (root, _guard, reader) = warm_since_bucket(
+            "run-page-rescan-writer",
+            "B",
+            "2026-01-03T00:00:00Z",
+            &["guard", "old"],
+        )
+        .await;
+        // Replace `old` out of band with a newer `B` journal above the since
+        // bound. Same run ID and generator, so the stale fact still names `B`
+        // with the old started_at; only the stamp moved.
+        replace_run(&root, "old", "2026-01-04T00:00:00Z", "B", Some("success"));
+        // Hold an unrelated membership writer across the rescan. The writers
+        // counter alone orders the overlap on this thread: no sleeps, no
+        // channels. Stamp validation is skipped, so the pass must drop
+        // completeness instead of leaving the stale `B` bucket authoritative;
+        // the admitted writer retains only its own `other`-generator fact.
+        let mut writer = reader.inner.read_store.membership_write();
+        write_run(&root, "c", "2026-01-05T00:00:00Z", "other", Some("success"));
+        if mid_pass {
+            // The hook drops the held writer after the snapshot decision but
+            // before the fenced completion.
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(writer)));
+            let hook_root = root.clone();
+            reader.inner.read_store.set_rescan_race_hook(Some(
+                crate::read_store::RescanRaceHook::new(move || {
+                    let mut slot = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(mut writer) = slot.take() {
+                        writer.admitted(&hook_root.join("c"));
+                    }
+                }),
+            ));
+            reader.refresh_shared_runs().await.unwrap();
+            reader.inner.read_store.set_rescan_race_hook(None);
+            assert!(
+                !reader.inner.read_store.has_any_complete_index(),
+                "snapshot drop under one lock must survive the mid-pass release"
+            );
+        } else {
+            reader.refresh_shared_runs().await.unwrap();
+            writer.admitted(&root.join("c"));
+        }
+        // The stale bucket would serve only `guard` here (`old` still sorts
+        // below the bound on its stale fact). The census after the invalidated
+        // rescan finds the replacement first.
+        let response = reader
+            .list_run_page(since_page(Some(since_bound())))
+            .await
+            .unwrap();
+        assert_eq!(item_ids(&response), ["old", "guard"]);
+        assert_eq!(response.next_cursor, None);
+    }
 }
 
 #[tokio::test]
@@ -930,66 +905,6 @@ async fn rescan_completion_fences_writer_admitted_in_stats_window() {
     // Nothing moved, so the next census serves the same rows; completeness
     // was rebuilt by that census rather than retained unvalidated.
     assert_eq!(ids(&reader, since_page(None)).await, ["guard", "old"]);
-}
-
-#[tokio::test]
-async fn shared_absent_generator_returns_empty_without_journal_reads() {
-    let (root, _guard) = temp_root("run-page-absent-generator");
-    write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", Some("success"));
-    write_run(&root, "b", "2026-01-02T00:00:00Z", "demo", Some("success"));
-    let reader = service(&root);
-    let store = &reader.inner.read_store;
-    assert_eq!(ids(&reader, page(10)).await, ["a", "b"]);
-    let missing = || generator_page("nobody", 10);
-    for _ in 0..2 {
-        let (reads, bytes, applied) = (
-            store.list_reads.load(Ordering::Relaxed),
-            store.bytes_read.load(Ordering::Relaxed),
-            store.applied.load(Ordering::Relaxed),
-        );
-        let response = reader.list_run_page(missing()).await.unwrap();
-        assert!(response.items.is_empty());
-        assert!(response.next_cursor.is_none());
-        // An unchanged store concludes empty from metadata stats and map
-        // filtering only: no journal is read or folded.
-        assert_eq!(store.list_reads.load(Ordering::Relaxed), reads);
-        assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
-        assert_eq!(store.applied.load(Ordering::Relaxed), applied);
-    }
-}
-
-#[tokio::test]
-async fn budget_dropped_new_generator_first_finds_replaced_journal() {
-    let (root, _guard) = temp_root("run-page-budget-new-generator-first");
-    for index in 0..6 {
-        write_run(
-            &root,
-            &format!("r{index}"),
-            &format!("2026-01-{:02}T00:00:00Z", index + 1),
-            "demo",
-            Some("success"),
-        );
-    }
-    // Same tight budget as the secondary-overflow test: global order warm,
-    // generator order dropped, so filtered queries scan global facts.
-    let reader = service_with(&root, RunStoreMode::SharedFilesystem, deployment(16 * 1024));
-    assert_eq!(ids(&reader, page(10)).await.len(), 6);
-    assert!(
-        !reader.inner.read_store.has_generator_order(),
-        "secondary order must be dropped for this scenario"
-    );
-    // Replace r0 at the same ID with a never-censused generator, membership
-    // unchanged; query it FIRST. The global scan sees only the stale fact,
-    // so the empty first page must route to the stamp-checking census.
-    replace_run(
-        &root,
-        "r0",
-        "2026-01-07T00:00:00Z",
-        "newgen",
-        Some("success"),
-    );
-    let newgen = generator_page("newgen", 10);
-    assert_eq!(ids(&reader, newgen).await, ["r0"]);
 }
 
 #[tokio::test]
@@ -1375,30 +1290,27 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
     // without further enumeration, and generator-filtered results stay
     // correct by scanning the warm global order.
     let since = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
-    let queries = [
-        page(10),
-        RunPage {
-            state: Some(RunStatus::Succeeded),
-            ..page(10)
-        },
-        RunPage {
-            since: Some(since),
-            ..page(10)
-        },
-        generator_page("demo", 10),
-        generator_page("absent", 10),
+    // Query, expected rows, expected census enumerations.
+    let state = |state| RunPage {
+        state: Some(state),
+        ..page(10)
+    };
+    let after = |since| RunPage {
+        since: Some(since),
+        ..page(10)
+    };
+    let queries: [(RunPage, usize, u64); 5] = [
+        (page(10), 6, 0),
+        (state(RunStatus::Succeeded), 6, 0),
+        (after(since), 6, 0),
+        (generator_page("demo", 10), 2, 0),
+        (generator_page("absent", 10), 0, 6),
     ];
-    for query in queries {
+    for (query, want, want_enumerated) in queries {
         let generator_filtered = query.generator_id.is_some();
         let demo_filtered = query.generator_id.as_deref() == Some("demo");
         let before_keys = store.filtered_keys_scanned.load(Ordering::Relaxed);
-        let want = match query.generator_id.as_deref() {
-            Some("demo") => 2,
-            Some("absent") => 0,
-            _ => 6,
-        };
         let before = store.enumerated.load(Ordering::Relaxed);
-        let absent_filtered = query.generator_id.as_deref() == Some("absent");
         let items = service.list_run_page(query).await.unwrap().items;
         assert_eq!(items.len(), want);
         if demo_filtered {
@@ -1411,7 +1323,6 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
         // filter with no matches, which routes to the census once so a
         // same-ID replacement hiding behind stale facts is stamp-checked
         // before the page concludes empty.
-        let want_enumerated = if absent_filtered { 6 } else { 0 };
         assert_eq!(
             store.enumerated.load(Ordering::Relaxed) - before,
             want_enumerated,
@@ -1474,6 +1385,22 @@ async fn shared_secondary_budget_overflow_keeps_global_order_warm() {
         "continuation resumes after the prior match without replaying earlier keys"
     );
     assert_eq!(store.enumerated.load(Ordering::Relaxed), before_enumerated);
+
+    // Replace r0 at the same ID with a never-censused generator, membership
+    // unchanged; query it FIRST. The global scan sees only the stale fact,
+    // so the empty first page must route to the stamp-checking census.
+    replace_run(
+        &root,
+        "r0",
+        "2026-01-07T00:00:00Z",
+        "newgen",
+        Some("success"),
+    );
+    let newgen = RunPage {
+        generator_id: Some("newgen".into()),
+        ..page(10)
+    };
+    assert_eq!(ids(&service, newgen).await, ["r0"]);
 
     // A matching limit+1 lookahead must be read freshly, not served from cache.
     corrupt(&root, "r4");
@@ -1727,6 +1654,23 @@ async fn shared_filtered_pages_reuse_generation_checked_membership() {
             );
         }
         assert_eq!(store.enumerated.load(Ordering::Relaxed), enumerated);
+    }
+
+    // An absent generator concludes empty from metadata stats and map
+    // filtering only: no journal is read or folded.
+    let missing = || generator_page("nobody", 10);
+    for _ in 0..2 {
+        let (reads, bytes, applied) = (
+            store.list_reads.load(Ordering::Relaxed),
+            store.bytes_read.load(Ordering::Relaxed),
+            store.applied.load(Ordering::Relaxed),
+        );
+        let response = reader.list_run_page(missing()).await.unwrap();
+        assert!(response.items.is_empty());
+        assert!(response.next_cursor.is_none());
+        assert_eq!(store.list_reads.load(Ordering::Relaxed), reads);
+        assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
+        assert_eq!(store.applied.load(Ordering::Relaxed), applied);
     }
 
     // The generator-filtered lookahead is freshly validated, not a cached answer.
