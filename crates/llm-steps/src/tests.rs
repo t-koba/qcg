@@ -81,37 +81,23 @@ fn delegated_agent_tool(
 #[test]
 fn retry_budgets_are_required_and_nonzero_for_fill_and_choose() {
     let node = agent_node();
-    let missing = validate_retry_budget(&node, &LlmParams::default())
-        .expect_err("missing retry bounds must fail");
-    assert!(missing.to_string().contains("max_iterations"), "{missing}");
-
-    let zero_iterations = LlmParams {
-        max_iterations: Some(0),
-        max_tokens_total: Some(1),
+    let bounded = |max_iterations, max_tokens_total| LlmParams {
+        max_iterations: Some(max_iterations),
+        max_tokens_total: Some(max_tokens_total),
         ..LlmParams::default()
     };
-    let error =
-        validate_retry_budget(&node, &zero_iterations).expect_err("zero retry count must fail");
-    assert!(error.to_string().contains("max_iterations"), "{error}");
+    for (params, expected) in [
+        (LlmParams::default(), "max_iterations"),
+        (bounded(0, 1), "max_iterations"),
+        (bounded(1, 0), "max_tokens_total"),
+    ] {
+        let error = validate_retry_budget(&node, &params)
+            .expect_err("missing or zero retry bounds must fail");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 
-    let zero_tokens = LlmParams {
-        max_iterations: Some(1),
-        max_tokens_total: Some(0),
-        ..LlmParams::default()
-    };
-    let error =
-        validate_retry_budget(&node, &zero_tokens).expect_err("zero retry token budget must fail");
-    assert!(error.to_string().contains("max_tokens_total"), "{error}");
-
-    validate_retry_budget(
-        &node,
-        &LlmParams {
-            max_iterations: Some(1_000_000),
-            max_tokens_total: Some(u64::MAX),
-            ..LlmParams::default()
-        },
-    )
-    .expect("large retry bounds should be accepted without hard ceilings");
+    validate_retry_budget(&node, &bounded(1_000_000, u64::MAX))
+        .expect("large retry bounds should be accepted without hard ceilings");
 }
 
 fn search_runtime(
@@ -222,6 +208,23 @@ fn validate_generate_node(contract: &Contract, registry: &StepRegistry) -> Resul
     executor.validate(&node, contract)
 }
 
+/// Asserts a failed operation reports `expected` (when given) and never echoes
+/// any of the labelled untrusted values, returning the rendered error.
+fn assert_error_hides<T: std::fmt::Debug, E: std::fmt::Display>(
+    result: Result<T, E>,
+    expected: Option<&str>,
+    hidden: &[(&str, &str)],
+) -> String {
+    let error = result.expect_err("the operation must fail").to_string();
+    if let Some(expected) = expected {
+        assert!(error.contains(expected), "{error}");
+    }
+    for (label, value) in hidden {
+        assert!(!error.contains(value), "{label} leaked: {error}");
+    }
+    error
+}
+
 #[test]
 fn response_schema_is_limited_to_structured_steps_and_compiled_during_validation() {
     let root = TempRoot::new("llm-response-schema-scope");
@@ -230,31 +233,22 @@ fn response_schema_is_limited_to_structured_steps_and_compiled_during_validation
         .expect("schema should be written");
     let registry = step_registry(LlmRuntime::builtins());
 
-    for (kind, params) in [
-        (
-            "llm.generate",
-            json!({ "prompt": "prompt.j2", "schema": "schema.json" }),
-        ),
+    for (kind, extra) in [
+        ("llm.generate", json!({})),
         (
             "llm.choose",
-            json!({
-                "prompt": "prompt.j2",
-                "schema": "schema.json",
-                "options": ["yes"],
-                "max_iterations": 1,
-                "max_tokens_total": 128
-            }),
+            json!({ "options": ["yes"], "max_iterations": 1, "max_tokens_total": 128 }),
         ),
         (
             "llm.repair",
-            json!({
-                "prompt": "prompt.j2",
-                "schema": "schema.json",
-                "source": "source.txt",
-                "target": "target.txt"
-            }),
+            json!({ "source": "source.txt", "target": "target.txt" }),
         ),
     ] {
+        let mut params = json!({ "prompt": "prompt.j2", "schema": "schema.json" });
+        params
+            .as_object_mut()
+            .expect("params object")
+            .extend(extra.as_object().expect("extra object").clone());
         let mut node = contract.manifest.flow[0].clone();
         node.kind = StepType::literal(kind);
         node.params = serde_json::from_value(params).expect("step params should parse");
@@ -794,98 +788,79 @@ fn agent_tool_errors_do_not_echo_untrusted_input_or_schema_paths() {
         input_schema: None,
     };
     let sentinel_field = "SENTINEL_UNTRUSTED_ARGUMENT_FIELD";
-    let error = crate::agent_tools::validate_agent_tool_args(
-        &node,
-        &tool,
-        &json!({
-            "question": "city?",
-            "SENTINEL_UNTRUSTED_ARGUMENT_FIELD": "value"
-        }),
-        None,
-        &policy::OperationalLimits::default(),
-    )
-    .expect_err("unexpected tool argument must fail schema validation")
-    .to_string();
-    assert!(error.contains("schema validation"), "{error}");
-    assert!(
-        !error.contains(sentinel_field),
-        "tool input leaked: {error}"
+    assert_error_hides(
+        crate::agent_tools::validate_agent_tool_args(
+            &node,
+            &tool,
+            &json!({
+                "question": "city?",
+                "SENTINEL_UNTRUSTED_ARGUMENT_FIELD": "value"
+            }),
+            None,
+            &policy::OperationalLimits::default(),
+        ),
+        Some("schema validation"),
+        &[("tool input", sentinel_field)],
     );
 
     let sentinel_form_field = "SENTINEL_UNTRUSTED_FORM_FIELD";
-    let error = crate::agent_tools::dynamic_form_fields(
-        &node.id,
-        &json!({
-            "fields": [{
-                "id": "safe",
-                "type": "string",
-                "SENTINEL_UNTRUSTED_FORM_FIELD": "value"
-            }]
-        }),
-    )
-    .expect_err("unknown dynamic form field must fail")
-    .to_string();
-    assert!(error.contains("agent form fields are invalid"), "{error}");
-    assert!(
-        !error.contains(sentinel_form_field),
-        "form input leaked: {error}"
+    assert_error_hides(
+        crate::agent_tools::dynamic_form_fields(
+            &node.id,
+            &json!({
+                "fields": [{
+                    "id": "safe",
+                    "type": "string",
+                    "SENTINEL_UNTRUSTED_FORM_FIELD": "value"
+                }]
+            }),
+        ),
+        Some("agent form fields are invalid"),
+        &[("form input", sentinel_form_field)],
     );
 
     let root = TempRoot::new("qcg-agent-output-schema");
     let contract = contract_with_llm_generate(root.as_std_path(), "local");
     let sentinel_path = "SENTINEL_SCHEMA_PATH_SECRET";
-    let error = crate::agent_tools::load_agent_output_schema(
-        &contract,
-        "agent",
-        "assistant",
-        sentinel_path,
-    )
-    .expect_err("missing output schema must fail")
-    .to_string();
-    assert!(error.contains("path is invalid or unavailable"), "{error}");
-    assert!(
-        !error.contains(sentinel_path),
-        "schema path leaked: {error}"
-    );
     let root_display = root.as_std_path().display().to_string();
-    assert!(
-        !error.contains(&root_display),
-        "package root leaked: {error}"
+    assert_error_hides(
+        crate::agent_tools::load_agent_output_schema(
+            &contract,
+            "agent",
+            "assistant",
+            sentinel_path,
+        ),
+        Some("path is invalid or unavailable"),
+        &[
+            ("schema path", sentinel_path),
+            ("package root", &root_display),
+        ],
     );
-    let prompt_error = crate::prompting::resolve_prompt_path(&contract, &node, sentinel_path)
-        .expect_err("missing prompt must fail")
-        .to_string();
-    assert!(
-        !prompt_error.contains(sentinel_path),
-        "prompt path leaked: {prompt_error}"
+    assert_error_hides(
+        crate::prompting::resolve_prompt_path(&contract, &node, sentinel_path),
+        None,
+        &[
+            ("prompt path", sentinel_path),
+            ("package root", &root_display),
+        ],
     );
-    let schema_error = crate::prompting::load_response_schema(&contract, &node, sentinel_path)
-        .expect_err("missing response schema must fail")
-        .to_string();
-    assert!(
-        !schema_error.contains(sentinel_path),
-        "schema path leaked: {schema_error}"
-    );
-    assert!(
-        !prompt_error.contains(&root_display),
-        "package root leaked: {prompt_error}"
-    );
-    assert!(
-        !schema_error.contains(&root_display),
-        "package root leaked: {schema_error}"
+    assert_error_hides(
+        crate::prompting::load_response_schema(&contract, &node, sentinel_path),
+        None,
+        &[
+            ("schema path", sentinel_path),
+            ("package root", &root_display),
+        ],
     );
     std::fs::write(
         root.join("bad-schema.json"),
         r#"{"type":"string","pattern":"SENTINEL_INVALID_PATTERN["}"#,
     )
     .expect("bad schema fixture should be written");
-    let bad_schema_error =
-        crate::prompting::load_response_schema(&contract, &node, "bad-schema.json")
-            .expect_err("invalid schema must fail")
-            .to_string();
-    assert!(
-        !bad_schema_error.contains("SENTINEL_INVALID_PATTERN"),
-        "schema detail leaked: {bad_schema_error}"
+    assert_error_hides(
+        crate::prompting::load_response_schema(&contract, &node, "bad-schema.json"),
+        None,
+        &[("schema detail", "SENTINEL_INVALID_PATTERN")],
     );
 }
 
@@ -898,11 +873,11 @@ fn media_input_validation_does_not_echo_configured_paths() {
         media_type: "text/plain".into(),
         detail: None,
     };
-    let error = crate::request::validate_media_input(&agent_node(), &media)
-        .expect_err("non-image MIME type must fail")
-        .to_string();
-    assert!(error.contains("MIME type"), "{error}");
-    assert!(!error.contains(sentinel_path), "media path leaked: {error}");
+    assert_error_hides(
+        crate::request::validate_media_input(&agent_node(), &media),
+        Some("MIME type"),
+        &[("media path", sentinel_path)],
+    );
 }
 
 #[test]
@@ -912,16 +887,16 @@ fn reasoning_effort_template_errors_do_not_echo_template_source() {
     llm.reasoning_effort = Some(contract::ReasoningEffortSpec::Template(format!(
         "{{{{ {sentinel}"
     )));
-    let error = crate::validation::validate_effort_templates(
-        &agent_node(),
-        &llm,
-        &contract::LlmRequestPolicy::default(),
-        None,
-    )
-    .expect_err("malformed effort template must fail")
-    .to_string();
-    assert!(error.contains("reasoning_effort"), "{error}");
-    assert!(!error.contains(sentinel), "template leaked: {error}");
+    assert_error_hides(
+        crate::validation::validate_effort_templates(
+            &agent_node(),
+            &llm,
+            &contract::LlmRequestPolicy::default(),
+            None,
+        ),
+        Some("reasoning_effort"),
+        &[("template", sentinel)],
+    );
 }
 
 #[test]
@@ -936,21 +911,20 @@ fn agent_http_tool_validation_does_not_echo_untrusted_host_urls() {
         methods: vec!["GET".into()],
         hosts: vec![host.into()],
     };
-    let error = crate::agent_tools::validate_agent_tool(
-        &agent_node(),
-        &contract,
-        &LlmRuntime::builtins(),
-        &tool,
-    )
-    .expect_err("undeclared HTTP host must be rejected")
-    .to_string();
-    assert!(error.contains("host is not allowed"), "{error}");
-    assert!(!error.contains("SENTINEL_USER"), "host URL leaked: {error}");
-    assert!(
-        !error.contains("SENTINEL_TOKEN"),
-        "host secret leaked: {error}"
+    assert_error_hides(
+        crate::agent_tools::validate_agent_tool(
+            &agent_node(),
+            &contract,
+            &LlmRuntime::builtins(),
+            &tool,
+        ),
+        Some("host is not allowed"),
+        &[
+            ("host URL", "SENTINEL_USER"),
+            ("host secret", "SENTINEL_TOKEN"),
+            ("raw URL", "https://"),
+        ],
     );
-    assert!(!error.contains("https://"), "raw URL leaked: {error}");
 }
 
 #[test]
@@ -1199,23 +1173,26 @@ fn mcp_tool_error_is_recoverable_but_transport_error_is_not() {
 
 #[test]
 fn mcp_input_required_builds_a_private_form_and_rejects_unsupported_requests() {
-    let required = McpInputRequired {
-        input_requests: BTreeMap::from([(
-            "request-1".into(),
-            json!({
-                "method": "elicitation/create",
-                "params": {
-                    "message": "Choose the authoritative source",
-                    "requestedSchema": {
-                        "type": "object",
-                        "properties": {"source": {"type": "string"}},
-                        "required": ["source"]
-                    }
+    fn input_required(request: Value, request_state: Option<&str>) -> McpInputRequired {
+        McpInputRequired {
+            input_requests: BTreeMap::from([("request-1".into(), request)]),
+            request_state: request_state.map(str::to_owned),
+        }
+    }
+    let required = input_required(
+        json!({
+            "method": "elicitation/create",
+            "params": {
+                "message": "Choose the authoritative source",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"source": {"type": "string"}},
+                    "required": ["source"]
                 }
-            }),
-        )]),
-        request_state: Some("opaque-state".into()),
-    };
+            }
+        }),
+        Some("opaque-state"),
+    );
     let first = mcp_elicitation("search", &required).expect("form");
     let second = mcp_elicitation("search", &required).expect("fresh private question");
     assert_ne!(first.question.id, second.question.id);
@@ -1242,47 +1219,35 @@ fn mcp_input_required_builds_a_private_form_and_rejects_unsupported_requests() {
         responses["request-1"],
         json!({"action": "accept", "content": {"source": "official"}})
     );
-    let required = McpInputRequired {
-        input_requests: BTreeMap::from([(
-            "request-1".into(),
-            json!({ "method": "sampling/createMessage" }),
-        )]),
-        request_state: None,
-    };
-    assert!(mcp_elicitation("search", &required).is_err());
+    let sampling = input_required(json!({ "method": "sampling/createMessage" }), None);
+    assert!(mcp_elicitation("search", &sampling).is_err());
 
-    let elicitation = McpInputRequired {
-        input_requests: BTreeMap::from([(
-            "request-1".into(),
-            json!({ "method": "elicitation/create", "params": {} }),
-        )]),
-        request_state: None,
-    };
+    let empty_params = input_required(
+        json!({ "method": "elicitation/create", "params": {} }),
+        None,
+    );
     assert!(
-        mcp_elicitation("search", &elicitation)
+        mcp_elicitation("search", &empty_params)
             .unwrap()
             .responses(&json!({}), "search")
             .is_err()
     );
 
     // Explicit form mode is accepted.
-    let form_mode = McpInputRequired {
-        input_requests: BTreeMap::from([(
-            "request-1".into(),
-            json!({
-                "method": "elicitation/create",
-                "params": {
-                    "mode": "form",
-                    "message": "Provide a value",
-                    "requestedSchema": {
-                        "type": "object",
-                        "properties": { "value": { "type": "string" } }
-                    }
+    let form_mode = input_required(
+        json!({
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "Provide a value",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": { "value": { "type": "string" } }
                 }
-            }),
-        )]),
-        request_state: None,
-    };
+            }
+        }),
+        None,
+    );
     assert!(mcp_elicitation("search", &form_mode).is_ok());
 }
 
@@ -1424,17 +1389,18 @@ fn specialist_failure_codes_preserve_recovery_boundaries() {
         AgentFailureCode::RunBudgetExceeded
     );
 
+    let limits = AgentToolFailureLimits {
+        max_calls: 2,
+        max_iterations: 4,
+        max_tokens_total: 10,
+        max_tool_calls_total: 3,
+    };
     let result = agent_error_result(
         "researcher",
         agent_failure_code(&token),
         &token,
         1,
-        AgentToolFailureLimits {
-            max_calls: 2,
-            max_iterations: 4,
-            max_tokens_total: 10,
-            max_tool_calls_total: 3,
-        },
+        limits,
         true,
     );
     assert_eq!(result["isError"], true);
@@ -1457,12 +1423,7 @@ fn specialist_failure_codes_preserve_recovery_boundaries() {
         AgentFailureCode::ToolCallBudgetExceeded,
         &token,
         1,
-        AgentToolFailureLimits {
-            max_calls: 2,
-            max_iterations: 4,
-            max_tokens_total: 10,
-            max_tool_calls_total: 3,
-        },
+        limits,
         false,
     );
     assert_eq!(exhausted_parent_budget["error"]["retryable"], false);
@@ -1898,36 +1859,16 @@ capabilities = { tool_use = true, json_schema = true, structured_output_with_too
         "required": ["answer"],
         "properties": { "answer": { "type": "string" } }
     });
+    let resolve = |provider, mode| resolve_mode(&runtime, provider, mode, Some(&schema), true);
     assert_eq!(
-        resolve_mode(
-            &runtime,
-            "limited",
-            StructuredOutputMode::Auto,
-            Some(&schema),
-            true,
-        )
-        .expect("auto should choose a supported mode"),
+        resolve("limited", StructuredOutputMode::Auto)
+            .expect("auto should choose a supported mode"),
         StructuredOutputMode::Prompt
     );
-    assert!(
-        resolve_mode(
-            &runtime,
-            "limited",
-            StructuredOutputMode::NativeCompatible,
-            Some(&schema),
-            true,
-        )
-        .is_err()
-    );
+    assert!(resolve("limited", StructuredOutputMode::NativeCompatible).is_err());
     assert_eq!(
-        resolve_mode(
-            &runtime,
-            "combined",
-            StructuredOutputMode::Auto,
-            Some(&schema),
-            true,
-        )
-        .expect("combined provider should keep native structured output"),
+        resolve("combined", StructuredOutputMode::Auto)
+            .expect("combined provider should keep native structured output"),
         StructuredOutputMode::NativeStrict
     );
 }
@@ -2723,14 +2664,7 @@ fn agent_failed_event_emits_typed_exhaustion_counts() {
     let node = agent_node();
     let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let ctx = step_context(&run, &journal, &mut vars, None);
-    let exhausted = StepError::AgentIterationsExhausted {
-        node: "agent".into(),
-        message: "llm.agent reached max_iterations 3".into(),
-        resource: "iterations",
-        used: 4,
-        allowed: 3,
-        validation: None,
-    };
+    let exhausted = iteration_exhaustion(4, 3, None);
     let generic = StepError::failed(
         "agent",
         "boom api_key=hidden-key https://example.invalid/?token=hidden-query",
@@ -2822,15 +2756,20 @@ fn agent_failed_event_emits_typed_exhaustion_counts() {
     }
 }
 
-fn iteration_exhaustion(validation: Option<&str>) -> StepError {
+fn iteration_exhaustion(used: u64, allowed: u64, validation: Option<&str>) -> StepError {
     StepError::AgentIterationsExhausted {
         node: "agent".into(),
-        message: validation.map_or("llm.agent reached max_iterations 3".into(), |error| {
-            format!("llm.agent failed final response validation after 3 iterations: {error}")
-        }),
+        message: validation.map_or(
+            format!("llm.agent reached max_iterations {allowed}"),
+            |error| {
+                format!(
+                    "llm.agent failed final response validation after {allowed} iterations: {error}"
+                )
+            },
+        ),
         resource: "iterations",
-        used: 3,
-        allowed: 3,
+        used,
+        allowed,
         validation: validation.map(str::to_owned),
     }
 }
@@ -2840,7 +2779,7 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
     // Pure max-iteration exhaustion carries resource/used/allowed as typed
     // fields and classifies without the message-substring match kept only
     // for previously persisted untyped failures.
-    let error = iteration_exhaustion(None);
+    let error = iteration_exhaustion(3, 3, None);
     assert_eq!(
         agent_failure_code(&error),
         AgentFailureCode::IterationBudgetExceeded
@@ -2865,7 +2804,7 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
     assert_eq!(agent_failure_code(&untyped), AgentFailureCode::ToolFailed);
     // An invalid final response at the iteration boundary keeps both facts
     // while retaining the existing ValidationFailed classification/action.
-    let error = iteration_exhaustion(Some("bad json"));
+    let error = iteration_exhaustion(3, 3, Some("bad json"));
     match &error {
         StepError::AgentIterationsExhausted {
             resource,
@@ -2971,29 +2910,14 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
         side_effects: false,
         destinations: None,
     }];
+    let charge = |total: &mut usize, cap: usize, counts: &mut BTreeMap<String, usize>| {
+        charge_agent_tool_call("agent", "llm.agent", &tools, "read", total, cap, counts)
+    };
     let mut total_count = 0;
     let mut counts = BTreeMap::new();
-    let call = charge_agent_tool_call(
-        "agent",
-        "llm.agent",
-        &tools,
-        "read",
-        &mut total_count,
-        1,
-        &mut counts,
-    )
-    .expect("at-cap call passes");
+    let call = charge(&mut total_count, 1, &mut counts).expect("at-cap call passes");
     assert_eq!(call, 1, "the first call is numbered one");
-    let error = charge_agent_tool_call(
-        "agent",
-        "llm.agent",
-        &tools,
-        "read",
-        &mut total_count,
-        1,
-        &mut counts,
-    )
-    .expect_err("over-cap call fails");
+    let error = charge(&mut total_count, 1, &mut counts).expect_err("over-cap call fails");
     match &error {
         StepError::LocalResourceExhausted {
             resource,
@@ -3018,27 +2942,10 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
     assert_eq!(counts["read"], 2);
     let mut total_count = 0;
     let mut counts = BTreeMap::new();
-    let call = charge_agent_tool_call(
-        "agent",
-        "llm.agent",
-        &tools,
-        "read",
-        &mut total_count,
-        10,
-        &mut counts,
-    )
-    .expect("per-tool at-cap call passes");
+    let call = charge(&mut total_count, 10, &mut counts).expect("per-tool at-cap call passes");
     assert_eq!(call, 1, "the per-tool counter starts its own numbering");
-    let error = charge_agent_tool_call(
-        "agent",
-        "llm.agent",
-        &tools,
-        "read",
-        &mut total_count,
-        10,
-        &mut counts,
-    )
-    .expect_err("per-tool cap binds before the total cap");
+    let error = charge(&mut total_count, 10, &mut counts)
+        .expect_err("per-tool cap binds before the total cap");
     assert!(matches!(
         error,
         StepError::LocalResourceExhausted {
@@ -3056,16 +2963,8 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
     assert_eq!(counts["read"], 2);
     let mut total_count = usize::MAX;
     let mut counts = BTreeMap::from([("read".into(), usize::MAX)]);
-    let error = charge_agent_tool_call(
-        "agent",
-        "llm.agent",
-        &tools,
-        "read",
-        &mut total_count,
-        1,
-        &mut counts,
-    )
-    .expect_err("saturated counters still exceed the cap");
+    let error = charge(&mut total_count, 1, &mut counts)
+        .expect_err("saturated counters still exceed the cap");
     assert!(matches!(error, StepError::LocalResourceExhausted {
         resource: "tool_calls_total", used, allowed: 1, ..
     } if used == usize::MAX as u64));
