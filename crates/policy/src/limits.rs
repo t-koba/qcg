@@ -524,11 +524,25 @@ impl OperationalLimits {
                 ("output_file_limit_bytes", self.output_file_limit_bytes),
                 ("output_total_limit_bytes", self.output_total_limit_bytes),
                 ("output_artifact_limit", self.output_artifact_limit),
+                ("package_max_entries", self.package_max_entries),
+                (
+                    "package_max_metadata_bytes",
+                    self.package_max_metadata_bytes,
+                ),
             ]
             .into_iter()
             .filter_map(|(name, value)| value.map(|value| (name, value))),
         ) {
             if value == 0 {
+                return Err(format!("{name} must be at least 1"));
+            }
+        }
+        // Byte sizes are `u64`; any value above `usize::MAX` is nonzero.
+        for (name, value) in [
+            ("package_max_bytes", self.package_max_bytes),
+            ("package_max_archive_bytes", self.package_max_archive_bytes),
+        ] {
+            if value == Some(0) {
                 return Err(format!("{name} must be at least 1"));
             }
         }
@@ -1002,6 +1016,10 @@ mod operational_limits_tests {
             "output_file_limit_bytes",
             "output_total_limit_bytes",
             "output_artifact_limit",
+            "package_max_entries",
+            "package_max_bytes",
+            "package_max_metadata_bytes",
+            "package_max_archive_bytes",
         ] {
             let limits: OperationalLimits =
                 serde_json::from_str(&format!(r#"{{"{key}": 0}}"#)).unwrap();
