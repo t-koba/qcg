@@ -335,6 +335,10 @@ anchored_read_lines_limit = 2000 # maximum lines in one anchored-read window
 patch_target_bytes = 8388608  # 8 MiB target file ceiling
 audit_tool_value_bytes = 32768  # 32 KiB general tool-call detail ceiling
 direct_mcp_tool_value_bytes = 65536  # 64 KiB direct mcp.call detail ceiling
+package_max_entries = 1000      # entries in one generator package
+package_max_bytes = 10485760    # expanded bytes in one generator package
+# package_max_metadata_bytes = 8388608 # explicit only; omitted means no cap
+package_max_archive_bytes = 16777216 # compressed install-archive transport
 ```
 
 Every key is optional and the values above are the defaults when the section

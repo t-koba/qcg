@@ -119,6 +119,10 @@
 # patch_target_bytes = 8388608
 # audit_tool_value_bytes = 32768
 # direct_mcp_tool_value_bytes = 65536
+# package_max_entries = 1000      # entries in one generator package
+# package_max_bytes = 10485760    # expanded bytes in one generator package
+# package_max_metadata_bytes = 8388608 # explicit only; omitted means no cap
+# package_max_archive_bytes = 16777216 # compressed install-archive transport
 #
 # `[subscription_auth]` supplies the shipped OIDC inputs used by `qcg auth`
 # (standalone subscription credentials). Deployment registries may override any
