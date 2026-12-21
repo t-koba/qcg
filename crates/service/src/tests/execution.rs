@@ -96,24 +96,6 @@ async fn confirming_run(name: &str) -> (TempGuard, LocalService, String, api::Co
     (runs, service, id, confirm)
 }
 
-/// Hides the pinned package so settlement's verification fails after the
-/// decision was durably accepted. Restoring is the caller's `rename`.
-fn park_package(
-    run_dir: &camino::Utf8Path,
-) -> (
-    Utf8PathBuf,
-    Utf8PathBuf,
-    std::sync::Arc<dyn Fn() + Send + Sync>,
-) {
-    let package = crate::run_package::package_dir(run_dir);
-    let parked = run_dir.join("parked-package");
-    let (fault_package, fault_parked) = (package.clone(), parked.clone());
-    let hook = std::sync::Arc::new(move || {
-        std::fs::rename(&fault_package, &fault_parked).unwrap();
-    });
-    (package, parked, hook)
-}
-
 /// Accepts a denial while the pinned package is hidden, then restores it.
 /// Returns the settlement result.
 #[cfg(unix)]
@@ -123,7 +105,12 @@ async fn deny_with_parked_package(
     confirm_id: &str,
 ) -> Result<(), api::ApiError> {
     let run_dir = service.run_dir_for(id).await.expect("run directory");
-    let (package, parked, hook) = park_package(&run_dir);
+    let package = crate::run_package::package_dir(&run_dir);
+    let parked = run_dir.join("parked-package");
+    let (fault_package, fault_parked) = (package.clone(), parked.clone());
+    let hook = std::sync::Arc::new(move || {
+        std::fs::rename(&fault_package, &fault_parked).unwrap();
+    });
     let result = crate::denial_settlement_test_hooks::BEFORE_SETTLE
         .scope(
             Some(hook),
@@ -1000,19 +987,9 @@ command_timeout_seconds = 300"#,
             .expect("prioritized run should start")
     };
     let running = start_prioritized(&service, 0).await;
-    assert_eq!(
-        wait_for_snapshot(&service, &running, RunStatus::Running)
-            .await
-            .state,
-        RunStatus::Running
-    );
+    wait_for_snapshot(&service, &running, RunStatus::Running).await;
     let queued_equal = start_prioritized(&service, 0).await;
-    assert_eq!(
-        wait_for_snapshot(&service, &queued_equal, RunStatus::Queued)
-            .await
-            .state,
-        RunStatus::Queued
-    );
+    wait_for_snapshot(&service, &queued_equal, RunStatus::Queued).await;
     // A higher-priority arrival preempts the running run instead of
     // waiting behind it.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1026,20 +1003,10 @@ command_timeout_seconds = 300"#,
     .await
     .expect("command must have started before preemption");
     let urgent = start_prioritized(&service, 5).await;
-    assert_eq!(
-        wait_for_snapshot(&service, &urgent, RunStatus::Running)
-            .await
-            .state,
-        RunStatus::Running
-    );
+    wait_for_snapshot(&service, &urgent, RunStatus::Running).await;
     // The durable fail-closed Started operation is rejected at re-entry
     // before the preempted run can wait as a queue member.
-    assert_eq!(
-        wait_for_snapshot(&service, &running, RunStatus::Failed)
-            .await
-            .state,
-        RunStatus::Failed
-    );
+    wait_for_snapshot(&service, &running, RunStatus::Failed).await;
     let snapshot = service
         .snapshot(queued_equal.clone())
         .await
@@ -1053,12 +1020,21 @@ command_timeout_seconds = 300"#,
     assert_eq!(snapshot.queue_position, None);
     // The preempted writer must have exited before the requeue append:
     // seqs stay unique and monotonic across the handoff.
-    let journal_events = read_merged_journal_events(&service, running.clone()).await;
-    assert_eq!(
-        journal_events
+    let operation_started = |events: &[Value]| {
+        events
             .iter()
             .filter(|event| event["t"] == "operation_started")
-            .count(),
+            .count()
+    };
+    let inflight_blocked = |events: &[Value]| {
+        engine::RunState::fold_values(events)
+            .unwrap()
+            .ensure_no_inflight_operations()
+            .is_err()
+    };
+    let journal_events = read_merged_journal_events(&service, running.clone()).await;
+    assert_eq!(
+        operation_started(&journal_events),
         1,
         "the interrupted command must not be replayed"
     );
@@ -1079,10 +1055,7 @@ command_timeout_seconds = 300"#,
         "the interrupted operation must remain unresolved"
     );
     assert!(
-        engine::RunState::fold_values(&journal_events)
-            .unwrap()
-            .ensure_no_inflight_operations()
-            .is_err(),
+        inflight_blocked(&journal_events),
         "the Started operation must continue blocking replay"
     );
     let seqs: Vec<u64> = journal_events
@@ -1107,36 +1080,20 @@ command_timeout_seconds = 300"#,
         .cancel(urgent.clone())
         .await
         .expect("urgent run should cancel");
-    assert_eq!(
-        wait_for_snapshot(&service, &queued_equal, RunStatus::Running)
-            .await
-            .state,
-        RunStatus::Running
-    );
+    wait_for_snapshot(&service, &queued_equal, RunStatus::Running).await;
     service
         .cancel(queued_equal.clone())
         .await
         .expect("queued run should cancel");
-    assert_eq!(
-        wait_for_snapshot(&service, &running, RunStatus::Failed)
-            .await
-            .state,
-        RunStatus::Failed
-    );
+    wait_for_snapshot(&service, &running, RunStatus::Failed).await;
     let final_events = read_merged_journal_events(&service, running.clone()).await;
     assert_eq!(
-        final_events
-            .iter()
-            .filter(|event| event["t"] == "operation_started")
-            .count(),
+        operation_started(&final_events),
         1,
         "an external command must never be blindly replayed after preemption"
     );
     assert!(
-        engine::RunState::fold_values(&final_events)
-            .unwrap()
-            .ensure_no_inflight_operations()
-            .is_err(),
+        inflight_blocked(&final_events),
         "the external command must remain unresolved after preemption"
     );
     drop(service);
@@ -1145,8 +1102,7 @@ command_timeout_seconds = 300"#,
 
 #[tokio::test]
 async fn await_node_joins_sibling_runs() {
-    let root = temp_run_dir("await-join");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_root("await-join");
     let generators = fixture_generators();
     let runs = root.join("runs");
     let service = LocalService::with_generator_roots_policy_and_store_mode(
@@ -1317,40 +1273,34 @@ async fn answered_fixture_run_completes_and_bundles_snapshot_journal_and_artifac
             .contains("mode=brief")
     );
     let mut archive = run_bundle_archive(&service, &id).await;
-    let mut names = archive
+    let names = archive
         .file_names()
         .map(|name| {
             name.expect("generated bundle entry name should be valid")
                 .into_owned()
         })
         .collect::<Vec<_>>();
-    names.sort();
-    assert!(names.contains(&"snapshot.json".to_string()), "{names:?}");
-    assert!(names.contains(&"inputs.json".to_string()), "{names:?}");
-    assert!(names.contains(&"journal.jsonl".to_string()), "{names:?}");
-    assert!(names.contains(&"outputs.json".to_string()), "{names:?}");
-    assert!(
-        names.contains(&"artifacts/answer.txt".to_string()),
-        "{names:?}"
-    );
-    assert_eq!(
-        archive
-            .by_name("snapshot.json")
-            .expect("snapshot entry")
-            .unix_mode()
-            .expect("snapshot permissions")
-            & 0o777,
-        0o644
-    );
-    assert_eq!(
-        archive
-            .by_name("artifacts/answer.txt")
-            .expect("artifact entry")
-            .unix_mode()
-            .expect("artifact permissions")
-            & 0o777,
-        0o644
-    );
+    for entry in [
+        "snapshot.json",
+        "inputs.json",
+        "journal.jsonl",
+        "outputs.json",
+        "artifacts/answer.txt",
+    ] {
+        assert!(names.iter().any(|name| name == entry), "{entry}: {names:?}");
+    }
+    for entry in ["snapshot.json", "artifacts/answer.txt"] {
+        assert_eq!(
+            archive
+                .by_name(entry)
+                .expect("bundle entry")
+                .unix_mode()
+                .expect("bundle entry permissions")
+                & 0o777,
+            0o644,
+            "{entry}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&runs);
 }
 
@@ -1658,8 +1608,7 @@ content = "{{ item }}""#,
         None,
     )
     .await;
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Succeeded).await;
-    assert_eq!(snapshot.state, RunStatus::Succeeded);
+    wait_for_snapshot(&service, &id, RunStatus::Succeeded).await;
     let workspace = run_workspace_dir(&runs.join(&id));
     assert_eq!(
         std::fs::read_to_string(workspace.join("outer-a.txt")).unwrap(),
@@ -1677,8 +1626,7 @@ content = "{{ item }}""#,
 
 #[tokio::test]
 async fn run_labels_and_audit_raise_are_admitted_and_journaled() {
-    let runs = temp_run_dir("run-labels");
-    let _ = std::fs::remove_dir_all(&runs);
+    let runs = fresh_root("run-labels");
     let generators = runs.join("generators");
     write_generator_package(&generators, "labeled-gen");
     let service = test_service(vec![generators], runs.clone());
@@ -1711,8 +1659,7 @@ async fn run_labels_and_audit_raise_are_admitted_and_journaled() {
 
 #[tokio::test]
 async fn rehydrate_restores_accepted_answers_from_journal() {
-    let root = temp_run_dir("hitl-rehydrate");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_root("hitl-rehydrate");
     let run_id = format!("synth-{}", uuid::Uuid::now_v7());
     let record = synthetic_hitl_record(&root, &run_id);
     let question = synthetic_question();
@@ -1758,8 +1705,6 @@ async fn rehydrate_restores_accepted_answers_from_journal() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Journals one pending MCP interaction with a public waiting event and
-/// returns the run record, the private pending sidecar and the elicitation.
 /// Asserts no bundle entry carries a `private` string or the private
 /// interaction directory, and that the snapshot names the question.
 async fn assert_bundle_excludes_private(
@@ -1786,9 +1731,6 @@ async fn assert_bundle_excludes_private(
     }
 }
 
-/// Runs one private MCP interaction through its public lifecycle: the
-/// snapshot exposes the question, the public files and bundle exclude
-/// `private`, and cancellation clears the private sidecar.
 /// Runs one private MCP interaction carrying `requests` through its public
 /// lifecycle: the snapshot exposes the question, the public files and bundle
 /// exclude every `private` string, and cancellation clears the private sidecar.
@@ -2048,8 +1990,7 @@ async fn mcp_url_mixed_answer_is_private_and_exact_retries_survive_restart() {
 
 #[tokio::test]
 async fn mcp_pending_continuation_roundtrips_through_journal() {
-    let root = temp_run_dir("mcp-pending");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_root("mcp-pending");
     let run_id = format!("synth-{}", uuid::Uuid::now_v7());
     let record = synthetic_hitl_record(&root, &run_id);
     write_run_event(
@@ -2304,8 +2245,7 @@ async fn e09_7_header_content_type_stdin_matrix_and_cross_confirmation() {
     // Cross-confirmation through real steps: an http approval must not
     // satisfy a command, and vice versa. A local loopback server backs
     // the http POST so no external network is required.
-    let root = temp_run_dir("cross-confirm-e097");
-    let _ = std::fs::remove_dir_all(&root);
+    let root = fresh_root("cross-confirm-e097");
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator dir");
@@ -2511,19 +2451,12 @@ async fn accepted_approval_is_cancelable_before_side_effect_execution() {
         "approval",
     )
     .await;
-    let events = read_merged_journal_events(&service, id.clone()).await;
+    let events = read_merged_journal_events(&service, id).await;
     assert!(
         events
             .iter()
             .any(|event| event["t"] == "user_confirmed" && event["approved"] == true)
     );
-    assert!(
-        !events.iter().any(|event| {
-            event["t"] == "side_effect" && event["decision"] == "approved_by_user"
-        }),
-        "published cancellation must stop the approved effect before it executes"
-    );
-    let events = read_merged_journal_events(&service, id).await;
     assert_eq!(
         events
             .iter()
@@ -2534,7 +2467,8 @@ async fn accepted_approval_is_cancelable_before_side_effect_execution() {
     assert!(
         !events.iter().any(|event| {
             event["t"] == "side_effect" && event["decision"] == "approved_by_user"
-        })
+        }),
+        "published cancellation must stop the approved effect before it executes"
     );
 }
 
