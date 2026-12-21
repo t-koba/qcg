@@ -1080,21 +1080,21 @@ mod tests {
     use std::fs::File;
     use uuid::Uuid;
 
-    #[tokio::test]
-    async fn serve_preflights_the_provider_registry_before_binding_or_readiness() {
-        if env_process::isolated() {
-            return;
-        }
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+    /// Unique scratch directory for one test; the test removes it itself.
+    fn temp_root(prefix: &str) -> Utf8PathBuf {
+        Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .expect("temporary directory should be UTF-8")
-            .join(format!("serve-provider-preflight-{}", Uuid::now_v7()));
-        let path_sentinel = format!("private-provider-path-{}", Uuid::now_v7());
-        let runs = root.join("runs");
-        let config = server::ServerConfig {
-            generators_dir: root.join("generators"),
-            providers_path: Some(root.join(format!("{path_sentinel}.toml"))),
+            .join(format!("{prefix}-{}", Uuid::now_v7()))
+    }
+
+    /// A default serve configuration over test directories; tests override
+    /// only the fields their scenario needs.
+    fn serve_config(generators: Utf8PathBuf, runs: Utf8PathBuf) -> server::ServerConfig {
+        server::ServerConfig {
+            generators_dir: generators,
+            providers_path: None,
             extra_generators_dirs: Vec::new(),
-            runs_dir: runs.clone(),
+            runs_dir: runs,
             max_active_runs: 1,
             max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
             run_store_mode: service::RunStoreMode::Exclusive,
@@ -1106,6 +1106,20 @@ mod tests {
             max_artifact_entries: None,
             max_asset_bytes: None,
             max_total_steps: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_preflights_the_provider_registry_before_binding_or_readiness() {
+        if env_process::isolated() {
+            return;
+        }
+        let root = temp_root("serve-provider-preflight");
+        let path_sentinel = format!("private-provider-path-{}", Uuid::now_v7());
+        let runs = root.join("runs");
+        let config = server::ServerConfig {
+            providers_path: Some(root.join(format!("{path_sentinel}.toml"))),
+            ..serve_config(root.join("generators"), runs.clone())
         };
 
         // This deliberately invalid address makes ordering observable: the
@@ -1244,9 +1258,7 @@ mod tests {
         if env_process::isolated() {
             return;
         }
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory should be UTF-8")
-            .join(format!("max-steps-parity-{}", Uuid::now_v7()));
+        let root = temp_root("max-steps-parity");
         let generators = root.join("generators");
         let cli_runs = root.join("cli-runs");
         let serve_runs = root.join("serve-runs");
@@ -1579,29 +1591,9 @@ output_file = "three.txt"
         if env_process::isolated() {
             return;
         }
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory should be UTF-8")
-            .join(format!("live-event-capacity-{}", Uuid::now_v7()));
-        let generators = root.join("generators");
-        let runs = root.join("runs");
-        std::fs::create_dir_all(&generators).expect("generators dir should create");
-        let config = server::ServerConfig {
-            generators_dir: generators.clone(),
-            providers_path: None,
-            extra_generators_dirs: Vec::new(),
-            runs_dir: runs.clone(),
-            max_active_runs: 1,
-            max_tracked_runs: policy::DEFAULT_MAX_TRACKED_RUNS,
-            run_store_mode: service::RunStoreMode::Exclusive,
-            cors_origins: Vec::new(),
-            api_token: None,
-            max_request_bytes: None,
-            max_artifact_bytes: None,
-            max_artifact_response_bytes: None,
-            max_artifact_entries: None,
-            max_asset_bytes: None,
-            max_total_steps: None,
-        };
+        let root = temp_root("live-event-capacity");
+        let config = serve_config(root.join("generators"), root.join("runs"));
+        std::fs::create_dir_all(&config.generators_dir).expect("generators dir should create");
         let variable = "LIVE_EVENT_CHANNEL_CAPACITY";
         let set = |value: &str| {
             // SAFETY: the isolated child process owns this environment.
@@ -1612,53 +1604,41 @@ output_file = "three.txt"
             unsafe { std::env::remove_var(variable) };
         };
 
-        unset();
-        let default_cli = local_cli_service(
-            generators.clone(),
-            runs.clone(),
-            CliDeployment::defaults(None).expect("default CLI deployment should resolve"),
-        )
-        .expect("default CLI boot should succeed");
-        let default_cli_capacity = default_cli.live_event_channel_capacity_probe();
-        assert_eq!(default_cli_capacity, policy::LIVE_EVENT_CHANNEL_CAPACITY);
-        drop(default_cli);
+        for (value, expected) in [
+            (None, policy::LIVE_EVENT_CHANNEL_CAPACITY),
+            (Some("1024"), 1024),
+        ] {
+            match value {
+                Some(value) => set(value),
+                None => unset(),
+            }
+            let cli = local_cli_service(
+                config.generators_dir.clone(),
+                config.runs_dir.clone(),
+                CliDeployment::defaults(None).expect("CLI deployment should resolve"),
+            )
+            .expect("valid capacity should boot via CLI");
+            let cli_capacity = cli.live_event_channel_capacity_probe();
+            assert_eq!(cli_capacity, expected);
+            drop(cli);
 
-        let default_server = server::resolve_server_boot(&config).expect("default should resolve");
-        assert_eq!(
-            default_server.policy().live_event_channel_capacity,
-            policy::LIVE_EVENT_CHANNEL_CAPACITY
-        );
-        let default_serve = server::build_service_from_resolved_boot(&default_server, &config)
-            .expect("default serve boot should construct its service");
-        let default_serve_capacity = default_serve.live_event_channel_capacity_probe();
-        assert_eq!(default_serve_capacity, policy::LIVE_EVENT_CHANNEL_CAPACITY);
-        assert_eq!(
-            default_serve_capacity, default_cli_capacity,
-            "both startup paths must observe the configured default"
-        );
-        drop(default_serve);
-
-        set("1024");
-        let cli = local_cli_service(
-            generators,
-            runs,
-            CliDeployment::defaults(None).expect("CLI deployment should resolve"),
-        )
-        .expect("valid capacity should boot via CLI");
-        let cli_capacity = cli.live_event_channel_capacity_probe();
-        assert_eq!(cli_capacity, 1024);
-        drop(cli);
-
-        let server = server::resolve_server_boot(&config).expect("valid capacity should resolve");
-        let serve = server::build_service_from_resolved_boot(&server, &config)
-            .expect("valid capacity should construct the serve service");
-        let serve_capacity = serve.live_event_channel_capacity_probe();
-        assert_eq!(serve_capacity, 1024);
-        assert_eq!(
-            serve_capacity, cli_capacity,
-            "both startup paths must freeze the same effective capacity"
-        );
-        drop(serve);
+            let server =
+                server::resolve_server_boot(&config).expect("valid capacity should resolve");
+            assert_eq!(
+                server.policy().live_event_channel_capacity,
+                expected,
+                "the resolved server policy must carry the effective capacity"
+            );
+            let serve = server::build_service_from_resolved_boot(&server, &config)
+                .expect("valid capacity should construct the serve service");
+            let serve_capacity = serve.live_event_channel_capacity_probe();
+            assert_eq!(serve_capacity, expected);
+            assert_eq!(
+                serve_capacity, cli_capacity,
+                "both startup paths must freeze the same effective capacity for {value:?}"
+            );
+            drop(serve);
+        }
 
         for invalid in ["1", "65537", "not-a-number", ""] {
             set(invalid);
@@ -1696,10 +1676,7 @@ output_file = "three.txt"
         assert_eq!(format_usd(4231), "$0.004231");
         assert_eq!(format_usd(1_000_000), "$1.000000");
 
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!("pricing-test-{}", Uuid::now_v7()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root("pricing-test");
         std::fs::create_dir_all(&root).expect("package directory should be created");
         std::fs::write(
             root.join(contract::MANIFEST_FILE),
@@ -1742,7 +1719,7 @@ params = { content = "x", output_file = "x.txt" }
     }
 
     #[test]
-    fn load_confirmations_parses_decisions() {
+    fn confirmation_inputs_parse_decisions_and_are_bounded() {
         // Q1: confirmation ids are 3-part content or 4-part invocation
         // scope; legacy 2-part ids fail closed.
         let digest = "a".repeat(64);
@@ -1778,10 +1755,9 @@ params = { content = "x", output_file = "x.txt" }
                 .to_string()
                 .contains("invalid confirmation id")
         );
-    }
 
-    #[test]
-    fn confirmation_reader_is_bounded() {
+        // The file reader behind them accepts exactly the limit and refuses
+        // one byte more.
         let mut exact = std::io::Cursor::new(format!("{}\n", "x".repeat(MAX_CONFIRM_INPUT_BYTES)));
         assert_eq!(
             read_bounded_confirmation(&mut exact)
@@ -1840,10 +1816,7 @@ params = { content = "x", output_file = "x.txt" }
                 .expect("run should finish");
         }
 
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory should be UTF-8")
-            .join(format!("cli-gc-test-{}", Uuid::now_v7()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root("cli-gc-test");
         let runs_dir = root.join("runs");
         let expired = runs_dir.join("expired-run");
         let fresh = runs_dir.join("fresh-run");
@@ -1887,9 +1860,7 @@ params = { content = "x", output_file = "x.txt" }
 
     #[test]
     fn failed_install_commit_cleanup_does_not_remove_user_source() {
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory should be UTF-8")
-            .join(format!("cli-commit-failure-test-{}", Uuid::now_v7()));
+        let root = temp_root("cli-commit-failure-test");
         let source = root.join("source");
         let temporary = root.join("temporary");
         // Block parent creation with a regular file: `create_dir_all`
@@ -1912,10 +1883,7 @@ params = { content = "x", output_file = "x.txt" }
 
     #[test]
     fn package_preserves_portable_directories_timestamps_and_permissions() {
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory should be UTF-8")
-            .join(format!("cli-package-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root("cli-package-test");
         let source = root.join("source");
         std::fs::create_dir_all(source.join("nested/empty"))
             .expect("empty directory should be created");
@@ -1957,36 +1925,15 @@ content = "result"
 
         let file = File::open(&output).expect("package should open");
         let mut archive = zip::ZipArchive::new(file).expect("package should parse");
-        assert!(
-            archive
-                .by_name("nested/")
-                .expect("nested directory entry")
-                .is_dir()
-        );
-        assert_eq!(
-            archive
-                .by_name("nested/")
-                .expect("nested directory mode")
-                .unix_mode()
-                .expect("nested directory permissions")
-                & 0o777,
-            0o755
-        );
-        assert!(
-            archive
-                .by_name("nested/empty/")
-                .expect("empty directory entry")
-                .is_dir()
-        );
-        assert_eq!(
-            archive
-                .by_name("nested/empty/")
-                .expect("empty directory mode")
-                .unix_mode()
-                .expect("empty directory permissions")
-                & 0o777,
-            0o755
-        );
+        for name in ["nested/", "nested/empty/"] {
+            let entry = archive.by_name(name).expect("directory entry");
+            assert!(entry.is_dir(), "{name} must be a directory entry");
+            assert_eq!(
+                entry.unix_mode().expect("directory permissions") & 0o777,
+                0o755,
+                "{name} must carry portable directory permissions"
+            );
+        }
         let entry = archive
             .by_name("nested/file.txt")
             .expect("portable file entry");
@@ -2024,10 +1971,7 @@ content = "result"
 
     #[test]
     fn replay_seed_is_read_from_original_llm_call() {
-        let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory should be UTF-8")
-            .join(format!("cli-replay-seed-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root("cli-replay-seed-test");
         std::fs::create_dir_all(run_meta_dir(&root))
             .expect("run metadata directory should be created");
         journal_fixture::write_identity(&run_meta_dir(&root));
