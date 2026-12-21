@@ -412,10 +412,8 @@ impl McpSession {
                 )) => result
                     .map_err(|error| guarded_service_error(error, "tools/list", &sensitive_values, self.profile.url.as_ref()))?,
             };
-            let previous_sensitive_values = std::mem::replace(
-                &mut sensitive_values,
-                self.sensitive_values_until(deadline).await?,
-            );
+            let previous_sensitive_values = std::mem::take(&mut sensitive_values);
+            sensitive_values = self.sensitive_values_until(deadline).await?;
             let page_tools: Vec<McpTool> = result.tools.into_iter().map(McpTool::from).collect();
             reject_tool_page_reflection(
                 &tools,
@@ -842,157 +840,7 @@ impl McpSession {
         cancel_on_session_stop: bool,
         mut on_settled: impl FnMut(),
     ) -> Result<ToolCallResult, McpError> {
-        let McpCallInput {
-            mut input_responses,
-            task_input_requests: expected_input_requests,
-            poll_empty_task_input,
-            traceparent,
-            ..
-        } = input;
-        let traceparent = traceparent.as_deref();
-        let task_id = handle.task_id();
-        let polling = async {
-            let mut poll_interval = handle.poll_interval_ms();
-            let mut answered = BTreeMap::new();
-            loop {
-                tokio::time::sleep(Duration::from_millis(poll_interval)).await;
-                let current_sensitive_values = self.credential_guard.values().await?;
-                let result = send_private_request(
-                    self.client().peer(),
-                    GetTaskRequest::new(GetTaskParams::new(task_id)).into(),
-                    handle.session_pin(),
-                    traceparent,
-                )
-                .await
-                .map_err(|error| {
-                    self.task_service_error(error, "tasks/get", &current_sensitive_values, task_id)
-                })?;
-                let ServerResult::GetTaskResult(result) = result else {
-                    return Err(McpError::Transport(
-                        "MCP tasks/get returned an unexpected response".into(),
-                    ));
-                };
-                let detailed = result.task;
-                if detailed.task.task_id != task_id {
-                    return Err(McpError::Transport(
-                        "MCP tasks/get returned a different task ID".into(),
-                    ));
-                }
-                if let Some(interval) = detailed.task.poll_interval_ms {
-                    poll_interval = bound_task_poll_interval(interval);
-                }
-                if detailed.task.status.is_terminal() {
-                    on_settled();
-                }
-                match detailed.payload {
-                    TaskPayload::Working => {}
-                    TaskPayload::Completed { result } => {
-                        let value = Value::Object(result);
-                        reject_task_handle_reflection(&value, task_id)?;
-                        self.check_tool_response(&value, "task result", &current_sensitive_values)?;
-                        let result: CallToolResult =
-                            serde_json::from_value(value).map_err(|_| {
-                                McpError::Transport(
-                                    "MCP task completed with an invalid tool result".into(),
-                                )
-                            })?;
-                        if result.is_error == Some(true) {
-                            return Err(McpError::TaskFailed);
-                        }
-                        return Ok(ToolCallResult::Complete(result));
-                    }
-                    TaskPayload::InputRequired { input_requests } => {
-                        let mut input = tool_input_required(input_requests, None)?;
-                        reject_task_handle_reflection(&input, task_id)?;
-                        self.check_tool_response(
-                            &input,
-                            "input request",
-                            &current_sensitive_values,
-                        )?;
-                        if poll_empty_task_input && input.input_requests.is_empty() {
-                            // Empty input makes prior requests stale. Discard their answers
-                            // and dedup markers so an identical request is surfaced anew.
-                            input_responses = None;
-                            answered.clear();
-                            continue;
-                        }
-                        if input_responses.is_some()
-                            && expected_input_requests != Some(&input.input_requests)
-                        {
-                            // Same-ID requests can change their URL, message, or form schema.
-                            // Never apply an answer to a request the user did not see.
-                            return Ok(ToolCallResult::InputRequired(input));
-                        }
-                        if let Some(mut responses) = input_responses.take() {
-                            // A request may have been superseded while the caller was away.
-                            responses.retain(|id, _| input.input_requests.contains_key(id));
-                            if !responses.is_empty() {
-                                let current_sensitive_values =
-                                    self.credential_guard.values().await?;
-                                self.check_tool_response(
-                                    &input,
-                                    "input request",
-                                    &current_sensitive_values,
-                                )?;
-                                for id in responses.keys() {
-                                    if let Some(request) = input.input_requests.get(id) {
-                                        answered.insert(id.clone(), request.clone());
-                                    }
-                                }
-                                let result = send_private_request(
-                                    self.client().peer(),
-                                    UpdateTaskRequest::new(UpdateTaskParams::new(
-                                        task_id, responses,
-                                    ))
-                                    .into(),
-                                    handle.session_pin(),
-                                    traceparent,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    self.task_service_error(
-                                        error,
-                                        "tasks/update",
-                                        &current_sensitive_values,
-                                        task_id,
-                                    )
-                                })?;
-                                if !matches!(
-                                    result,
-                                    ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_)
-                                ) {
-                                    return Err(McpError::Transport(
-                                        "MCP tasks/update returned an unexpected response".into(),
-                                    ));
-                                }
-                                continue;
-                            }
-                        }
-                        // The ack is eventually consistent; don't ask again for
-                        // input already sent during this resume attempt.
-                        input
-                            .input_requests
-                            .retain(|id, request| answered.get(id) != Some(request));
-                        if input.input_requests.is_empty() {
-                            continue;
-                        }
-                        return Ok(ToolCallResult::InputRequired(input));
-                    }
-                    TaskPayload::Failed { error } => {
-                        let error = Value::Object(error);
-                        reject_task_handle_reflection(&error, task_id)?;
-                        self.check_tool_response(&error, "task error", &current_sensitive_values)?;
-                        return Err(McpError::TaskFailed);
-                    }
-                    TaskPayload::Cancelled => return Err(McpError::Canceled),
-                    _ => {
-                        return Err(McpError::Transport(
-                            "MCP task returned an unsupported status payload".into(),
-                        ));
-                    }
-                }
-            }
-        };
+        let polling = self.poll_task_loop(handle, input, &mut on_settled);
         tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => {
@@ -1008,6 +856,155 @@ impl McpSession {
                 Err(McpError::TimedOut { seconds: self.profile.spec.timeout_seconds })
             }
             result = polling => result,
+        }
+    }
+
+    /// Polls one task until it settles, returning its result or the input it
+    /// still needs. The caller owns when polling stops (session stop, deadline).
+    async fn poll_task_loop(
+        &self,
+        handle: &McpTaskHandle,
+        input: McpCallInput<'_>,
+        on_settled: &mut impl FnMut(),
+    ) -> Result<ToolCallResult, McpError> {
+        let McpCallInput {
+            mut input_responses,
+            task_input_requests: expected_input_requests,
+            poll_empty_task_input,
+            traceparent,
+            ..
+        } = input;
+        let traceparent = traceparent.as_deref();
+        let task_id = handle.task_id();
+        let mut poll_interval = handle.poll_interval_ms();
+        let mut answered = BTreeMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_millis(poll_interval)).await;
+            let current_sensitive_values = self.credential_guard.values().await?;
+            let result = send_private_request(
+                self.client().peer(),
+                GetTaskRequest::new(GetTaskParams::new(task_id)).into(),
+                handle.session_pin(),
+                traceparent,
+            )
+            .await
+            .map_err(|error| {
+                self.task_service_error(error, "tasks/get", &current_sensitive_values, task_id)
+            })?;
+            let ServerResult::GetTaskResult(result) = result else {
+                return Err(McpError::Transport(
+                    "MCP tasks/get returned an unexpected response".into(),
+                ));
+            };
+            let detailed = result.task;
+            if detailed.task.task_id != task_id {
+                return Err(McpError::Transport(
+                    "MCP tasks/get returned a different task ID".into(),
+                ));
+            }
+            if let Some(interval) = detailed.task.poll_interval_ms {
+                poll_interval = bound_task_poll_interval(interval);
+            }
+            if detailed.task.status.is_terminal() {
+                on_settled();
+            }
+            match detailed.payload {
+                TaskPayload::Working => {}
+                TaskPayload::Completed { result } => {
+                    let value = Value::Object(result);
+                    reject_task_handle_reflection(&value, task_id)?;
+                    self.check_tool_response(&value, "task result", &current_sensitive_values)?;
+                    let result: CallToolResult = serde_json::from_value(value).map_err(|_| {
+                        McpError::Transport("MCP task completed with an invalid tool result".into())
+                    })?;
+                    if result.is_error == Some(true) {
+                        return Err(McpError::TaskFailed);
+                    }
+                    return Ok(ToolCallResult::Complete(result));
+                }
+                TaskPayload::InputRequired { input_requests } => {
+                    let mut input = tool_input_required(input_requests, None)?;
+                    reject_task_handle_reflection(&input, task_id)?;
+                    self.check_tool_response(&input, "input request", &current_sensitive_values)?;
+                    if poll_empty_task_input && input.input_requests.is_empty() {
+                        // Empty input makes prior requests stale. Discard their answers
+                        // and dedup markers so an identical request is surfaced anew.
+                        input_responses = None;
+                        answered.clear();
+                        continue;
+                    }
+                    if input_responses.is_some()
+                        && expected_input_requests != Some(&input.input_requests)
+                    {
+                        // Same-ID requests can change their URL, message, or form schema.
+                        // Never apply an answer to a request the user did not see.
+                        return Ok(ToolCallResult::InputRequired(input));
+                    }
+                    if let Some(mut responses) = input_responses.take() {
+                        // A request may have been superseded while the caller was away.
+                        responses.retain(|id, _| input.input_requests.contains_key(id));
+                        if !responses.is_empty() {
+                            let current_sensitive_values = self.credential_guard.values().await?;
+                            self.check_tool_response(
+                                &input,
+                                "input request",
+                                &current_sensitive_values,
+                            )?;
+                            for id in responses.keys() {
+                                if let Some(request) = input.input_requests.get(id) {
+                                    answered.insert(id.clone(), request.clone());
+                                }
+                            }
+                            let result = send_private_request(
+                                self.client().peer(),
+                                UpdateTaskRequest::new(UpdateTaskParams::new(task_id, responses))
+                                    .into(),
+                                handle.session_pin(),
+                                traceparent,
+                            )
+                            .await
+                            .map_err(|error| {
+                                self.task_service_error(
+                                    error,
+                                    "tasks/update",
+                                    &current_sensitive_values,
+                                    task_id,
+                                )
+                            })?;
+                            if !matches!(
+                                result,
+                                ServerResult::TaskAckResult(_) | ServerResult::EmptyResult(_)
+                            ) {
+                                return Err(McpError::Transport(
+                                    "MCP tasks/update returned an unexpected response".into(),
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                    // The ack is eventually consistent; don't ask again for
+                    // input already sent during this resume attempt.
+                    input
+                        .input_requests
+                        .retain(|id, request| answered.get(id) != Some(request));
+                    if input.input_requests.is_empty() {
+                        continue;
+                    }
+                    return Ok(ToolCallResult::InputRequired(input));
+                }
+                TaskPayload::Failed { error } => {
+                    let error = Value::Object(error);
+                    reject_task_handle_reflection(&error, task_id)?;
+                    self.check_tool_response(&error, "task error", &current_sensitive_values)?;
+                    return Err(McpError::TaskFailed);
+                }
+                TaskPayload::Cancelled => return Err(McpError::Canceled),
+                _ => {
+                    return Err(McpError::Transport(
+                        "MCP task returned an unsupported status payload".into(),
+                    ));
+                }
+            }
         }
     }
 
@@ -1234,11 +1231,8 @@ fn reject_task_handle_reflection(value: &impl Serialize, task_id: &str) -> Resul
 }
 
 fn sanitize_task_error(error: McpError, task_id: &str) -> McpError {
-    if error.to_string().contains(task_id)
-        || error
-            .diagnostic_detail()
-            .is_some_and(|diagnostic| diagnostic.contains(task_id))
-    {
+    let mentions_task = |text: &str| text.contains(task_id);
+    if mentions_task(&error.to_string()) || error.diagnostic_detail().is_some_and(mentions_task) {
         McpError::Transport("MCP task continuation failed".into())
     } else {
         error
