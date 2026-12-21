@@ -288,7 +288,7 @@ fn response_schema_is_limited_to_structured_llm_steps() {
 }
 
 #[test]
-fn request_policy_layers_global_node_and_specialist_settings() {
+fn request_policy_layers_settings_and_rejects_invalid_overrides() {
     let root = TempRoot::new("llm-request-policy");
     let mut contract = contract_with_llm_generate(root.as_std_path(), "fake");
     let llm = contract
@@ -356,12 +356,6 @@ fn request_policy_layers_global_node_and_specialist_settings() {
     assert_eq!(cleared_policy.reasoning_effort, None);
     assert_eq!(cleared_policy.temperature, None);
     assert_eq!(cleared_policy.top_p, None);
-}
-
-#[test]
-fn request_policy_rejects_limit_escalation_and_unknown_capabilities() {
-    let root = TempRoot::new("llm-request-policy-invalid");
-    let contract = contract_with_llm_generate(root.as_std_path(), "fake");
     let llm = contract
         .manifest
         .llm
@@ -386,7 +380,6 @@ fn request_policy_rejects_limit_escalation_and_unknown_capabilities() {
         .expect_err("unknown capabilities must be rejected");
     assert!(error.to_string().contains("unknown capability"));
 
-    let mut contract = contract;
     contract.manifest.flow[0].params = serde_json::from_value(json!({
         "prompt": "prompt.j2",
         "request": { "tool_choice": "auto" }
@@ -628,23 +621,15 @@ impl Drop for TempRoot {
 }
 
 #[test]
-fn parse_llm_json_extracts_balanced_object_from_prose() {
+fn parse_llm_json_extracts_the_first_supported_value_without_echoing_input() {
     let noisy = "Here is the design:\n\n{ \"package\": {\"manifest\": {}}, \"note\": \"has } brace in string\" }\n\nHope that helps!";
     let value = parse_llm_json(noisy).expect("balanced object should parse");
     assert!(value["package"]["manifest"].is_object());
     assert_eq!(value["note"], "has } brace in string");
-}
-
-#[test]
-fn parse_llm_json_does_not_echo_invalid_provider_output() {
     let sentinel = "SENTINEL_PROVIDER_OUTPUT_SECRET";
     let error = parse_llm_json(sentinel).expect_err("plain text must not parse as JSON");
     assert!(error.contains("did not contain a JSON value"), "{error}");
     assert!(!error.contains(sentinel), "provider output leaked: {error}");
-}
-
-#[test]
-fn parse_llm_json_selects_the_first_valid_candidate() {
     let two = "{\"a\":1} trailing {\"b\":2}";
     let value = parse_llm_json(two).expect("first object should parse");
     assert_eq!(value["a"], 1);
@@ -652,10 +637,6 @@ fn parse_llm_json_selects_the_first_valid_candidate() {
     let noisy = "The draft was {not valid JSON}; the final answer is [1, {\"ok\": true}].";
     let value = parse_llm_json(noisy).expect("later balanced array should parse");
     assert_eq!(value, json!([1, { "ok": true }]));
-}
-
-#[test]
-fn parse_llm_json_unwraps_only_text_wrapped_payloads() {
     let inner = r#"{"package":{"manifest":{},"sources":{}}}"#;
     let wrapped = format!(r#"{{"text": {}}}"#, serde_json::to_string(inner).unwrap());
     let value = parse_llm_json(&wrapped).expect("text wrapper should unwrap");
@@ -664,10 +645,6 @@ fn parse_llm_json_unwraps_only_text_wrapped_payloads() {
     // {"answer": "..."} - single key but not "text" - must not be unwrapped.
     let value = parse_llm_json(r#"{"answer":"42"}"#).expect("should parse");
     assert_eq!(value["answer"], "42");
-}
-
-#[test]
-fn parse_llm_json_rejects_out_of_range_integer_tokens_and_preserves_floats_and_strings() {
     let value = parse_llm_json(
         r#"{"max":18446744073709551615,"min":-9223372036854775808,"float":1e100,"text":"18446744073709551616"}"#,
     )
@@ -1224,7 +1201,7 @@ fn mcp_tool_error_is_recoverable_but_transport_error_is_not() {
 }
 
 #[test]
-fn mcp_input_required_builds_a_private_durable_form_and_response() {
+fn mcp_input_required_builds_a_private_form_and_rejects_unsupported_requests() {
     let required = McpInputRequired {
         input_requests: BTreeMap::from([(
             "request-1".into(),
@@ -1268,10 +1245,6 @@ fn mcp_input_required_builds_a_private_durable_form_and_response() {
         responses["request-1"],
         json!({"action": "accept", "content": {"source": "official"}})
     );
-}
-
-#[test]
-fn mcp_input_required_rejects_unsupported_requests_and_missing_answers() {
     let required = McpInputRequired {
         input_requests: BTreeMap::from([(
             "request-1".into(),
@@ -1370,7 +1343,7 @@ fn agent_writes_report_each_output_once_and_respect_removals() {
 }
 
 #[test]
-fn specialist_agents_are_bounded_and_inherit_delegated_side_effects() {
+fn specialist_agents_are_bounded_inherit_side_effects_and_reject_invalid_delegation() {
     let node = agent_node();
     let tools = vec![
         ToolDecl::FsWrite {
@@ -1411,6 +1384,19 @@ fn specialist_agents_are_bounded_and_inherit_delegated_side_effects() {
             .expect("agent schema")
             .is_object()
     );
+    let unknown = vec![delegated_agent_tool(
+        "researcher",
+        "Research.",
+        &["missing"],
+        Default::default(),
+    )];
+    assert!(validate_agent_delegations(&node, &unknown).is_err());
+
+    let recursive = vec![
+        delegated_agent_tool("first", "First.", &["second"], Default::default()),
+        delegated_agent_tool("second", "Second.", &[], Default::default()),
+    ];
+    assert!(validate_agent_delegations(&node, &recursive).is_err());
 }
 
 #[test]
@@ -1483,24 +1469,6 @@ fn specialist_failure_codes_preserve_recovery_boundaries() {
         false,
     );
     assert_eq!(exhausted_parent_budget["error"]["retryable"], false);
-}
-
-#[test]
-fn specialist_agents_reject_unknown_and_recursive_delegation() {
-    let node = agent_node();
-    let unknown = vec![delegated_agent_tool(
-        "researcher",
-        "Research.",
-        &["missing"],
-        Default::default(),
-    )];
-    assert!(validate_agent_delegations(&node, &unknown).is_err());
-
-    let recursive = vec![
-        delegated_agent_tool("first", "First.", &["second"], Default::default()),
-        delegated_agent_tool("second", "Second.", &[], Default::default()),
-    ];
-    assert!(validate_agent_delegations(&node, &recursive).is_err());
 }
 
 #[test]
@@ -1844,7 +1812,7 @@ fn resolve_mode(
 }
 
 #[test]
-fn structured_output_mode_resolution_is_explicit_and_schema_aware() {
+fn structured_output_mode_resolution_respects_schema_and_provider_capabilities() {
     let runtime = LlmRuntime::builtins();
     let incompatible = json!({
         "type": "object",
@@ -1881,45 +1849,39 @@ fn structured_output_mode_resolution_is_explicit_and_schema_aware() {
     )
     .expect_err("explicit unsupported native schema must fail before transport");
     assert!(error.to_string().contains("native_compatible"));
-}
-
-#[test]
-fn native_schema_string_length_keeps_local_unicode_validation() {
-    use StructuredOutputMode::*;
-    let runtime = runtime_from_registry(
-        r#"
+    {
+        use StructuredOutputMode::*;
+        let runtime = runtime_from_registry(
+            r#"
 [[provider]]
 id = "bounded"
 api = "responses"
 base_url = "https://api.example.test"
 capabilities = { json_schema = true, json_schema_string_length = true }
 "#,
-    );
-    let mut schema = json!({
-        "type":"object", "additionalProperties":false, "required":["name"],
-        "properties":{"name":{"type":["string","null"],"minLength":2,"maxLength":2}}
-    });
-    let resolve =
-        |mode, schema: &Value| resolve_mode(&runtime, "bounded", mode, Some(schema), false);
-    assert_eq!(resolve(Auto, &schema).unwrap(), NativeStrict);
-    assert_eq!(
-        resolve(NativeCompatible, &schema).unwrap(),
-        NativeCompatible
-    );
-    for (name, valid) in [("猫", false), ("猫🌿", true), ("猫🌿木", false)] {
-        let response = json!({"name":name}).to_string();
-        assert_eq!(
-            parse_agent_final("test", &response, Some(&schema)).is_ok(),
-            valid
         );
+        let mut schema = json!({
+            "type":"object", "additionalProperties":false, "required":["name"],
+            "properties":{"name":{"type":["string","null"],"minLength":2,"maxLength":2}}
+        });
+        let resolve =
+            |mode, schema: &Value| resolve_mode(&runtime, "bounded", mode, Some(schema), false);
+        assert_eq!(resolve(Auto, &schema).unwrap(), NativeStrict);
+        assert_eq!(
+            resolve(NativeCompatible, &schema).unwrap(),
+            NativeCompatible
+        );
+        for (name, valid) in [("猫", false), ("猫🌿", true), ("猫🌿木", false)] {
+            let response = json!({"name":name}).to_string();
+            assert_eq!(
+                parse_agent_final("test", &response, Some(&schema)).is_ok(),
+                valid
+            );
+        }
+        schema["required"] = json!([]);
+        assert_eq!(resolve(Auto, &schema).unwrap(), NativeCompatible);
+        assert!(resolve(NativeStrict, &schema).is_err());
     }
-    schema["required"] = json!([]);
-    assert_eq!(resolve(Auto, &schema).unwrap(), NativeCompatible);
-    assert!(resolve(NativeStrict, &schema).is_err());
-}
-
-#[test]
-fn structured_output_with_tools_respects_the_provider_capability() {
     let runtime = runtime_from_registry(
         r#"
 [[provider]]
@@ -2064,7 +2026,7 @@ fn tool_call_event_preserves_details_and_sanitizes_sources() {
 }
 
 #[test]
-fn tool_call_event_bounds_large_payloads_without_losing_sources() {
+fn tool_call_event_bounds_payloads_at_shipped_and_configured_limits() {
     let boundary_value = Value::String("x".repeat(TOOL_EVENT_VALUE_LIMIT_BYTES - 2));
     let boundary_call = ChatToolCall {
         id: "call-default-boundary".into(),
@@ -2111,10 +2073,6 @@ fn tool_call_event_bounds_large_payloads_without_losing_sources() {
     assert_eq!(event["result"]["truncated"], true);
     assert_eq!(event["sources"][0]["url"], "https://example.test/source");
     assert_eq!(event["truncated"], true);
-}
-
-#[test]
-fn configured_tool_event_value_limit_applies_to_success_and_failure_paths() {
     let audit = policy::AuditConfig {
         max_tool_value_bytes: Some(10),
         ..policy::AuditConfig::default()
@@ -2380,8 +2338,8 @@ fn run_options(
 }
 
 #[test]
-fn first_attempt_prompt_has_no_retry_marker() {
-    let root = TempRoot::new("first-attempt-no-marker");
+fn retry_prompt_marks_attempts_and_records_owner_dependencies() {
+    let root = TempRoot::new("retry-prompt");
     let contract = contract_with_provider_web_search(root.as_std_path(), "responses");
     let node = &contract.manifest.flow[0];
     with_test_context(&contract, root.as_std_path(), |ctx| {
@@ -2396,15 +2354,7 @@ fn first_attempt_prompt_has_no_retry_marker() {
             retry.starts_with("base\n\nRETRY_ATTEMPT: 1\n"),
             "retry attempts keep today's marker value"
         );
-    });
-}
 
-#[test]
-fn retry_local_prompt_records_its_owner_dependencies() {
-    let root = TempRoot::new("retry-read-trace");
-    let contract = contract_with_provider_web_search(root.as_std_path(), "responses");
-    let node = &contract.manifest.flow[0];
-    with_test_context(&contract, root.as_std_path(), |ctx| {
         let other = contract::ReadOwner::Node("other".into());
         ctx.vars.read_recorder().for_owner(other.clone());
         let prompt = crate::context::retry_prompt(ctx, node, "base", 2, Some("invalid")).unwrap();
@@ -2928,10 +2878,6 @@ fn agent_iteration_exhaustion_is_a_typed_fact_not_a_message_substring() {
     // exhaustion: the typed fields (not the message) carry the fact.
     let untyped = StepError::failed("agent", "llm.agent reached max_iterations 3");
     assert_eq!(agent_failure_code(&untyped), AgentFailureCode::ToolFailed);
-}
-
-#[test]
-fn agent_iteration_exhaustion_preserves_validation_fact_and_precedence() {
     // An invalid final response at the iteration boundary keeps both facts
     // while retaining the existing ValidationFailed classification/action.
     let error = iteration_exhaustion(Some("bad json"));
