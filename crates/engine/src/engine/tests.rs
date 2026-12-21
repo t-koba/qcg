@@ -1152,6 +1152,26 @@ fn canonical_config_file(contract: &Contract) -> BTreeMap<String, Value> {
     .expect("canonical inputs")
 }
 
+/// Runs one engine attempt with explicit inputs and options.
+async fn run_with(
+    run_id: impl Into<String>,
+    run_dir: &Utf8Path,
+    contract: Contract,
+    registry: StepRegistry,
+    inputs: BTreeMap<String, Value>,
+    options: RunOptions,
+) -> Result<OutputManifest, EngineError> {
+    Engine::new(registry)
+        .run_with_id(
+            run_id.into(),
+            run_dir.join("meta"),
+            contract,
+            inputs,
+            options,
+        )
+        .await
+}
+
 async fn run_engine_with(
     manifest: Manifest,
     registry: StepRegistry,
@@ -1160,18 +1180,18 @@ async fn run_engine_with(
     max_total_steps: usize,
 ) -> Result<OutputManifest, EngineError> {
     let contract = test_contract(&run_dir, manifest);
-    Engine::new(registry)
-        .run_with_id(
-            format!("test-{}", run_dir.file_name().unwrap_or("run")),
-            run_dir.join("meta"),
-            contract,
-            inputs,
-            RunOptions {
-                max_total_steps,
-                ..run_options(run_dir.join("workspace"))
-            },
-        )
-        .await
+    run_with(
+        format!("test-{}", run_dir.file_name().unwrap_or("run")),
+        &run_dir,
+        contract,
+        registry,
+        inputs,
+        RunOptions {
+            max_total_steps,
+            ..run_options(run_dir.join("workspace"))
+        },
+    )
+    .await
 }
 
 /// Runs `contract` in `run_dir` with no inputs and the default options.
@@ -1181,15 +1201,15 @@ async fn run_in(
     contract: Contract,
     registry: StepRegistry,
 ) -> Result<OutputManifest, EngineError> {
-    Engine::new(registry)
-        .run_with_id(
-            run_id.into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            run_options(run_dir.join("workspace")),
-        )
-        .await
+    run_with(
+        run_id,
+        run_dir,
+        contract,
+        registry,
+        BTreeMap::new(),
+        run_options(run_dir.join("workspace")),
+    )
+    .await
 }
 
 fn foreach_manifest(parallel: i64, child: NodeDef) -> Manifest {
@@ -1692,19 +1712,19 @@ async fn foreach_supports_nested_subflows() {
         registry.register(TestForeachStep);
         registry.register(flaky);
         let contract = test_contract(&run_dir, flow);
-        Engine::new(registry)
-            .run_with_id(
-                format!("test-{name}"),
-                run_dir.join("meta"),
-                contract,
-                BTreeMap::from([("items".into(), json!(["a", "b"]))]),
-                RunOptions {
-                    max_parallel_steps: 8,
-                    ..run_options(run_dir.join("workspace"))
-                },
-            )
-            .await
-            .expect("nested foreach must complete");
+        run_with(
+            format!("test-{name}"),
+            &run_dir,
+            contract,
+            registry,
+            BTreeMap::from([("items".into(), json!(["a", "b"]))]),
+            RunOptions {
+                max_parallel_steps: 8,
+                ..run_options(run_dir.join("workspace"))
+            },
+        )
+        .await
+        .expect("nested foreach must complete");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             4,
@@ -2218,15 +2238,15 @@ async fn parallel_parent_cancellation_settles_reported_sibling_outcomes() {
     options.cancellation = cancellation.clone();
     let run_dir_for_task = run_dir.clone();
     let run = tokio::spawn(async move {
-        Engine::new(registry)
-            .run_with_id(
-                "parallel-parent-cancel-settles-reports".into(),
-                run_dir_for_task.join("meta"),
-                contract,
-                BTreeMap::new(),
-                options,
-            )
-            .await
+        run_with(
+            "parallel-parent-cancel-settles-reports",
+            &run_dir_for_task,
+            contract,
+            registry,
+            BTreeMap::new(),
+            options,
+        )
+        .await
     });
     tokio::time::timeout(crate::test_support::TEST_LIVENESS_GUARD, async {
         loop {
@@ -2282,16 +2302,16 @@ async fn journal_replay_reuses_successful_steps_without_reexecuting_them() {
     let contract = test_contract(&run_dir, manifest);
     let options = || run_options(run_dir.join("workspace"));
     for _ in 0..2 {
-        Engine::new(registry.clone())
-            .run_with_id(
-                "journal-replay".into(),
-                run_dir.join("meta"),
-                contract.clone(),
-                BTreeMap::new(),
-                options(),
-            )
-            .await
-            .expect("both runs should finish");
+        run_with(
+            "journal-replay",
+            &run_dir,
+            contract.clone(),
+            registry.clone(),
+            BTreeMap::new(),
+            options(),
+        )
+        .await
+        .expect("both runs should finish");
     }
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     let events = journal_events(&run_dir);
@@ -2305,16 +2325,16 @@ async fn journal_replay_reuses_successful_steps_without_reexecuting_them() {
     // A changed contract is refused before any step executes.
     let mut drifted = contract;
     drifted.sha256 = "changed".into();
-    let error = Engine::new(registry)
-        .run_with_id(
-            "journal-replay".into(),
-            run_dir.join("meta"),
-            drifted,
-            BTreeMap::new(),
-            options(),
-        )
-        .await
-        .expect_err("changed contract must not resume");
+    let error = run_with(
+        "journal-replay",
+        &run_dir,
+        drifted,
+        registry,
+        BTreeMap::new(),
+        options(),
+    )
+    .await
+    .expect_err("changed contract must not resume");
     assert!(
         error
             .to_string()
@@ -2369,18 +2389,18 @@ async fn run_manifest_with(
     max_parallel_steps: usize,
 ) -> Result<OutputManifest, EngineError> {
     let contract = test_contract(&output_dir, manifest);
-    Engine::new(registry)
-        .run_with_id(
-            format!("test-{}", output_dir.file_name().unwrap_or("run")),
-            output_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                max_parallel_steps,
-                ..run_options(output_dir.join("workspace"))
-            },
-        )
-        .await
+    run_with(
+        format!("test-{}", output_dir.file_name().unwrap_or("run")),
+        &output_dir,
+        contract,
+        registry,
+        BTreeMap::new(),
+        RunOptions {
+            max_parallel_steps,
+            ..run_options(output_dir.join("workspace"))
+        },
+    )
+    .await
 }
 
 fn test_registry() -> StepRegistry {
@@ -2596,8 +2616,11 @@ async fn retry_attempts_match_journal_and_folded_budget() {
     enum Probe {
         Flaky { fail_first: usize, permanent: bool },
         Typed(TypedAgentFailure),
+        Io,
     }
-    for (name, attempts, probe, expected_error) in [
+    // `retries` distinguishes a retryable failure from one that settles
+    // after the first attempt (a non-execution error).
+    for (name, attempts, probe, retries, expected_error) in [
         (
             "retry-transient",
             3,
@@ -2605,6 +2628,7 @@ async fn retry_attempts_match_journal_and_folded_budget() {
                 fail_first: 2,
                 permanent: false,
             },
+            true,
             None,
         ),
         (
@@ -2614,19 +2638,29 @@ async fn retry_attempts_match_journal_and_folded_budget() {
                 fail_first: 0,
                 permanent: true,
             },
+            true,
             Some("flaky failure 2"),
         ),
         (
             "retry-agent-iterations",
             2,
             Probe::Typed(TypedAgentFailure::Iterations),
+            true,
             Some("agent iteration budget exceeded"),
         ),
         (
             "retry-agent-resource",
             2,
             Probe::Typed(TypedAgentFailure::Resource),
+            true,
             Some("agent token budget exceeded"),
+        ),
+        (
+            "retry-non-execution",
+            5,
+            Probe::Io,
+            false,
+            Some("injected io failure"),
         ),
     ] {
         let dir = temp_run_dir(name);
@@ -2653,6 +2687,12 @@ async fn retry_attempts_match_journal_and_folded_budget() {
                 });
                 "test.typed_agent_failure"
             }
+            Probe::Io => {
+                registry.register(IoFailStep {
+                    calls: calls.clone(),
+                });
+                "test.io_fail"
+            }
         };
         let flow = manifest(vec![retry_node("target", kind, attempts, 0, None)]);
         let result = run_engine_with(flow, registry, BTreeMap::new(), dir.clone(), 100).await;
@@ -2662,60 +2702,15 @@ async fn retry_attempts_match_journal_and_folded_budget() {
                 result.expect("last attempt must succeed");
             }
         }
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            attempts as usize,
-            "{name} attempts"
-        );
+        let calls_made = if retries { attempts as usize } else { 1 };
+        assert_eq!(calls.load(Ordering::SeqCst), calls_made, "{name} calls");
         assert_eq!(
             retry_event_count(&journal_events(&dir), "target"),
-            attempts as usize - 1,
+            calls_made - 1,
             "{name} retries"
         );
-        assert_budget_charges(&dir, attempts as usize);
+        assert_budget_charges(&dir, calls_made);
     }
-}
-
-#[tokio::test]
-async fn non_execution_errors_fail_fast_without_retry() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let manifest = manifest(vec![retry_node("iofail", "test.io_fail", 5, 0, None)]);
-    let run_dir = temp_run_dir("retry-non-execution");
-    let mut registry = StepRegistry::new();
-    registry.register(IoFailStep {
-        calls: Arc::clone(&calls),
-    });
-    run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
-        .await
-        .expect_err("non-execution errors should fail without retry");
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let events = journal_events(&run_dir);
-    assert_eq!(retry_event_count(&events, "iofail"), 0);
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test(start_paused = true)]
-async fn per_attempt_timeout_fails_slow_nodes() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let flaky = FlakyStep {
-        calls: Arc::clone(&calls),
-        slow_secs: 30,
-        ..Default::default()
-    };
-    let manifest = manifest(vec![retry_node("slow", "test.flaky", 1, 0, Some(1))]);
-    let run_dir = temp_run_dir("retry-timeout");
-    let mut registry = StepRegistry::new();
-    registry.register(flaky);
-    let error = run_engine_with(manifest, registry, BTreeMap::new(), run_dir.clone(), 100)
-        .await
-        .expect_err("slow nodes should hit the per-attempt timeout");
-    assert!(error.to_string().contains("timed out after 1s"));
-    assert!(
-        is_timed_out(&error, 1),
-        "timeout must classify distinctly from ordinary failures, got: {error}"
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let _ = std::fs::remove_dir_all(&run_dir);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2976,13 +2971,15 @@ async fn elapsed_overrun_in_run_succeeded_hook_does_not_commit_success() {
 #[tokio::test(start_paused = true)]
 async fn deadline_precedence_is_deterministic() {
     // E11: the earlier of node timeout and run elapsed deadline wins,
-    // and a parent cancel wins over both.
+    // and a parent cancel wins over both. Every case also proves the
+    // timed-out attempt is not retried.
     async fn run_case(
         name: &str,
         elapsed: Option<u64>,
         timeout: Option<u64>,
         cancel_after_ms: Option<u64>,
-    ) -> EngineError {
+    ) -> (EngineError, usize) {
+        let calls = Arc::new(AtomicUsize::new(0));
         let mut manifest = manifest(vec![retry_node(
             "slow",
             "test.cooperative_wait",
@@ -2994,7 +2991,7 @@ async fn deadline_precedence_is_deterministic() {
         let run_dir = temp_run_dir(name);
         let contract = test_contract(&run_dir, manifest);
         let mut registry = StepRegistry::new();
-        registry.register(CooperativeWaitStep::new());
+        registry.register(CooperativeWaitStep::counting(Arc::clone(&calls)));
         let cancellation = CancellationToken::new();
         if let Some(delay_ms) = cancel_after_ms {
             let token = cancellation.clone();
@@ -3003,37 +3000,42 @@ async fn deadline_precedence_is_deterministic() {
                 token.cancel();
             });
         }
-        let result = Engine::new(registry)
-            .run_with_id(
-                name.into(),
-                run_dir.join("meta"),
-                contract,
-                BTreeMap::new(),
-                RunOptions {
-                    cancellation,
-                    ..run_options(run_dir.join("workspace"))
-                },
-            )
-            .await
-            .expect_err("the run must stop on a deadline");
+        let result = run_with(
+            name,
+            &run_dir,
+            contract,
+            registry,
+            BTreeMap::new(),
+            RunOptions {
+                cancellation,
+                ..run_options(run_dir.join("workspace"))
+            },
+        )
+        .await
+        .expect_err("the run must stop on a deadline");
         let _ = std::fs::remove_dir_all(&run_dir);
-        result
+        (result, calls.load(Ordering::SeqCst))
     }
 
     // Elapsed (1s) fires before the node timeout (10s).
-    let error = run_case("deadline-elapsed-first", Some(1), Some(10), None).await;
+    let (error, _) = run_case("deadline-elapsed-first", Some(1), Some(10), None).await;
     assert!(
         is_elapsed_failure(&error, 1),
         "the elapsed deadline must win over a later node timeout: {error}"
     );
     // Node timeout (1s) fires before the elapsed deadline (10s).
-    let error = run_case("deadline-timeout-first", Some(10), Some(1), None).await;
+    let (error, calls) = run_case("deadline-timeout-first", Some(10), Some(1), None).await;
     assert!(
         is_timed_out(&error, 1),
         "the node timeout must win over a later elapsed deadline: {error}"
     );
+    assert!(
+        error.to_string().contains("timed out after 1s"),
+        "the timeout must name its limit: {error}"
+    );
+    assert_eq!(calls, 1, "the timed-out attempt must not retry");
     // A parent cancel wins over the elapsed deadline.
-    let error = run_case("deadline-cancel-first", Some(10), Some(30), Some(300)).await;
+    let (error, _) = run_case("deadline-cancel-first", Some(10), Some(30), Some(300)).await;
     assert!(
         error.is_canceled(),
         "a parent cancel must win over a later deadline: {error}"
@@ -3185,19 +3187,19 @@ async fn node_timeout_stops_only_the_node_and_adopts_cooperative_settlement() {
         observed_stop: Arc::clone(&observed_stop),
     });
     let run_cancellation = CancellationToken::new();
-    let error = Engine::new(registry)
-        .run_with_id(
-            "node-timeout-cooperative".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                cancellation: run_cancellation.clone(),
-                ..run_options(run_dir.join("workspace"))
-            },
-        )
-        .await
-        .expect_err("cooperative stop still fails the timed-out node");
+    let error = run_with(
+        "node-timeout-cooperative",
+        &run_dir,
+        contract,
+        registry,
+        BTreeMap::new(),
+        RunOptions {
+            cancellation: run_cancellation.clone(),
+            ..run_options(run_dir.join("workspace"))
+        },
+    )
+    .await
+    .expect_err("cooperative stop still fails the timed-out node");
     assert!(
         error.to_string().contains("stopped cooperatively"),
         "grace-period settlement must be adopted, got: {error}"
@@ -3270,19 +3272,19 @@ async fn parent_cancel_case(name: &str, max_attempts: u32, timeout_secs: Option<
         canceller.cancel();
     });
     let started = std::time::Instant::now();
-    let error = Engine::new(registry)
-        .run_with_id(
-            name.into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                cancellation: run_cancellation,
-                ..run_options(run_dir.join("workspace"))
-            },
-        )
-        .await
-        .expect_err("parent cancel must stop the run");
+    let error = run_with(
+        name,
+        &run_dir,
+        contract,
+        registry,
+        BTreeMap::new(),
+        RunOptions {
+            cancellation: run_cancellation,
+            ..run_options(run_dir.join("workspace"))
+        },
+    )
+    .await
+    .expect_err("parent cancel must stop the run");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(10),
         "parent cancel must not wait out the node work"
@@ -3484,57 +3486,45 @@ async fn step_failed_hooks_observe_a_failed_settlement() {
 
 #[tokio::test]
 async fn settled_hooks_execute_once_and_replay_across_resume() {
-    // A run_started hook that settles - succeeded or warned - is replayed by
-    // marker on a later resume, never executed again.
-    for (name, hook_kind, expected_calls, markers) in [
-        ("hooks-once", "test.pass", 2, &["hook.run_started.seed"][..]),
-        (
-            "hooks-warn-hitl",
-            "test.check_fail",
-            1,
-            &["hook_replayed", "hook_failed"][..],
-        ),
-    ] {
-        let run_dir = temp_run_dir(name);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut registry = StepRegistry::new();
-        registry.register(TestPassStep {
-            calls: Some(Arc::clone(&calls)),
-        });
-        registry.register(TestCheckFailStep);
-        let mut manifest = manifest(vec![node("build", "test.pass")]);
-        manifest
-            .hooks
-            .run_started
-            .push(hook("seed", hook_kind, HookErrorPolicy::Warn));
-        let contract = test_contract(&run_dir, manifest);
-        let options = || run_options(run_dir.join("workspace"));
-        for pass in 0..2 {
-            Engine::new(registry.clone())
-                .run_with_id(
-                    name.into(),
-                    run_dir.join("meta"),
-                    contract.clone(),
-                    BTreeMap::new(),
-                    options(),
-                )
-                .await
-                .unwrap_or_else(|error| panic!("{name} pass {pass}: {error}"));
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                expected_calls,
-                "{name}: the settled hook must execute once and replay, not rerun"
-            );
-        }
-        let journal = journal_text(&run_dir);
-        for marker in markers {
-            assert!(
-                journal.contains(marker),
-                "{name}: missing {marker}: {journal}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&run_dir);
+    // A run_started hook that settles is replayed by marker on a later
+    // resume, never executed again. The interaction-driven variant lives in
+    // `warned_run_started_hook_does_not_rerun_after_hitl_resume`.
+    let run_dir = temp_run_dir("hooks-once");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = StepRegistry::new();
+    registry.register(TestPassStep {
+        calls: Some(Arc::clone(&calls)),
+    });
+    let mut manifest = manifest(vec![node("build", "test.pass")]);
+    manifest
+        .hooks
+        .run_started
+        .push(hook("seed", "test.pass", HookErrorPolicy::Warn));
+    let contract = test_contract(&run_dir, manifest);
+    let options = || run_options(run_dir.join("workspace"));
+    for pass in 0..2 {
+        run_with(
+            "hooks-once",
+            &run_dir,
+            contract.clone(),
+            registry.clone(),
+            BTreeMap::new(),
+            options(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("hooks-once pass {pass}: {error}"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the settled hook must execute once and replay, not rerun"
+        );
     }
+    let journal = journal_text(&run_dir);
+    assert!(
+        journal.contains("hook.run_started.seed"),
+        "missing hook.run_started.seed: {journal}"
+    );
+    let _ = std::fs::remove_dir_all(&run_dir);
 }
 
 #[tokio::test]
@@ -3581,16 +3571,16 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
         ..run_options(run_dir.join("workspace"))
     };
 
-    let suspended = Engine::new(registry.clone())
-        .run_with_id(
-            "hooks-warn-hitl".into(),
-            run_dir.join("meta"),
-            contract.clone(),
-            BTreeMap::new(),
-            options(BTreeMap::new()),
-        )
-        .await
-        .expect_err("the unanswered interaction must suspend the run");
+    let suspended = run_with(
+        "hooks-warn-hitl",
+        &run_dir,
+        contract.clone(),
+        registry.clone(),
+        BTreeMap::new(),
+        options(BTreeMap::new()),
+    )
+    .await
+    .expect_err("the unanswered interaction must suspend the run");
     match suspended {
         EngineError::NeedsUser {
             question_id,
@@ -3607,19 +3597,19 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
         "the warned run_started hook executes once before the suspension"
     );
 
-    Engine::new(registry)
-        .run_with_id(
-            "hooks-warn-hitl".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            options(BTreeMap::from([(
-                "hitl-question".into(),
-                json!({ "answer": "yes" }),
-            )])),
-        )
-        .await
-        .expect("the answered interaction must resume to completion");
+    run_with(
+        "hooks-warn-hitl",
+        &run_dir,
+        contract,
+        registry,
+        BTreeMap::new(),
+        options(BTreeMap::from([(
+            "hitl-question".into(),
+            json!({ "answer": "yes" }),
+        )])),
+    )
+    .await
+    .expect("the answered interaction must resume to completion");
     assert_eq!(
         hook_calls.load(Ordering::SeqCst),
         1,
@@ -3648,6 +3638,10 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
             .iter()
             .any(|event| event["t"] == "run_finished" && event["status"] == "success"),
         "the resumed run must complete successfully: {events:?}"
+    );
+    assert!(
+        journal_text(&run_dir).contains("hook_failed"),
+        "the warned hook failure must stay durable"
     );
 }
 
@@ -3895,16 +3889,16 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
         answers,
         ..run_options(run_dir.join("workspace"))
     };
-    let error = Engine::new(registry.clone())
-        .run_with_id(
-            "parallel-hitl".into(),
-            run_dir.join("meta"),
-            contract.clone(),
-            BTreeMap::new(),
-            options(BTreeMap::new()),
-        )
-        .await
-        .expect_err("the fast question must suspend the wave");
+    let error = run_with(
+        "parallel-hitl",
+        &run_dir,
+        contract.clone(),
+        registry.clone(),
+        BTreeMap::new(),
+        options(BTreeMap::new()),
+    )
+    .await
+    .expect_err("the fast question must suspend the wave");
     assert!(
         matches!(error, EngineError::NeedsUser { .. }),
         "the wave must suspend, not fail: {error}"
@@ -3931,29 +3925,29 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
     );
     assert!(!state.nodes.contains_key(&model::NodePath::root("slow")));
     // The saved question wins over the replay guard, without re-entering either owner.
-    let unanswered = Engine::new(registry.clone())
-        .run_with_id(
-            "parallel-hitl".into(),
-            run_dir.join("meta"),
-            contract.clone(),
-            BTreeMap::new(),
-            options(BTreeMap::new()),
-        )
-        .await;
+    let unanswered = run_with(
+        "parallel-hitl",
+        &run_dir,
+        contract.clone(),
+        registry.clone(),
+        BTreeMap::new(),
+        options(BTreeMap::new()),
+    )
+    .await;
     assert!(matches!(unanswered, Err(EngineError::NeedsUser { .. })));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     // Answering grants no authority to replay an unknown-effect sibling.
     let mut answers = BTreeMap::new();
     answers.insert("q-fast".to_string(), json!({ "answer": "yes" }));
-    let resumed = Engine::new(registry)
-        .run_with_id(
-            "parallel-hitl".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            options(answers),
-        )
-        .await;
+    let resumed = run_with(
+        "parallel-hitl",
+        &run_dir,
+        contract,
+        registry,
+        BTreeMap::new(),
+        options(answers),
+    )
+    .await;
     if !replay_safe {
         let error = resumed.unwrap_err();
         assert!(matches!(
@@ -4229,16 +4223,16 @@ async fn resume_marker_follows_verification_and_preserves_file_updates() {
     });
     let run_id = format!("file-e2e-{}", run_dir.file_name().unwrap_or("run"));
     for (inputs, expect_resumed) in [(canonical.clone(), false), (canonical, true)] {
-        Engine::new(registry.clone())
-            .run_with_id(
-                run_id.clone(),
-                run_dir.join("meta"),
-                contract.clone(),
-                inputs,
-                run_options(run_dir.join("workspace")),
-            )
-            .await
-            .expect("both runs should succeed");
+        run_with(
+            run_id.clone(),
+            &run_dir,
+            contract.clone(),
+            registry.clone(),
+            inputs,
+            run_options(run_dir.join("workspace")),
+        )
+        .await
+        .expect("both runs should succeed");
         let bytes = std::fs::read(run_dir.join("workspace/files/config_file/config.txt"))
             .expect("input should exist");
         assert_eq!(bytes, b"updated", "the step update must survive resume");
@@ -4264,16 +4258,16 @@ async fn resume_marker_follows_verification_and_preserves_file_updates() {
         relative: "pinned.txt",
         bytes: b"pinned-original",
     });
-    Engine::new(registry.clone())
-        .run_with_id(
-            run_id.clone(),
-            run_dir.join("meta"),
-            contract.clone(),
-            BTreeMap::new(),
-            options(),
-        )
-        .await
-        .expect("first run should succeed");
+    run_with(
+        run_id.clone(),
+        &run_dir,
+        contract.clone(),
+        registry.clone(),
+        BTreeMap::new(),
+        options(),
+    )
+    .await
+    .expect("first run should succeed");
     let journal_path = run_dir.join("meta/journal.jsonl");
     let before_text =
         std::fs::read_to_string(journal_path.as_std_path()).expect("journal should be readable");
@@ -4289,16 +4283,16 @@ async fn resume_marker_follows_verification_and_preserves_file_updates() {
         b"forged",
     )
     .expect("tamper should write");
-    let error = Engine::new(registry)
-        .run_with_id(
-            run_id,
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            options(),
-        )
-        .await
-        .expect_err("a tampered pinned file must refuse resume");
+    let error = run_with(
+        run_id,
+        &run_dir,
+        contract,
+        registry,
+        BTreeMap::new(),
+        options(),
+    )
+    .await
+    .expect_err("a tampered pinned file must refuse resume");
     assert!(
         error.to_string().contains("cannot safely resume"),
         "tampered resume must fail closed, got: {error}"
@@ -4584,19 +4578,19 @@ async fn a_suspension_journals_the_files_the_attempt_wrote() {
         registry.register(TestOutputStampStep);
         registry.register(TestForeachStep);
         registry.register(step);
-        let error = Engine::new(registry)
-            .run_with_id(
-                name.into(),
-                dir.join("meta"),
-                test_contract(&dir, flow),
-                inputs,
-                RunOptions {
-                    max_parallel_steps: 2,
-                    ..run_options(dir.join("workspace"))
-                },
-            )
-            .await
-            .expect_err(name);
+        let error = run_with(
+            name,
+            &dir,
+            test_contract(&dir, flow),
+            registry,
+            inputs,
+            RunOptions {
+                max_parallel_steps: 2,
+                ..run_options(dir.join("workspace"))
+            },
+        )
+        .await
+        .expect_err(name);
         assert!(
             matches!(error, EngineError::NeedsUser { .. }),
             "{name}: {error}"
@@ -4725,19 +4719,19 @@ async fn canceled_failure_does_not_append_elapsed_breach() {
     let contract = test_contract(&run_dir, manifest);
     let cancellation = CancellationToken::new();
     cancellation.cancel();
-    let error = Engine::new(test_registry())
-        .run_with_id(
-            "cancel-no-elapsed".into(),
-            run_dir.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                cancellation,
-                ..run_options(run_dir.join("workspace"))
-            },
-        )
-        .await
-        .expect_err("canceled run must fail");
+    let error = run_with(
+        "cancel-no-elapsed",
+        &run_dir,
+        contract,
+        test_registry(),
+        BTreeMap::new(),
+        RunOptions {
+            cancellation,
+            ..run_options(run_dir.join("workspace"))
+        },
+    )
+    .await
+    .expect_err("canceled run must fail");
     assert!(
         error.is_canceled(),
         "pre-canceled run must report canceled, got: {error}"
@@ -5505,18 +5499,18 @@ async fn boundary_yield_drains_the_wave_and_defers_to_hitl() {
         completed: Arc::new(AtomicUsize::new(0)),
     });
     let contract = test_contract(&root, manifest(vec![node("prompt", "test.boundary_probe")]));
-    let result = Engine::new(registry)
-        .run_with_id(
-            "hitl-race".into(),
-            root.join("meta"),
-            contract,
-            BTreeMap::new(),
-            RunOptions {
-                scheduler_yield: token,
-                ..run_options(root.join("workspace"))
-            },
-        )
-        .await;
+    let result = run_with(
+        "hitl-race",
+        &root,
+        contract,
+        registry,
+        BTreeMap::new(),
+        RunOptions {
+            scheduler_yield: token,
+            ..run_options(root.join("workspace"))
+        },
+    )
+    .await;
     assert!(
         matches!(result, Err(EngineError::NeedsUser { .. })),
         "{result:?}"
@@ -5564,16 +5558,16 @@ async fn active_elapsed_exhausted_or_crashed_run_starts_no_side_effects() {
         registry.register(TestPassStep {
             calls: Some(calls.clone()),
         });
-        let error = Engine::new(registry)
-            .run_with_id(
-                "active-exhaustion".into(),
-                meta.clone(),
-                contract,
-                BTreeMap::new(),
-                run_options(run_dir.join("workspace")),
-            )
-            .await
-            .unwrap_err();
+        let error = run_with(
+            "active-exhaustion",
+            &run_dir,
+            contract,
+            registry,
+            BTreeMap::new(),
+            run_options(run_dir.join("workspace")),
+        )
+        .await
+        .unwrap_err();
         // The exhausted allowance left no time for a step, so the run
         // reports that the limit expired before the next step could start
         // instead of naming a step that ran out of time (E11).
@@ -5691,16 +5685,16 @@ async fn active_elapsed_ledger_keeps_subseconds_and_one_interval_per_wave() {
         node("b", "test.episode_probe"),
     ]);
     wave.parallel = vec!["a".into(), "b".into()];
-    Engine::new(registry)
-        .run_with_id(
-            "parallel".into(),
-            run_dir.join("meta"),
-            test_contract(&run_dir, wave),
-            BTreeMap::new(),
-            options,
-        )
-        .await
-        .unwrap();
+    run_with(
+        "parallel",
+        &run_dir,
+        test_contract(&run_dir, wave),
+        registry,
+        BTreeMap::new(),
+        options,
+    )
+    .await
+    .unwrap();
     let events = crate::read_journal_values(
         &run_dir.join("meta/journal.jsonl"),
         crate::JournalLimits::default(),
