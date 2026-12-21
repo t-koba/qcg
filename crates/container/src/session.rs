@@ -273,6 +273,24 @@ fn spawn_detached_cleanup(session: Session, config_path: Option<PathBuf>) {
     });
 }
 
+/// One cleanup attempt, shared by the detached thread and the inline
+/// fallback: a teardown failure is recorded and logged with its identity,
+/// and the config file is removed regardless.
+fn finish_cleanup(
+    session: &Session,
+    config_path: Option<&std::path::Path>,
+    operation: &'static str,
+    message: &'static str,
+) {
+    if let Err(error) = teardown_sync_inner(session) {
+        record_cleanup_failure();
+        session.warn_teardown("container_teardown_failed", operation, &error, message);
+    }
+    if let Some(path) = config_path {
+        remove_container_config(session, path);
+    }
+}
+
 fn spawn_cleanup_with(
     session: Session,
     config_path: Option<PathBuf>,
@@ -282,18 +300,12 @@ fn spawn_cleanup_with(
     let thread_session = session.clone();
     let thread_config = config_path.clone();
     let spawned = spawn(Box::new(move || {
-        if let Err(error) = teardown_sync_inner(&thread_session) {
-            record_cleanup_failure();
-            thread_session.warn_teardown(
-                "container_teardown_failed",
-                "detached_teardown",
-                &error,
-                "detached container teardown failed",
-            );
-        }
-        if let Some(path) = &thread_config {
-            remove_container_config(&thread_session, path);
-        }
+        finish_cleanup(
+            &thread_session,
+            thread_config.as_deref(),
+            "detached_teardown",
+            "detached container teardown failed",
+        );
         OUTSTANDING_CLEANUPS.fetch_sub(1, Ordering::AcqRel);
     }));
     if !spawned {
@@ -303,18 +315,12 @@ fn spawn_cleanup_with(
                 hook();
             }
         });
-        if let Err(error) = teardown_sync_inner(&session) {
-            record_cleanup_failure();
-            session.warn_teardown(
-                "container_teardown_failed",
-                "inline_teardown",
-                &error,
-                "inline container teardown failed",
-            );
-        }
-        if let Some(path) = config_path {
-            remove_container_config(&session, &path);
-        }
+        finish_cleanup(
+            &session,
+            config_path.as_deref(),
+            "inline_teardown",
+            "inline container teardown failed",
+        );
         OUTSTANDING_CLEANUPS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -548,8 +554,8 @@ async fn teardown_inner(session: &Session) -> Result<(), TeardownFailure> {
         .into_iter()
         .enumerate()
     {
-        let result =
-            run_admin_timed_vec(&argv, session.timeouts.stop(), &session.name, stage).await;
+        let parts: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let result = run_admin_timed(&parts, session.timeouts.stop(), &session.name, stage).await;
         check_teardown_step(session, index, stage, result)?;
     }
     session.close("released");
@@ -702,6 +708,21 @@ pub(crate) struct AdminOutput {
     pub(crate) stdout: String,
 }
 
+/// A daemon client command with the inherited environment reduced to PATH
+/// and HOME: clients resolve sockets and config without a home directory,
+/// but preserve HOME when set so existing client setups keep working.
+fn cli_command(bin: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(bin);
+    command.env_clear().kill_on_drop(true);
+    if let Ok(path) = std::env::var("PATH") {
+        command.env("PATH", path);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        command.env("HOME", home);
+    }
+    command
+}
+
 pub(crate) async fn run_admin(
     argv: &[String],
     timeout: std::time::Duration,
@@ -719,22 +740,12 @@ pub(crate) async fn run_admin(
             instance: instance.to_string(),
             detail: "admin command is empty".into(),
         })?;
-    let mut command = tokio::process::Command::new(bin);
+    let mut command = cli_command(bin);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        command.env("PATH", path);
-    }
-    // Daemon clients resolve sockets and config without a home directory,
-    // but preserve HOME when set so existing client setups keep working.
-    if let Ok(home) = std::env::var("HOME") {
-        command.env("HOME", home);
-    }
-    command.kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
     let mut child = AsyncChild::new(command.spawn()?);
     let mut stdout = child.child.as_mut().unwrap().stdout.take().unwrap();
     let mut stderr = child.child.as_mut().unwrap().stderr.take().unwrap();
@@ -770,15 +781,6 @@ pub(crate) async fn run_admin(
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: String = stderr
-            .trim()
-            .chars()
-            .rev()
-            .take(500)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
         // Creation stages only: an existing-name report means the name
         // belongs to another provisioning attempt and must never be
         // adopted for teardown (D01).
@@ -791,7 +793,7 @@ pub(crate) async fn run_admin(
         return Err(ContainerError::StageFailed {
             stage,
             instance: instance.to_string(),
-            detail: format!("exit {}: {tail}", output.status),
+            detail: format!("exit {}: {}", output.status, stderr_tail(&output.stderr)),
         });
     }
     Ok(AdminOutput {
@@ -814,20 +816,12 @@ async fn run_admin_timed(
     let Some((bin, args)) = cmd.split_first() else {
         return Err(TeardownCause::Empty);
     };
-    let mut command = tokio::process::Command::new(*bin);
+    let mut command = cli_command(bin);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        command.env("PATH", path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        command.env("HOME", home);
-    }
-    command.kill_on_drop(true);
+        .stderr(std::process::Stdio::piped());
     let child = command.spawn().map_err(TeardownCause::Spawn)?;
     let mut child = AsyncChild::new(child);
     // Drain while waiting: even a healthy client can fill its stderr pipe.
@@ -948,16 +942,6 @@ fn stderr_tail(stderr: &[u8]) -> String {
         .collect()
 }
 
-async fn run_admin_timed_vec(
-    argv: &[String],
-    timeout: std::time::Duration,
-    instance: &str,
-    stage: &'static str,
-) -> Result<(), TeardownCause> {
-    let parts: Vec<&str> = argv.iter().map(String::as_str).collect();
-    run_admin_timed(&parts, timeout, instance, stage).await
-}
-
 /// Waits for instance readiness by probing execution itself instead of
 /// parsing daemon-specific status output.
 async fn wait_ready(
@@ -986,20 +970,12 @@ async fn wait_ready(
                 detail: "probe command is empty".into(),
             });
         };
-        let mut command = tokio::process::Command::new(bin);
+        let mut command = cli_command(bin);
         command
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .env_clear();
-        if let Ok(path) = std::env::var("PATH") {
-            command.env("PATH", path);
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            command.env("HOME", home);
-        }
-        command.kill_on_drop(true);
+            .stderr(std::process::Stdio::null());
         if let Ok(child) = command.spawn() {
             let mut child = AsyncChild::new(child);
             let status = tokio::select! {
