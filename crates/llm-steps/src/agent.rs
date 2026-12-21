@@ -239,11 +239,9 @@ impl StepExecutor for LlmAgentStep {
                 StepError::failed(&node.id, format!("invalid agent checkpoint: {error}"))
             })?;
         validate_agent_checkpoint(&node.id, checkpoint.as_ref())?;
-        if let Some(stored) = checkpoint.as_ref()
-            && let (Some(_pending), Some(confirm)) = (
-                stored.pending_side_effect.as_ref(),
-                stored.pending_confirm.as_ref(),
-            )
+        if let Some(confirm) = checkpoint
+            .as_ref()
+            .and_then(|stored| stored.pending_confirm.as_ref())
         {
             // Waiting-for-confirmation resume: re-emit the exact stored
             // operation when still undecided, so the model never
@@ -364,6 +362,12 @@ impl StepExecutor for LlmAgentStep {
             }
         }
         let tool_specs = AgentToolSpecs::new(ctx, &params.tools)?;
+        let tool_event_limit = ctx
+            .run
+            .contract
+            .manifest
+            .audit
+            .tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits);
         let mut tokens_total = stored.map_or(0, |checkpoint| checkpoint.tokens_total);
         let mut tool_calls_total = stored.map_or(0, |checkpoint| checkpoint.tool_calls_total);
         let mut tool_call_counts = stored
@@ -397,18 +401,6 @@ impl StepExecutor for LlmAgentStep {
         // stay redacted and fail closed downstream.
         let resumed_pending: Option<ChatToolCall> = checkpoint.as_ref().and_then(|stored| {
             let pending = stored.pending_side_effect.clone()?;
-            let approved = match stored.pending_confirm.as_ref() {
-                // Interrupted after execution started: the guard owns the
-                // decision, never the entry checkpoint.
-                None => true,
-                // Only an explicit approval resumes.
-                Some(confirm) => {
-                    matches!(ctx.run.confirmations.get(&confirm.id), Some(true))
-                }
-            };
-            if !approved {
-                return None;
-            }
             let operation_id = engine::operation_id_for(&ctx.run.run_id, &node.id, &pending.id);
             let sidecar = ctx
                 .run
@@ -435,7 +427,7 @@ impl StepExecutor for LlmAgentStep {
         // alias).
         if let Some(suspended) = checkpoint
             .as_ref()
-            .and_then(|stored| stored.pending_mcp_call.clone())
+            .and_then(|stored| stored.pending_mcp_call.as_ref())
             .filter(|suspended| suspended.builtin)
         {
             if suspended.content_hash.is_empty() {
@@ -479,6 +471,10 @@ impl StepExecutor for LlmAgentStep {
         }
         let resumed_user = resumed_builtin_call(checkpoint.as_ref());
         let mut last_validation_error = None;
+        let services = AgentToolServices {
+            runtime: &self.runtime,
+            guardrails: &params.guardrails,
+        };
         for turn in first_turn..max_turns {
             enforce_agent_transcript_limit(ctx, node, &mut messages, None)?;
             let turn_start_messages = messages.clone();
@@ -496,8 +492,16 @@ impl StepExecutor for LlmAgentStep {
                 && !resumed_this_turn
                 && !resumed_mcp_this_turn
                 && resumed_user.is_some();
-            let resumed_call_this_turn =
-                resumed_this_turn || resumed_mcp_this_turn || resumed_user_this_turn;
+            let resumed_call = if resumed_this_turn {
+                resumed_pending.clone()
+            } else if resumed_mcp_this_turn {
+                resumed_mcp.clone().map(suspended_tool_call)
+            } else if resumed_user_this_turn {
+                resumed_user.clone().map(suspended_tool_call)
+            } else {
+                None
+            };
+            let resumed_call_this_turn = resumed_call.is_some();
             // No separate `resuming_approved_side_effect` marker: the stored
             // call executes below without an LLM round-trip, and the
             // `before_side_effect` checkpoint recorded just before
@@ -541,29 +545,17 @@ impl StepExecutor for LlmAgentStep {
                 )?;
             }
             let mut offered_mcp = BTreeMap::new();
-            let (text_parts, tool_calls, stop, next_provider_state) = if resumed_call_this_turn {
-                // Execute the exact stored call without asking the model to
-                // regenerate it (A06/A07/E08).
-                let resumed_call = if resumed_this_turn {
-                    resumed_pending.clone().ok_or_else(|| {
-                        StepError::failed(&node.id, "resumed turn has no pending call")
-                    })?
-                } else if resumed_mcp_this_turn {
-                    suspended_tool_call(resumed_mcp.clone().ok_or_else(|| {
-                        StepError::failed(&node.id, "resumed turn has no suspended MCP call")
-                    })?)
+            let (text_parts, tool_calls, stop, next_provider_state) =
+                if let Some(resumed_call) = resumed_call {
+                    // Execute the exact stored call without asking the model
+                    // to regenerate it (A06/A07/E08).
+                    (
+                        Vec::new(),
+                        vec![resumed_call],
+                        llm::StopReason::ToolUse,
+                        None,
+                    )
                 } else {
-                    suspended_tool_call(resumed_user.clone().ok_or_else(|| {
-                        StepError::failed(&node.id, "resumed turn has no suspended user call")
-                    })?)
-                };
-                (
-                    Vec::new(),
-                    vec![resumed_call],
-                    llm::StopReason::ToolUse,
-                    None,
-                )
-            } else {
                 mcp_tools.refresh(node).await?;
                 let (tool_specs, revisions) = tool_specs.snapshot(&mcp_tools);
                 offered_mcp = revisions;
@@ -664,8 +656,8 @@ impl StepExecutor for LlmAgentStep {
                 )?;
                 return Err(error);
             }
+            let text = text_parts.join("\n");
             if tool_calls.is_empty() {
-                let text = text_parts.join("\n");
                 let value = match parse_agent_final(&node.id, &text, response_schema.as_ref()) {
                     Ok(value) => value,
                     Err(error) => {
@@ -717,14 +709,14 @@ impl StepExecutor for LlmAgentStep {
                     &value,
                 )
                 .await?;
-                let content = serde_json::to_vec(&value)?;
-                let mut files =
-                    write_output_file(ctx, node, params.output_file.as_deref(), &content).await?;
-                files.extend(written_files.reported());
-                return Ok(StepOutcome::Success {
-                    output: Some(value),
-                    files,
-                });
+                return finish_agent_success(
+                    ctx,
+                    node,
+                    params.output_file.as_deref(),
+                    value,
+                    &written_files,
+                )
+                .await;
             }
             last_validation_error = None;
             if tool_calls.len() > 1
@@ -769,10 +761,7 @@ impl StepExecutor for LlmAgentStep {
             } else if !(resumed_call_this_turn
                 && messages.last().is_some_and(ChatMessage::has_anthropic_state))
             {
-                messages.push(ChatMessage::assistant_tool_calls(
-                    text_parts.join("\n"),
-                    tool_calls.clone(),
-                ));
+                messages.push(ChatMessage::assistant_tool_calls(text, tool_calls.clone()));
             }
             for call in tool_calls {
                 let tool_started = Instant::now();
@@ -843,9 +832,8 @@ impl StepExecutor for LlmAgentStep {
                 } else {
                     offered_mcp.get(call.name.as_str())
                 };
-                let is_mcp = params.tools.iter().any(|tool| {
-                    matches!(tool, ToolDecl::Mcp { name, .. } if name == &call.name)
-                });
+                let is_mcp =
+                    matches!(agent_tool(&params.tools, &call.name), Some(ToolDecl::Mcp { .. }));
                 let dispatched = is_mcp && mcp_call_has_dispatch_state(
                     ctx, node, &call.id
                 );
@@ -898,7 +886,7 @@ impl StepExecutor for LlmAgentStep {
                     )?;
                     return Err(error);
                 }
-                if let Err(error) = apply_guardrails(
+                let tool_input_error = match apply_guardrails(
                     ctx,
                     node,
                     &params.guardrails,
@@ -908,25 +896,10 @@ impl StepExecutor for LlmAgentStep {
                 )
                 .await
                 {
-                    recover_tool_call(
-                        ctx,
-                        node,
-                        &params.tools,
-                        &call,
-                        error,
-                        AgentToolCallFailure {
-                            code: AgentFailureCode::GuardrailRejected,
-                            phase: ToolCallPhase::InputGuardrail,
-                            tool_error_code: ToolCallErrorCode::GuardrailRejected,
-                            call_number,
-                            retryable: true,
-                            started: tool_started,
-                        },
-                        &mut messages,
-                    )?;
-                    continue;
-                }
-                if let Err(error) = scan_llm_text(ctx, node, &serde_json::to_string(&call.args)?) {
+                    Ok(()) => scan_llm_text(ctx, node, &serde_json::to_string(&call.args)?).err(),
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = tool_input_error {
                     recover_tool_call(
                         ctx,
                         node,
@@ -994,10 +967,6 @@ impl StepExecutor for LlmAgentStep {
                     )?;
                     return Err(error);
                 }
-                let services = AgentToolServices {
-                    runtime: &self.runtime,
-                    guardrails: &params.guardrails,
-                };
                 let outcome = match execute_agent_tool(
                     ctx,
                     node,
@@ -1084,7 +1053,7 @@ impl StepExecutor for LlmAgentStep {
                                 None,
                                 tool_started,
                             ),
-                            ctx.run.contract.manifest.audit.tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
+                            tool_event_limit,
                         )?;
                         ctx.journal.event("tool_call", event).step_err(&node.id)?;
                         ctx.journal
@@ -1097,15 +1066,14 @@ impl StepExecutor for LlmAgentStep {
                                 }),
                             )
                             .step_err(&node.id)?;
-                        let content = serde_json::to_vec(&value)?;
-                        let mut files =
-                            write_output_file(ctx, node, params.output_file.as_deref(), &content)
-                                .await?;
-                        files.extend(written_files.reported());
-                        return Ok(StepOutcome::Success {
-                            output: Some(value),
-                            files,
-                        });
+                        return finish_agent_success(
+                            ctx,
+                            node,
+                            params.output_file.as_deref(),
+                            value,
+                            &written_files,
+                        )
+                        .await;
                     }
                     AgentToolOutcome::NeedsUser(question) => {
                         let event = tool_call_event(
@@ -1120,7 +1088,7 @@ impl StepExecutor for LlmAgentStep {
                                 None,
                                 tool_started,
                             ),
-                            ctx.run.contract.manifest.audit.tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
+                            tool_event_limit,
                         )?;
                         // Persist the suspended call before the informational
                         // tool_call event: a crash between the two must not
@@ -1166,11 +1134,7 @@ impl StepExecutor for LlmAgentStep {
                             turn,
                             "waiting_for_user",
                             &agent_checkpoint(
-                                if messages.last().is_some_and(ChatMessage::has_anthropic_state) {
-                                    messages.clone()
-                                } else {
-                                    turn_start_messages.clone()
-                                },
+                                suspended_messages(&messages, &turn_start_messages),
                                 turn,
                                 tokens_total,
                                 turn_start_tool_calls_total,
@@ -1203,7 +1167,7 @@ impl StepExecutor for LlmAgentStep {
                                 None,
                                 tool_started,
                             ),
-                            ctx.run.contract.manifest.audit.tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
+                            tool_event_limit,
                         )?;
                         // Same ordering as NeedsUser: checkpoint first so an
                         // interrupted turn resumes the exact approved call.
@@ -1213,11 +1177,7 @@ impl StepExecutor for LlmAgentStep {
                             turn,
                             "waiting_for_confirmation",
                             &agent_checkpoint(
-                                if messages.last().is_some_and(ChatMessage::has_anthropic_state) {
-                                    messages.clone()
-                                } else {
-                                    turn_start_messages.clone()
-                                },
+                                suspended_messages(&messages, &turn_start_messages),
                                 turn,
                                 tokens_total,
                                 turn_start_tool_calls_total,
@@ -1303,7 +1263,7 @@ impl StepExecutor for LlmAgentStep {
                         tool_failed.then(|| tool_reported_error(&result)),
                         tool_started,
                     ),
-                    ctx.run.contract.manifest.audit.tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits),
+                    tool_event_limit,
                 )?;
                 let encoded = serde_json::to_string(&result)?;
                 if let Err(error) = scan_llm_text(ctx, node, &encoded) {
@@ -1404,12 +1364,9 @@ impl StepExecutor for LlmAgentStep {
         // The primary outcome wins; a cleanup error is surfaced only when
         // there is no earlier failure to preserve.
         let cleanup_error = mcp_tools.close_and_settle(ctx, node).await.err();
-        match outcome {
-            Ok(outcome) => match cleanup_error {
-                Some(error) => Err(error),
-                None => Ok(outcome),
-            },
-            Err(error) => Err(error),
+        match (outcome, cleanup_error) {
+            (Ok(outcome), None) => Ok(outcome),
+            (Ok(_), Some(error)) | (Err(error), _) => Err(error),
         }
     }
 }
@@ -1451,6 +1408,35 @@ fn agent_checkpoint(
         // record_agent_checkpoint owns the journaled removed-file set.
         removed_files: removed_files.clone(),
     }
+}
+
+/// The transcript a suspension resumes from: the live messages once the
+/// provider state is already in them, otherwise the turn's starting point.
+fn suspended_messages(messages: &[ChatMessage], turn_start: &[ChatMessage]) -> Vec<ChatMessage> {
+    if messages
+        .last()
+        .is_some_and(ChatMessage::has_anthropic_state)
+    {
+        messages.to_vec()
+    } else {
+        turn_start.to_vec()
+    }
+}
+
+async fn finish_agent_success(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    output_file: Option<&str>,
+    value: Value,
+    written_files: &AgentWrites,
+) -> Result<StepOutcome, StepError> {
+    let content = serde_json::to_vec(&value)?;
+    let mut files = write_output_file(ctx, node, output_file, &content).await?;
+    files.extend(written_files.reported());
+    Ok(StepOutcome::Success {
+        output: Some(value),
+        files,
+    })
 }
 
 fn suspended_tool_call(suspended: McpSuspendedCall) -> ChatToolCall {
