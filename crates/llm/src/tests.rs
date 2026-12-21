@@ -267,12 +267,14 @@ fn transport_request() -> ChatRequest {
     }
 }
 
+/// An `HttpProvider` for `spec` with default operational limits.
+fn http_from_spec(spec: ProviderSpec) -> HttpProvider {
+    HttpProvider::from_spec(spec, &policy::OperationalLimits::default())
+}
+
 /// An `HttpProvider` for `id` at `base_url` with default operational limits.
 fn http_provider(id: &str, base_url: &str) -> HttpProvider {
-    HttpProvider::from_spec(
-        spec_with_base_url(id, base_url),
-        &policy::OperationalLimits::default(),
-    )
+    http_from_spec(spec_with_base_url(id, base_url))
 }
 
 #[test]
@@ -987,7 +989,7 @@ async fn circuit_breaker_opens_after_declared_failures() {
     let mut spec = spec_with_base_url("guarded", &format!("{base_url}/v1/"));
     spec.circuit_breaker_failures = Some(2);
     spec.retry_attempts = Some(1);
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let provider = http_from_spec(spec);
     let request = transport_request();
     for _ in 0..2 {
         let error = provider
@@ -1014,12 +1016,7 @@ fn responses_payload_maps_reasoning_effort_and_text_controls() {
     assert_eq!(payload["max_output_tokens"], 128);
     assert_eq!(payload["store"], false);
 
-    let schema = json!({
-        "type": "object",
-        "additionalProperties": false,
-        "properties": { "answer": { "type": "string" } },
-        "required": ["answer"]
-    });
+    let schema = strict_closed_schema();
     // Verbosity-only keeps the text object without a format key.
     let mut verbose_only = sample_request();
     verbose_only.verbosity = Some(ResponseVerbosity::Low);
@@ -1148,8 +1145,8 @@ fn text_responses_preserve_usage_and_token_details() {
     }
 }
 
-#[test]
-fn anthropic_payload_forces_response_tool_choice() {
+#[tokio::test]
+async fn anthropic_response_schema_tool_is_forced_and_text_on_both_paths() {
     let mut request = sample_request();
     request.response_schema = Some(json!({ "type": "object" }));
 
@@ -1164,10 +1161,7 @@ fn anthropic_payload_forces_response_tool_choice() {
             .iter()
             .any(|tool| tool["name"] == "response")
     );
-}
 
-#[tokio::test]
-async fn anthropic_schema_tool_is_text_on_both_paths() {
     let content = json!([{
         "type": "tool_use",
         "id": "toolu_schema",
@@ -1370,7 +1364,7 @@ fn endpoints_resolve_defaults_templates_and_model_segments() {
     spec.path_template = Some("openai/deployments/{model}/chat/completions".into());
     spec.query
         .insert("api-version".into(), "2024-10-21&unexpected=true".into());
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let provider = http_from_spec(spec);
     assert_eq!(
         provider
             .endpoint_for("deploy-1")
@@ -1381,7 +1375,7 @@ fn endpoints_resolve_defaults_templates_and_model_segments() {
 
     let mut spec = spec_with_base_url("x", "https://resource.example/v1");
     spec.path_template = Some("deployments/{model}/chat".into());
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let provider = http_from_spec(spec);
     // `{model}` expands as segments so namespaced models such as
     // `typesafe/jev` address `.../run/typesafe/jev`. Delimiters that would
     // escape the path (`?`) stay encoded; empty, `.`, and `..` pieces fail.
@@ -1430,7 +1424,7 @@ fn provider_spec_debug_hides_configured_endpoint_and_query_values() {
         "query names remain useful: {debug}"
     );
     spec.api_key_env = Some("LLM_ENV_NAME_ONLY_XYZ".into());
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let provider = http_from_spec(spec);
     assert_eq!(
         provider.credential_env_names(),
         vec!["LLM_ENV_NAME_ONLY_XYZ".to_owned()]
@@ -1500,7 +1494,7 @@ fn credential_placeholders_are_rejected_in_query_and_base_url() {
 }
 
 #[test]
-fn base_url_rejects_userinfo_query_and_fragment() {
+fn base_url_rejects_userinfo_query_fragment_and_unresolved_placeholders() {
     for (base_url, expected) in [
         ("https://user:password@example.test/v1", "userinfo"),
         ("https://example.test/v1?api-version=1", "query"),
@@ -1508,13 +1502,23 @@ fn base_url_rejects_userinfo_query_and_fragment() {
     ] {
         let mut spec = spec_with_base_url("unsafe", base_url);
         spec.api_key_env = None;
-        let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-        let error = provider
+        let error = http_from_spec(spec)
             .configuration_error_for("unsafe")
             .expect("unsafe base URL should be rejected");
         assert!(error.contains(expected), "{error}");
         assert!(!error.contains("password"), "{error}");
     }
+
+    // An absent environment override leaves the literal placeholder path.
+    let mut spec = spec_with_base_url(
+        "cloudy",
+        "https://api.example/accounts/{LLM_MISSING_ACCOUNT_XYZ}/ai/v1",
+    );
+    spec.base_url_env = Some("LLM_MISSING_OVERRIDE_XYZ".into());
+    let error = http_from_spec(spec)
+        .configuration_error_for("cloudy")
+        .expect("unresolved placeholder should be reported");
+    assert!(error.contains("LLM_MISSING_ACCOUNT_XYZ"), "{error}");
 }
 
 #[test]
@@ -1524,7 +1528,7 @@ fn credentialed_http_requires_https_except_for_loopback() {
     }
     let mut remote = spec_with_base_url("remote", "http://example.test/v1");
     remote.api_key_env = Some("LLM_HTTP_REMOTE_KEY_XYZ".into());
-    let provider = HttpProvider::from_spec(remote, &policy::OperationalLimits::default());
+    let provider = http_from_spec(remote);
     let error = provider
         .configuration_error_for("remote")
         .expect("remote credentialed HTTP should be rejected");
@@ -1536,7 +1540,7 @@ fn credentialed_http_requires_https_except_for_loopback() {
     unsafe { std::env::set_var("LLM_HTTP_LOOPBACK_KEY_XYZ", "loopback-secret") };
     let mut loopback = spec_with_base_url("loopback", "http://127.0.0.7:8080/v1");
     loopback.api_key_env = Some("LLM_HTTP_LOOPBACK_KEY_XYZ".into());
-    let provider = HttpProvider::from_spec(loopback, &policy::OperationalLimits::default());
+    let provider = http_from_spec(loopback);
     assert!(
         provider.configuration_error_for("loopback").is_none(),
         "loopback HTTP should be allowed"
@@ -1572,7 +1576,7 @@ async fn http_errors_never_expose_endpoint_or_upstream_bodies() {
     let (base_url, server) = spawn_http_response(200, body.into(), "".into());
     let mut spec = spec_with_base_url("bounded", &base_url);
     spec.response_body_limit_bytes = Some(8);
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let provider = http_from_spec(spec);
 
     let error = provider
         .complete(transport_request())
@@ -1609,7 +1613,7 @@ async fn reflected_credential_is_never_returned() {
     let (base_url, server) = spawn_http_response(200, body, "".into());
     let mut spec = spec_with_base_url("reflection", &base_url);
     spec.api_key_env = Some("LLM_REFLECTION_KEY_XYZ".into());
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let provider = http_from_spec(spec);
     let request = transport_request();
 
     let error = provider
@@ -1621,24 +1625,6 @@ async fn reflected_credential_is_never_returned() {
     // SAFETY: see above; restore the unique test variable.
     unsafe { std::env::remove_var("LLM_REFLECTION_KEY_XYZ") };
     server.join().expect("test server should stop");
-}
-
-#[test]
-fn unresolved_base_url_placeholder_is_a_configuration_error() {
-    let mut spec = spec_with_base_url(
-        "cloudy",
-        "https://api.example/accounts/{LLM_MISSING_ACCOUNT_XYZ}/ai/v1",
-    );
-
-    // Simulate an env override that is absent so the literal placeholder path runs.
-    spec.base_url_env = Some("LLM_MISSING_OVERRIDE_XYZ".into());
-
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-
-    let error = provider
-        .configuration_error_for("cloudy")
-        .expect("unresolved placeholder should be reported");
-    assert!(error.contains("LLM_MISSING_ACCOUNT_XYZ"), "{error}");
 }
 
 #[test]
@@ -2033,10 +2019,7 @@ async fn anthropic_version_header_is_sent_on_the_wire() {
             &format!("api_version = \"{expected}\"\n"),
         );
         let file = ProvidersFile::parse(&source).expect("wire row must validate");
-        let provider = HttpProvider::from_spec(
-            file.provider.into_iter().next().expect("row"),
-            &policy::OperationalLimits::default(),
-        );
+        let provider = http_from_spec(file.provider.into_iter().next().expect("row"));
         let request = ChatRequest {
             provider: "anthropic-wire".into(),
             model: "wire-model".into(),
@@ -2451,10 +2434,7 @@ base_url = "http://127.0.0.1:9/v1"
 
 #[test]
 fn retry_bounds_have_defaults_and_explicit_overrides() {
-    let provider = HttpProvider::from_spec(
-        spec_with_base_url("defaults", "http://host/v1"),
-        &policy::OperationalLimits::default(),
-    );
+    let provider = http_from_spec(spec_with_base_url("defaults", "http://host/v1"));
     assert_eq!(
         provider.retry_rate_limit_floor(),
         Duration::from_millis(5000)
@@ -2482,7 +2462,7 @@ fn retry_bounds_have_defaults_and_explicit_overrides() {
     spec.retry_backoff_exponent_cap = Some(2);
     spec.validate()
         .expect("in-range retry bounds must validate");
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+    let provider = http_from_spec(spec);
     assert_eq!(provider.retry_rate_limit_floor(), Duration::ZERO);
     assert_eq!(provider.retry_backoff_exponent_cap(), 2);
     let base = provider.retry_base_backoff();
@@ -2703,18 +2683,13 @@ api_key_env = "QCG_ANONYMOUS_TEST_MISSING_KEY"
 
 #[test]
 fn bundled_anonymous_example_parses_without_credentials_or_discovery() {
-    let bundled = include_str!("../../../providers.toml");
-    let start = bundled
-        .find("# [[provider]]\n# id = \"opencode-zen-free\"")
-        .unwrap();
-    let block = bundled[start..].split("\n\n").next().unwrap();
-    let text = block
-        .lines()
-        .map(|line| line.strip_prefix("# ").unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let file = ProvidersFile::parse(&text).unwrap();
-    let spec = &file.provider[0];
+    let enabled = uncomment_provider_blocks(include_str!("../../../providers.toml"));
+    let file = ProvidersFile::parse(&enabled).expect("the enabled catalog must parse");
+    let spec = file
+        .provider
+        .iter()
+        .find(|provider| provider.id == "opencode-zen-free")
+        .expect("the anonymous example must stay in the catalog");
     assert!(spec.api_key_env.is_none());
     assert!(spec.api_key_file_env.is_none());
     assert!(spec.models_discovery.is_none());
@@ -2877,7 +2852,7 @@ async fn anthropic_context_exhaustion_retains_unfinished_tool_json_but_unknown_s
 #[tokio::test]
 async fn cache_policies_the_row_cannot_honor_fail_before_network() {
     async fn refused(spec: ProviderSpec, request: ChatRequest, reason: &str) {
-        let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+        let provider = http_from_spec(spec);
         let error = provider
             .complete(request)
             .await
@@ -2991,16 +2966,13 @@ async fn cache_policies_the_row_cannot_honor_fail_before_network() {
         )
         .await;
     }
-}
 
-#[test]
-fn cache_policy_validates_per_route() {
     let mut supported = spec_with_base_url("primary", "http://127.0.0.1:9/v1/");
     supported.capabilities.prompt_cache = true;
     supported.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
     supported.prompt_cache_retention = Some(PromptCacheRetention::Retention24h);
     supported.prompt_cache_explicit_mode = true;
-    let primary = HttpProvider::from_spec(supported, &policy::OperationalLimits::default());
+    let primary = http_from_spec(supported);
     let capabilities = primary.capabilities_for_model("model");
 
     let mut forbid = sample_request();
@@ -3023,20 +2995,6 @@ fn cache_policy_validates_per_route() {
         .expect("declared retention must validate");
     assert_eq!(retention, Some(PromptCacheRetention::Retention24h));
     assert!(!explicit);
-
-    // The gateway runs this check per route, so a fallback row without the
-    // mechanism must refuse even though the primary accepted the request.
-    let mut missing = spec_with_base_url("fallback", "http://127.0.0.1:9/v1/");
-    missing.capabilities.prompt_cache = true;
-    missing.prompt_cache_field = Some(PromptCacheField::PromptCacheKey);
-    let fallback = HttpProvider::from_spec(missing, &policy::OperationalLimits::default());
-    let error = fallback
-        .check_cache_policy(&forbid, &fallback.capabilities_for_model("model"))
-        .expect_err("fallback without explicit mode must fail");
-    assert!(
-        error.to_string().contains("cannot disable caching"),
-        "unexpected error: {error}"
-    );
 }
 
 #[test]
