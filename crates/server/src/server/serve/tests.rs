@@ -121,6 +121,29 @@ fn unset_env(name: &str) {
     unsafe { std::env::remove_var(name) }
 }
 
+/// Isolates process environment for one test and serializes it with the
+/// others; returns `None` when another isolated test owns the process.
+async fn isolated_env(name: &str) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    if crate::tests::isolate_environment_test(name) {
+        return None;
+    }
+    Some(BOOT_ENV_GUARD.lock().await)
+}
+
+/// Asserts that every value is refused by policy resolution and that the
+/// refusal names `variable`.
+fn assert_env_values_refused(config: &ServerConfig, variable: &str, values: &[&str]) {
+    for value in values {
+        set_env(variable, value);
+        let error = resolve_server_policy(config).expect_err("invalid env value must refuse boot");
+        assert!(
+            error.contains(variable),
+            "refusal must name {variable}: {error}"
+        );
+    }
+    unset_env(variable);
+}
+
 /// A config for tests that only resolve policy from the environment:
 /// resolution never touches the filesystem, so the paths need not exist.
 fn env_config() -> ServerConfig {
@@ -608,12 +631,33 @@ async fn resident_gc_shutdown_boundary_redacts_path_bearing_errors() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn resident_and_otlp_tasks_obey_grace_concurrently() {
+async fn abort_handles_survive_graceful_drain() {
+    // The outer deadline wins over a longer per-task grace, even after
+    // handles have moved into waiters. Drop must abort both task types.
+    let handle = tokio::spawn(async {
+        std::future::pending::<()>().await;
+        Ok::<(), service::ServiceError>(())
+    });
+    let abort = handle.abort_handle();
+    let mut tasks = resident_tasks(vec![handle], vec![abort.clone()], None);
+    tasks.spawn_otlp(std::future::pending());
+    let otlp_abort = tasks.otlp_abort.clone().unwrap();
+    let started = tokio::time::Instant::now();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async move {
+        tasks.shutdown(std::time::Duration::from_secs(30)).await
+    })
+    .await;
+    assert!(outcome.is_err(), "the outer deadline must win");
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
+    tokio::task::yield_now().await;
+    assert!(abort.is_finished(), "resident task must not detach");
+    assert!(otlp_abort.is_finished(), "OTLP exporter must not detach");
+
+    // Short/zero grace aborts all three together; long grace permits work
+    // beyond the former fixed five seconds to finish without an error.
     async fn finish_later() {
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     }
-    // Short/zero grace aborts all three together; long grace permits work
-    // beyond the former fixed five seconds to finish without an error.
     for grace_secs in [0, 1, 30] {
         let handles: Vec<_> = (0..2)
             .map(|_| {
@@ -655,10 +699,10 @@ async fn resident_and_otlp_tasks_obey_grace_concurrently() {
 }
 
 #[tokio::test]
-async fn abort_path_releases_engine_tasks_and_the_store_lock() {
-    // E05: aborting the serve future must not strand per-run engine
-    // tasks holding service clones and the run-store lock: after
-    // abort-all plus drop, the same directory rebuilds cleanly.
+async fn aborted_engine_tasks_and_serve_future_release_the_store_lock() {
+    // E05: neither aborting per-run engine tasks nor aborting the serve
+    // future itself may strand service clones holding the run-store lock:
+    // the same directory must rebuild cleanly afterwards.
     let (_temp_guard, _root, generators, runs) = serve_dirs("e05-abort");
     write_slow_generator(&generators);
     let service = single_run_service(&generators, &runs);
@@ -667,15 +711,13 @@ async fn abort_path_releases_engine_tasks_and_the_store_lock() {
     drop(service);
     // Cancellation and task-drop cleanup are asynchronous; bounded
     // constructor polling separates delayed release from a retained lock.
-    let _reacquired = acquire_store_after_release(&generators, &runs).await;
-}
+    drop(acquire_store_after_release(&generators, &runs).await);
 
-#[tokio::test]
-async fn aborted_serve_future_releases_the_store_lock() {
-    // E05: aborting `serve_with_listener` itself (not graceful
-    // shutdown) must still free the run-store lock via drop cleanup,
-    // so an embedding host can rebuild on the same directory.
-    let (_temp_guard, _root, generators, runs) = serve_dirs("e05-serve-abort");
+    // Aborting `serve_with_listener` itself (not graceful shutdown) must
+    // still free the run-store lock via drop cleanup, so an embedding host
+    // can rebuild on the same directory. A fresh store keeps recovery out
+    // of this half: the aborted run above must not be resumed here.
+    let (_serve_guard, _serve_root, serve_generators, serve_runs) = serve_dirs("e05-serve-abort");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
@@ -683,7 +725,7 @@ async fn aborted_serve_future_releases_the_store_lock() {
         .local_addr()
         .expect("listener should have an address");
     let server = tokio::spawn(serve_with_listener(
-        boot_config(&generators, &runs),
+        boot_config(&serve_generators, &serve_runs),
         listener,
     ));
     // Wait until the listener accepts: the serve future owns the
@@ -714,31 +756,12 @@ async fn aborted_serve_future_releases_the_store_lock() {
     // theirs as they observe EOF. Poll for the reacquire so a still
     // draining probe connection cannot flake the assertion, while a
     // genuine leak still fails loudly at the deadline (E05).
-    acquire_store_within(&generators, &runs, std::time::Duration::from_secs(10)).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn abort_handles_survive_graceful_drain() {
-    // The outer deadline wins over a longer per-task grace, even after
-    // handles have moved into waiters. Drop must abort both task types.
-    let handle = tokio::spawn(async {
-        std::future::pending::<()>().await;
-        Ok::<(), service::ServiceError>(())
-    });
-    let abort = handle.abort_handle();
-    let mut tasks = resident_tasks(vec![handle], vec![abort.clone()], None);
-    tasks.spawn_otlp(std::future::pending());
-    let otlp_abort = tasks.otlp_abort.clone().unwrap();
-    let started = tokio::time::Instant::now();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async move {
-        tasks.shutdown(std::time::Duration::from_secs(30)).await
-    })
+    acquire_store_within(
+        &serve_generators,
+        &serve_runs,
+        std::time::Duration::from_secs(10),
+    )
     .await;
-    assert!(outcome.is_err(), "the outer deadline must win");
-    assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
-    tokio::task::yield_now().await;
-    assert!(abort.is_finished(), "resident task must not detach");
-    assert!(otlp_abort.is_finished(), "OTLP exporter must not detach");
 }
 
 #[tokio::test]
@@ -914,12 +937,13 @@ async fn wedged_shutdown_surfaces_an_error_through_the_deadline_path() {
 
 #[tokio::test]
 async fn container_timeout_env_is_resolved_once_and_fail_closed() {
-    if crate::tests::isolate_environment_test(
+    let Some(_env_guard) = isolated_env(
         "server::serve::tests::container_timeout_env_is_resolved_once_and_fail_closed",
-    ) {
+    )
+    .await
+    else {
         return;
-    }
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
+    };
     let (_temp_guard, root) = temp_root("container-policy");
     let config = env_config();
     for name in policy::ContainerTimeouts::ENV_NAMES {
@@ -954,15 +978,14 @@ async fn container_timeout_env_is_resolved_once_and_fail_closed() {
 
 #[tokio::test]
 async fn rate_limit_env_knobs_are_resolved_strictly() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::rate_limit_env_knobs_are_resolved_strictly",
-    ) {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::rate_limit_env_knobs_are_resolved_strictly").await
+    else {
         return;
-    }
+    };
     // E04: rate limit knobs are fail-closed. Zero, garbage, fractional,
     // negative, and empty values refuse boot, and so does a burst without
     // an rps; valid values freeze into the resolved policy.
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
     let config = env_config();
     unset_env("RATE_LIMIT_RPS");
     unset_env("RATE_LIMIT_BURST");
@@ -1076,24 +1099,19 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
     );
     assert_eq!(limited.overflow, RateLimitOverflow::FoldAnonymous);
     // Out-of-range budgets and unknown overflow modes refuse boot.
-    for bad in [
-        "0",
-        "fast",
-        "",
-        "-1",
-        "1.5",
-        "65537",
-        "99999999999999999999",
-    ] {
-        set_env("RATE_LIMIT_MAX_IDENTITIES", bad);
-        let error =
-            resolve_server_policy(&config).expect_err("invalid identity budget must refuse boot");
-        assert!(
-            error.contains("RATE_LIMIT_MAX_IDENTITIES"),
-            "refusal must name the budget: {error}"
-        );
-    }
-    unset_env("RATE_LIMIT_MAX_IDENTITIES");
+    assert_env_values_refused(
+        &config,
+        "RATE_LIMIT_MAX_IDENTITIES",
+        &[
+            "0",
+            "fast",
+            "",
+            "-1",
+            "1.5",
+            "65537",
+            "99999999999999999999",
+        ],
+    );
     set_env("RATE_LIMIT_OVERFLOW", "evict");
     let error = resolve_server_policy(&config).expect_err("unknown overflow must refuse boot");
     assert!(error.contains("RATE_LIMIT_OVERFLOW"), "{error}");
@@ -1114,16 +1132,11 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
             Some(expected)
         );
     }
-    for value in ["authorization", "", "x y", "x:y", "x,y", "x(client-id)"] {
-        set_env("RATE_LIMIT_IDENTITY_HEADER", value);
-        let error = resolve_server_policy(&config)
-            .expect_err("an unusable identity header must refuse boot");
-        assert!(
-            error.contains("RATE_LIMIT_IDENTITY_HEADER"),
-            "refusal must name the header: {error}"
-        );
-    }
-    unset_env("RATE_LIMIT_IDENTITY_HEADER");
+    assert_env_values_refused(
+        &config,
+        "RATE_LIMIT_IDENTITY_HEADER",
+        &["authorization", "", "x y", "x:y", "x,y", "x(client-id)"],
+    );
     let resolved = resolve_server_policy(&config).expect("valid capacity knobs should resolve");
     let limited = resolved.rate_limit.expect("rate limit should resolve");
     assert_eq!(limited.max_identities, 2);
@@ -1136,15 +1149,15 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
 
 #[tokio::test]
 async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::metrics_cardinality_env_knobs_are_resolved_strictly",
-    ) {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::metrics_cardinality_env_knobs_are_resolved_strictly")
+            .await
+    else {
         return;
-    }
+    };
     // E04: metrics cardinality knobs are fail-closed. Zero, garbage,
     // out-of-range, and malformed pin lists refuse boot; valid values
     // freeze into the resolved policy with deterministic pin order.
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
     let config = env_config();
     unset_env("METRICS_GENERATOR_LIMIT");
     unset_env("METRICS_PINNED_GENERATORS");
@@ -1154,16 +1167,11 @@ async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
         policy::DEFAULT_METRICS_GENERATOR_LIMIT
     );
     assert!(resolved.metrics_policy.pinned_generators.is_empty());
-    for bad in ["0", "fast", "", "-1", "1.5", "257", "99999999999999999999"] {
-        set_env("METRICS_GENERATOR_LIMIT", bad);
-        let error =
-            resolve_server_policy(&config).expect_err("invalid metrics budget must refuse boot");
-        assert!(
-            error.contains("METRICS_GENERATOR_LIMIT"),
-            "refusal must name the budget: {error}"
-        );
-    }
-    unset_env("METRICS_GENERATOR_LIMIT");
+    assert_env_values_refused(
+        &config,
+        "METRICS_GENERATOR_LIMIT",
+        &["0", "fast", "", "-1", "1.5", "257", "99999999999999999999"],
+    );
     for bad in ["a,,b", ",", "a, ,b", " "] {
         // " " trims to empty and means unset, so it resolves; the rest
         // must refuse. Handle the whitespace-only case explicitly.
@@ -1284,12 +1292,13 @@ fn oauth_public_origin_is_strict_and_never_echoes_values() {
 
 #[tokio::test]
 async fn oauth_public_origin_non_unicode_refuses_without_env_display() {
-    if crate::tests::isolate_environment_test(
+    let Some(_env_guard) = isolated_env(
         "server::serve::tests::oauth_public_origin_non_unicode_refuses_without_env_display",
-    ) {
+    )
+    .await
+    else {
         return;
-    }
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
+    };
     unset_env("OAUTH_PUBLIC_ORIGIN");
     assert_eq!(
         resolve_oauth_public_origin().expect("unset must keep the loopback default"),
@@ -1404,23 +1413,16 @@ fn bounded_policy_envs_refuse_out_of_range_values() {
     );
     assert_eq!(policy.gc_retry_attempts, 3);
     assert_eq!(policy.gc_retry_delay_ms, 200);
-    for (name, invalid) in [
-        (
-            "GC_RETRY_ATTEMPTS",
-            vec!["0", "-1", "", "1.5", "no", "4294967296"],
-        ),
-        (
-            "GC_RETRY_DELAY_MS",
-            vec!["-1", "", "1.5", "no", "4294967296"],
-        ),
-    ] {
-        for value in invalid {
-            set_env(name, value);
-            let error = resolve_server_policy(&config).unwrap_err();
-            assert!(error.contains(name), "{error}");
-        }
-        unset_env(name);
-    }
+    assert_env_values_refused(
+        &config,
+        "GC_RETRY_ATTEMPTS",
+        &["0", "-1", "", "1.5", "no", "4294967296"],
+    );
+    assert_env_values_refused(
+        &config,
+        "GC_RETRY_DELAY_MS",
+        &["-1", "", "1.5", "no", "4294967296"],
+    );
     for (attempts, delay_ms) in [(1, 0), (7, 1234), (u32::MAX, u32::MAX)] {
         set_env("GC_RETRY_ATTEMPTS", attempts.to_string());
         set_env("GC_RETRY_DELAY_MS", delay_ms.to_string());
@@ -1449,11 +1451,11 @@ fn bounded_policy_envs_refuse_out_of_range_values() {
             .contains("OAUTH_PUBLIC_ORIGIN")
     );
     unset_env("OAUTH_PUBLIC_ORIGIN");
-    for value in ["-1", "3601", "no", "18446744073709551616"] {
-        set_env("SHUTDOWN_TASK_GRACE_SECS", value);
-        let error = resolve_server_policy(&config).unwrap_err();
-        assert!(error.contains("SHUTDOWN_TASK_GRACE_SECS"), "{error}");
-    }
+    assert_env_values_refused(
+        &config,
+        "SHUTDOWN_TASK_GRACE_SECS",
+        &["-1", "3601", "no", "18446744073709551616"],
+    );
     for seconds in [0, 1, 3600] {
         set_env("SHUTDOWN_TASK_GRACE_SECS", seconds.to_string());
         let frozen = resolve_server_policy(&config).unwrap();
@@ -1574,12 +1576,11 @@ async fn rate_limit_answers_429_only_inside_the_shutdown_gate() {
 
 #[tokio::test]
 async fn scheduling_env_is_shared_strict_and_independent() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::scheduling_env_is_shared_strict_and_independent",
-    ) {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::scheduling_env_is_shared_strict_and_independent").await
+    else {
         return;
-    }
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
+    };
     let config = env_config();
     // Elapsed-budget mode: one variable feeds both the server policy and
     // the host deployment policy, independent of the other scheduling
@@ -1693,11 +1694,11 @@ async fn scheduling_env_is_shared_strict_and_independent() {
 
 #[tokio::test]
 async fn invalid_boot_policy_refuses_serve_with_listener() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::invalid_boot_policy_refuses_serve_with_listener",
-    ) {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::invalid_boot_policy_refuses_serve_with_listener").await
+    else {
         return;
-    }
+    };
     // E04: every deployment knob refuses boot before the run-store lock
     // or recovery, with zero side effects and a released lock.
     // Covers env knobs, total-step ceiling, and capacity bounds. Provider
@@ -1710,7 +1711,6 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
     // case asserts its own refusal against that gate, and the serve
     // wrapper plus lock release (which do not depend on the knob) are
     // asserted once per group through a representative boot.
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
     let (_temp_guard, _root, generators, runs) = serve_dirs("e04-boot");
     let config = boot_config(&generators, &runs);
 
@@ -1986,7 +1986,6 @@ async fn resolved_policy_freeze_survives_mid_boot_env_change() {
     // not move the served values: the resolved path proceeds past policy
     // (failing later at service construction for the bad providers path),
     // while a fresh resolve refuses with the env error.
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
     let (_temp_guard, root, generators, runs) = serve_dirs("e04-freeze");
     let mut config = boot_config(&generators, &runs);
     let registry = root.join("providers.toml");
@@ -2212,225 +2211,171 @@ async fn healthz_reports_degraded_recovery_without_failing_liveness_or_leaking_d
 }
 
 #[tokio::test]
-async fn registry_parse_failure_reports_static_category_for_explicit_and_environment_sources() {
+async fn registry_failures_report_static_category_without_leaking_details() {
     // Server-boundary redaction: the service layer has already
     // stringified the registry error, so its Display would carry the path
-    // and the TOML parser message. Boot must refuse with one static
-    // actionable category instead, whichever source selected the registry.
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::registry_parse_failure_reports_static_category_for_explicit_and_environment_sources",
-    ) {
+    // and the parser or decode message. Boot must refuse with one static
+    // actionable category instead, whichever source selected the registry,
+    // and before the run store is created. Policy-only resolution parses
+    // only a regular registry file (a non-file path is treated as absent),
+    // while the full registry loader refuses it too.
+    let Some(_env_guard) = isolated_env(
+        "server::serve::tests::registry_failures_report_static_category_without_leaking_details",
+    )
+    .await
+    else {
         return;
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Registry {
+        InvalidToml,
+        InvalidBytes,
+        Missing,
+        Directory,
     }
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    for from_environment in [false, true] {
+    for (from_environment, registry) in [
+        (false, Registry::InvalidToml),
+        (true, Registry::InvalidToml),
+        (false, Registry::InvalidBytes),
+        (false, Registry::Missing),
+        (true, Registry::Missing),
+        (false, Registry::Directory),
+    ] {
         let (_temp_guard, root, generators, runs) = serve_dirs("policy-registry-leak");
         let parser_sentinel = format!("qcg-leak-parser-{}", uuid::Uuid::now_v7());
-        let (path_sentinel, registry) =
-            write_sentinel_registry(&root, format!("{parser_sentinel} = [[[not-toml\n"));
+        let path_sentinel = format!("qcg-leak-path-{}", uuid::Uuid::now_v7());
+        let (path_sentinel, registry_path) = match registry {
+            Registry::InvalidToml => {
+                write_sentinel_registry(&root, format!("{parser_sentinel} = [[[not-toml\n"))
+            }
+            Registry::InvalidBytes => write_sentinel_registry(&root, [0xff, 0xfe, b'x', b'\n']),
+            Registry::Missing => {
+                let path = root.join(format!("{path_sentinel}.toml"));
+                (path_sentinel, path)
+            }
+            Registry::Directory => {
+                let directory = root.join(&path_sentinel);
+                std::fs::create_dir_all(&directory).expect("registry directory should create");
+                (path_sentinel, directory)
+            }
+        };
         let mut config = boot_config(&generators, &runs);
         let previous = std::env::var_os("PROVIDERS");
         if from_environment {
-            set_env("PROVIDERS", registry.as_str());
+            set_env("PROVIDERS", registry_path.as_str());
         } else {
-            config.providers_path = Some(registry.clone());
+            config.providers_path = Some(registry_path.clone());
+        }
+        let policy_result = resolve_server_policy_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        );
+        let boot_result = resolve_server_boot_with_container_timeouts(
+            &config,
+            policy::ContainerTimeouts::default(),
+        );
+        if from_environment {
+            match previous {
+                Some(value) => set_env("PROVIDERS", value),
+                None => unset_env("PROVIDERS"),
+            }
+        }
+        match registry {
+            Registry::InvalidToml | Registry::InvalidBytes => {
+                let error =
+                    policy_result.expect_err("invalid registry must refuse boot fail-closed");
+                assert!(
+                    error.contains("invalid providers registry"),
+                    "refusal must keep the safe category: {error}"
+                );
+                assert!(
+                    !error.contains(&path_sentinel),
+                    "refusal must not leak the registry path: {error}"
+                );
+                assert!(
+                    !error.contains(registry_path.as_str()),
+                    "refusal must not leak the full registry path: {error}"
+                );
+                if registry == Registry::InvalidToml {
+                    let boot_error =
+                        boot_result.expect_err("full registry loader must refuse invalid TOML too");
+                    assert!(
+                        !error.contains(&parser_sentinel),
+                        "refusal must not leak parser text: {error}"
+                    );
+                    assert!(
+                        !error.contains("failed to parse"),
+                        "refusal must not leak registry parser detail: {error}"
+                    );
+                    assert_eq!(boot_error, ServerBootError::InvalidProvidersRegistry);
+                    assert!(
+                        !boot_error.to_string().contains(&parser_sentinel)
+                            && !boot_error.to_string().contains(&path_sentinel),
+                        "full loader refusal must keep path and parser details private: {boot_error}"
+                    );
+                } else {
+                    assert!(
+                        !error.contains("valid UTF-8"),
+                        "refusal must not leak registry decode detail: {error}"
+                    );
+                }
+            }
+            Registry::Missing => {
+                let error = boot_result.expect_err("missing registry must refuse preflight");
+                assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
+                assert!(!error.to_string().contains(&path_sentinel));
+            }
+            Registry::Directory => {
+                policy_result
+                    .expect("policy-only resolution treats a non-file registry path as absent");
+                let error = boot_result
+                    .expect_err("full registry loader must refuse the explicit directory");
+                assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
+                assert!(!error.to_string().contains(&path_sentinel));
+            }
+        }
+        assert!(
+            !runs.exists(),
+            "registry refusal must not create the run store"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        // A non-UTF8 PROVIDERS value surfaces as an `Invalid` registry
+        // error debugging the raw bytes; the server boundary must still
+        // refuse with the static category only.
+        let sentinel = format!("qcg-leak-env-nonutf8-{}", uuid::Uuid::now_v7());
+        let (_temp_guard, _root, generators, runs) = serve_dirs("policy-registry-env-nonutf8");
+        let config = boot_config(&generators, &runs);
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = sentinel.clone().into_bytes();
+            bytes.extend_from_slice(&[0xff, 0xfe]);
+            set_env("PROVIDERS", std::ffi::OsString::from_vec(bytes));
         }
         let error = resolve_server_policy_with_container_timeouts(
             &config,
             policy::ContainerTimeouts::default(),
         )
-        .expect_err("invalid registry must refuse boot fail-closed");
-        let boot_error = resolve_server_boot_with_container_timeouts(
-            &config,
-            policy::ContainerTimeouts::default(),
-        )
-        .expect_err("full registry loader must refuse invalid TOML too");
-        if from_environment {
-            match previous {
-                Some(value) => set_env("PROVIDERS", value),
-                None => unset_env("PROVIDERS"),
-            }
-        }
+        .expect_err("non-UTF8 PROVIDERS path must refuse boot fail-closed");
+        unset_env("PROVIDERS");
         assert!(
             error.contains("invalid providers registry"),
             "refusal must keep the safe category: {error}"
         );
         assert!(
-            !error.contains(&path_sentinel),
-            "refusal must not leak the registry path: {error}"
+            !error.contains(&sentinel),
+            "refusal must not leak PROVIDERS path bytes: {error}"
         );
         assert!(
-            !error.contains(registry.as_str()),
-            "refusal must not leak the full registry path: {error}"
+            !error.contains("PROVIDERS"),
+            "refusal must not leak the PROVIDERS variable detail: {error}"
         );
         assert!(
-            !error.contains(&parser_sentinel),
-            "refusal must not leak parser text: {error}"
-        );
-        assert!(
-            !error.contains("failed to parse"),
-            "refusal must not leak registry parser detail: {error}"
-        );
-        assert_eq!(boot_error, ServerBootError::InvalidProvidersRegistry);
-        assert!(
-            !boot_error.to_string().contains(&parser_sentinel)
-                && !boot_error.to_string().contains(&path_sentinel),
-            "full loader refusal must keep path and parser details private: {boot_error}"
-        );
-        assert!(
-            !runs.exists(),
-            "invalid registry must not create the run store"
+            !error.contains("valid UTF-8"),
+            "refusal must not leak registry decode detail: {error}"
         );
     }
-}
-
-#[tokio::test]
-async fn missing_registry_refuses_preflight_before_run_store_from_explicit_and_environment_sources()
-{
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::missing_registry_refuses_preflight_before_run_store_from_explicit_and_environment_sources",
-    ) {
-        return;
-    }
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    for from_environment in [false, true] {
-        let (_temp_guard, root, generators, runs) = serve_dirs("missing-registry");
-        let path_sentinel = format!("private-provider-path-{}", uuid::Uuid::now_v7());
-        let registry = root.join(format!("{path_sentinel}.toml"));
-        let mut config = boot_config(&generators, &runs);
-        let previous = std::env::var_os("PROVIDERS");
-        if from_environment {
-            set_env("PROVIDERS", registry.as_str());
-        } else {
-            config.providers_path = Some(registry.clone());
-        }
-        let result = resolve_server_boot_with_container_timeouts(
-            &config,
-            policy::ContainerTimeouts::default(),
-        );
-        if from_environment {
-            match previous {
-                Some(value) => set_env("PROVIDERS", value),
-                None => unset_env("PROVIDERS"),
-            }
-        }
-        let error = result.expect_err("missing registry must refuse preflight");
-        assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
-        assert!(!error.to_string().contains(&path_sentinel));
-        assert!(
-            !runs.exists(),
-            "registry refusal must precede run-store creation"
-        );
-    }
-}
-
-#[tokio::test]
-async fn full_registry_loader_refusal_is_not_hidden_by_policy_resolution() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::full_registry_loader_refusal_is_not_hidden_by_policy_resolution",
-    ) {
-        return;
-    }
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let (_temp_guard, root, generators, runs) = serve_dirs("full-registry-loader");
-    let path_sentinel = format!("provider-directory-sentinel-{}", uuid::Uuid::now_v7());
-    let registry_dir = root.join(&path_sentinel);
-    std::fs::create_dir_all(&registry_dir).expect("registry directory should create");
-    let mut config = boot_config(&generators, &runs);
-    config.providers_path = Some(registry_dir.clone());
-
-    // Policy-only resolution only parses a regular registry file and
-    // intentionally treats a non-file path as absent. Only the full
-    // registry loader establishes that this explicit path is not a
-    // registry and must refuse server startup.
-    resolve_server_policy_with_container_timeouts(&config, policy::ContainerTimeouts::default())
-        .expect("policy-only resolution treats a non-file registry path as absent");
-    let error =
-        resolve_server_boot_with_container_timeouts(&config, policy::ContainerTimeouts::default())
-            .expect_err("full registry loader must refuse the explicit directory");
-    assert_eq!(error, ServerBootError::InvalidProvidersRegistry);
-    assert!(!error.to_string().contains(&path_sentinel));
-    assert!(
-        !runs.exists(),
-        "full registry refusal must precede run-store creation"
-    );
-}
-
-#[tokio::test]
-async fn policy_registry_invalid_bytes_report_static_category() {
-    // Non-UTF8 registry bytes surface as an `Invalid` registry error
-    // naming the path; the server boundary must still refuse with the
-    // static category only.
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let (_temp_guard, root, generators, runs) = serve_dirs("policy-registry-bytes");
-    let (path_sentinel, registry) = write_sentinel_registry(&root, [0xff, 0xfe, b'x', b'\n']);
-    let mut config = boot_config(&generators, &runs);
-    config.providers_path = Some(registry.clone());
-    let error = resolve_server_policy_with_container_timeouts(
-        &config,
-        policy::ContainerTimeouts::default(),
-    )
-    .expect_err("non-UTF8 registry must refuse boot fail-closed");
-    assert!(
-        error.contains("invalid providers registry"),
-        "refusal must keep the safe category: {error}"
-    );
-    assert!(
-        !error.contains(&path_sentinel),
-        "refusal must not leak the registry path: {error}"
-    );
-    assert!(
-        !error.contains(registry.as_str()),
-        "refusal must not leak the full registry path: {error}"
-    );
-    assert!(
-        !error.contains("valid UTF-8"),
-        "refusal must not leak registry decode detail: {error}"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn policy_registry_providers_env_non_utf8_path_reports_static_category() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::policy_registry_providers_env_non_utf8_path_reports_static_category",
-    ) {
-        return;
-    }
-    // Non-UTF8 PROVIDERS value surfaces as an `Invalid` registry error
-    // debugging the raw bytes; the server boundary must still refuse
-    // with the static category only.
-    let _env_guard = BOOT_ENV_GUARD.lock().await;
-    let sentinel = format!("qcg-leak-env-nonutf8-{}", uuid::Uuid::now_v7());
-    let (_temp_guard, _root, generators, runs) = serve_dirs("policy-registry-env-nonutf8");
-    let config = boot_config(&generators, &runs);
-    {
-        use std::os::unix::ffi::OsStringExt;
-        let mut bytes = sentinel.clone().into_bytes();
-        bytes.extend_from_slice(&[0xff, 0xfe]);
-        let value = std::ffi::OsString::from_vec(bytes);
-        set_env("PROVIDERS", &value);
-    }
-    let error = resolve_server_policy_with_container_timeouts(
-        &config,
-        policy::ContainerTimeouts::default(),
-    )
-    .expect_err("non-UTF8 PROVIDERS path must refuse boot fail-closed");
-    unset_env("PROVIDERS");
-    assert!(
-        error.contains("invalid providers registry"),
-        "refusal must keep the safe category: {error}"
-    );
-    assert!(
-        !error.contains(&sentinel),
-        "refusal must not leak PROVIDERS path bytes: {error}"
-    );
-    assert!(
-        !error.contains("PROVIDERS"),
-        "refusal must not leak the PROVIDERS variable detail: {error}"
-    );
-    assert!(
-        !error.contains("valid UTF-8"),
-        "refusal must not leak registry decode detail: {error}"
-    );
 }
