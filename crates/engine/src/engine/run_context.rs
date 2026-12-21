@@ -2,7 +2,7 @@ mod pending;
 pub use pending::{McpTaskBinding, PendingMcpTask};
 pub(crate) use pending::{prune_pending_payloads, resumable_mcp_task};
 
-use crate::{JournalWriter, StepError};
+use crate::{JournalWriter, OperationStatus, StepError};
 use api::ConfirmSpec;
 use contract::{NodeDef, RetryOnIndeterminate, SideEffects};
 use serde_json::{Value, json};
@@ -25,6 +25,16 @@ mod test_support;
 static OPERATION_COMPLETION_RECORD_FAILURES: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Locks the injection set, ignoring poisoning: it holds only run ids and
+/// every operation on it is atomic, so a panic cannot leave it inconsistent.
+#[cfg(any(test, feature = "test-support"))]
+fn operation_completion_record_failures()
+-> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    OPERATION_COMPLETION_RECORD_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 struct OperationCompletionRecordFailureGuard {
     run_id: String,
@@ -33,10 +43,7 @@ struct OperationCompletionRecordFailureGuard {
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for OperationCompletionRecordFailureGuard {
     fn drop(&mut self) {
-        OPERATION_COMPLETION_RECORD_FAILURES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.run_id);
+        operation_completion_record_failures().remove(&self.run_id);
     }
 }
 
@@ -49,20 +56,14 @@ impl super::types::RunContext {
     /// guard removes an unconsumed injection when its test ends.
     #[must_use = "keep the guard alive until the injected operation runs"]
     pub fn inject_operation_completion_record_failure_for_test(run_id: &str) -> impl Drop {
-        OPERATION_COMPLETION_RECORD_FAILURES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(run_id.to_owned());
+        operation_completion_record_failures().insert(run_id.to_owned());
         OperationCompletionRecordFailureGuard {
             run_id: run_id.to_owned(),
         }
     }
 
     fn take_operation_completion_record_failure_for_test(run_id: &str) -> bool {
-        OPERATION_COMPLETION_RECORD_FAILURES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(run_id)
+        operation_completion_record_failures().remove(run_id)
     }
 }
 
@@ -125,17 +126,14 @@ fn decide_operation_guard(
     match record.status {
         // Started without finish, or failed indeterminately: indeterminate
         // unless explicitly repeated.
-        crate::OperationStatus::Started | crate::OperationStatus::FailedIndeterminate => {
-            match on_indeterminate {
-                RetryOnIndeterminate::Repeat => GuardVerdict::Repeat,
-                RetryOnIndeterminate::Fail => GuardVerdict::Refuse {
-                    reason:
-                        "has an indeterminate result after interruption; refusing automatic replay"
-                            .into(),
-                },
-            }
-        }
-        crate::OperationStatus::Succeeded => match &record.result {
+        OperationStatus::Started | OperationStatus::FailedIndeterminate => match on_indeterminate {
+            RetryOnIndeterminate::Repeat => GuardVerdict::Repeat,
+            RetryOnIndeterminate::Fail => GuardVerdict::Refuse {
+                reason: "has an indeterminate result after interruption; refusing automatic replay"
+                    .into(),
+            },
+        },
+        OperationStatus::Succeeded => match &record.result {
             Some(result) => GuardVerdict::Resend {
                 result: result.clone(),
             },
@@ -150,8 +148,8 @@ fn decide_operation_guard(
         },
         // Proven nothing was applied: retry under the same id so the
         // remote still deduplicates if the proof was wrong.
-        crate::OperationStatus::FailedClean => GuardVerdict::Start,
-        crate::OperationStatus::FailedNoReplay => GuardVerdict::Refuse {
+        OperationStatus::FailedClean => GuardVerdict::Start,
+        OperationStatus::FailedNoReplay => GuardVerdict::Refuse {
             reason: "failed and cannot be repeated under the same invocation".into(),
         },
     }
@@ -255,15 +253,13 @@ pub fn bind_command_stdin(
     salt: &str,
 ) -> Result<Value, StepError> {
     let Some(object) = plan.as_object_mut() else {
-        if stdin.is_some() {
-            return Err(StepError::failed(
-                node_id,
-                "command plan with stdin must be an object so the input is bound to the approval",
-            ));
-        }
         return Err(StepError::failed(
             node_id,
-            "command plan with no stdin must still be an object so the input binding is explicit",
+            if stdin.is_some() {
+                "command plan with stdin must be an object so the input is bound to the approval"
+            } else {
+                "command plan with no stdin must still be an object so the input binding is explicit"
+            },
         ));
     };
     let stdin_sha256 = match stdin {
@@ -274,23 +270,45 @@ pub fn bind_command_stdin(
     Ok(plan)
 }
 
+/// Salted, domain-separated digest over ordered key/value pairs: the shared
+/// shape of the header and sensitive-query bindings.
+fn salted_pairs_digest<K: AsRef<str>, V: AsRef<str>>(
+    domain: &str,
+    salt: &str,
+    pairs: impl Iterator<Item = (K, V)>,
+) -> String {
+    let mut joined = Vec::new();
+    for (key, value) in pairs {
+        joined.extend_from_slice(key.as_ref().as_bytes());
+        joined.push(0);
+        joined.extend_from_slice(value.as_ref().as_bytes());
+        joined.push(0);
+    }
+    salted_binding_digest(domain, salt, &joined)
+}
+
+/// Salted digest of the canonical request URL, shared by the safe-read and
+/// operation bindings so both bind the same URL shape.
+fn canonical_url_digest(salt: &str, url: &str) -> String {
+    salted_binding_digest(
+        "http-url-v1",
+        salt,
+        policy::credential::canonical_http_url(url).as_bytes(),
+    )
+}
+
 /// Salted digest of HTTP header names and values, shared by the operation and
 /// safe-read bindings. Header names are case-insensitive: folding to lowercase
 /// keeps the same logical request bound to the same approval digest (E09).
 /// Values are hashed, never journaled in plaintext.
 fn http_headers_digest(headers: &std::collections::BTreeMap<String, String>, salt: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"http-headers-v1");
-    hasher.update([0]);
-    hasher.update(salt.as_bytes());
-    hasher.update([0]);
-    for (key, value) in headers {
-        hasher.update(key.to_ascii_lowercase().as_bytes());
-        hasher.update([0]);
-        hasher.update(value.as_bytes());
-        hasher.update([0]);
-    }
-    hex::encode(hasher.finalize())
+    salted_pairs_digest(
+        "http-headers-v1",
+        salt,
+        headers
+            .iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str())),
+    )
 }
 
 /// Canonical content binding for an HTTP side effect: method, a digest of
@@ -324,24 +342,21 @@ pub fn http_operation_details(
     // operation (E09).
     // `sensitive_query` is a BTreeMap, so iteration is already in key
     // order and no second sort is needed.
-    let mut sensitive_hasher = Sha256::new();
-    sensitive_hasher.update(b"http-sensitive-v1");
-    sensitive_hasher.update([0]);
-    sensitive_hasher.update(salt.as_bytes());
-    sensitive_hasher.update([0]);
-    for (key, value) in sensitive_query {
-        sensitive_hasher.update(key.as_bytes());
-        sensitive_hasher.update([0]);
-        sensitive_hasher.update(value.as_bytes());
-        sensitive_hasher.update([0]);
-    }
+    let sensitive_query_sha256 = (!sensitive_query.is_empty()).then(|| {
+        salted_pairs_digest(
+            "http-sensitive-v1",
+            salt,
+            sensitive_query
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        )
+    });
     let body_sha256 = body.map(|body| salted_binding_digest("http-body-v1", salt, body));
     Some(json!({
         "method": method,
         "headers_sha256": headers_sha256,
         "body_sha256": body_sha256,
-        "sensitive_query_sha256": (!sensitive_query.is_empty())
-            .then(|| hex::encode(sensitive_hasher.finalize())),
+        "sensitive_query_sha256": sensitive_query_sha256,
     }))
 }
 
@@ -359,12 +374,11 @@ pub fn safe_http_details(
     salt: &str,
     url: &str,
 ) -> Option<Value> {
-    let canonical = policy::credential::canonical_http_url(url);
     let headers_sha256 = http_headers_digest(headers, salt);
     Some(json!({
         "method": method,
         "headers_sha256": headers_sha256,
-        "url_sha256": salted_binding_digest("http-url-v1", salt, canonical.as_bytes()),
+        "url_sha256": canonical_url_digest(salt, url),
         "safe_read": true,
     }))
 }
@@ -388,15 +402,10 @@ pub fn http_details_with_url(
         return safe_http_details(method, headers, salt, url);
     }
     let mut details = http_operation_details(method, headers, body, sensitive, salt)?;
-    let canonical = policy::credential::canonical_http_url(url);
     if let Some(object) = details.as_object_mut() {
         object.insert(
             "url_sha256".into(),
-            Value::String(salted_binding_digest(
-                "http-url-v1",
-                salt,
-                canonical.as_bytes(),
-            )),
+            Value::String(canonical_url_digest(salt, url)),
         );
     }
     Some(details)
@@ -449,6 +458,19 @@ pub(crate) fn checkpoint_scope(
         });
     }
     Ok(())
+}
+
+/// Journals one event for `node`, mapping a journal failure to the
+/// node-scoped step error every caller reports.
+fn record_event(
+    journal: &JournalWriter,
+    node: &NodeDef,
+    event: &str,
+    payload: Value,
+) -> Result<(), StepError> {
+    journal
+        .event(event, payload)
+        .map_err(|error| StepError::failed(&node.id, error.to_string()))
 }
 
 /// Upper bound for one pending tool payload sidecar. A pending payload is a
@@ -636,12 +658,17 @@ impl RunContext {
         // transport returned no handle before interruption. Do not let the
         // re-entry gate regenerate a call (including a new model call ID).
         let mcp_task = kind.starts_with("mcp-task:");
-        let in_flight_policy = if mcp_task {
-            RetryOnIndeterminate::Fail
-        } else {
-            policy
+        // A Tasks call must never be regenerated by the re-entry gate, so it
+        // always fails closed; every other call keeps its effective policy.
+        let effective_policy = |policy: RetryOnIndeterminate| {
+            if mcp_task {
+                RetryOnIndeterminate::Fail
+            } else {
+                policy
+            }
         };
-        let start_fresh = |journal: &JournalWriter| -> Result<GuardDecision, StepError> {
+        let in_flight_policy = effective_policy(policy);
+        let start_fresh = || -> Result<GuardDecision, StepError> {
             // Persist the effective retry policy with the start so the
             // re-entry gate can distinguish fail-closed from repeat
             // without the node definition. Serialized `fail`/`repeat`
@@ -651,52 +678,48 @@ impl RunContext {
                 RetryOnIndeterminate::Repeat => "repeat",
                 RetryOnIndeterminate::Fail => "fail",
             };
-            journal
-                .event(
-                    "operation_started",
-                    json!({
-                        "node": node.id,
-                        "kind": kind,
-                        "target": target,
-                        "operation_id": operation_id.clone(),
-                        "operation_digest": digest,
-                        "invocation_id": invocation_id,
-                        "attempt": attempt,
-                        "on_indeterminate": on_indeterminate,
-                    }),
-                )
-                .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+            record_event(
+                journal,
+                node,
+                "operation_started",
+                json!({
+                    "node": node.id,
+                    "kind": kind,
+                    "target": target,
+                    "operation_id": operation_id.clone(),
+                    "operation_digest": digest,
+                    "invocation_id": invocation_id,
+                    "attempt": attempt,
+                    "on_indeterminate": on_indeterminate,
+                }),
+            )?;
             Ok(GuardDecision::Proceed {
                 operation_id: operation_id.clone(),
             })
         };
         let retry_policy = match record.as_ref() {
-            Some(record) if record.status == crate::OperationStatus::Started => {
-                if mcp_task {
-                    RetryOnIndeterminate::Fail
-                } else {
-                    record.on_indeterminate
-                }
+            Some(record) if record.status == OperationStatus::Started => {
+                effective_policy(record.on_indeterminate)
             }
             _ => policy,
         };
         match decide_operation_guard(record.as_ref(), &digest, retry_policy) {
-            GuardVerdict::Start => start_fresh(journal),
+            GuardVerdict::Start => start_fresh(),
             GuardVerdict::Repeat => {
                 // At-least-once is explicitly opted in: re-execute and
                 // record the acknowledged double-apply risk.
-                journal
-                    .event(
-                        "operation_repeated",
-                        json!({
-                            "node": node.id,
-                            "operation_id": operation_id,
-                            "attempt": attempt,
-                            "policy": "repeat",
-                        }),
-                    )
-                    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
-                start_fresh(journal)
+                record_event(
+                    journal,
+                    node,
+                    "operation_repeated",
+                    json!({
+                        "node": node.id,
+                        "operation_id": operation_id,
+                        "attempt": attempt,
+                        "policy": "repeat",
+                    }),
+                )?;
+                start_fresh()
             }
             GuardVerdict::Resend { result } => Ok(GuardDecision::Resend {
                 operation_id: operation_id.clone(),
@@ -890,34 +913,25 @@ impl RunContext {
         operation_id: &str,
         outcome: OperationOutcome,
     ) {
+        // Test-only one-shot: simulate a journal `limit_exceeded` rejection of
+        // this completion record without touching the journal. It sets the
+        // same run-scoped boolean and emits the same redacted warn as a real
+        // failure; the step error, settlement, journal, events, and warning
+        // shape are unchanged.
         #[cfg(any(test, feature = "test-support"))]
-        if Self::take_operation_completion_record_failure_for_test(&self.run_id) {
-            // Test-only one-shot: simulate a journal `limit_exceeded`
-            // rejection for this completion record. Sets the same
-            // run-scoped boolean and emits the same redacted warn as a real
-            // failure, without touching the journal. The step error,
-            // settlement, journal, events, and warning shape are unchanged.
-            self.operation_completion_record_failed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(
-                diagnostic_code = "operation_completion_record_failed",
-                failure_kind = "limit_exceeded",
-                operation = "operation_finished",
-                run_id = %policy::sanitize_diagnostic_value(self.run_id.as_str()),
-                node = %policy::sanitize_diagnostic_value(node.id.as_str()),
-                operation_id = %policy::sanitize_diagnostic_value(operation_id),
-                journal_path = %policy::sanitize_diagnostic_value(journal.journal_path.as_str()),
-                os_code = ?None::<i32>,
-                "operation completion record failed; the original step error is returned"
-            );
-            return;
-        }
-        if let Err((_, failure_kind, os_code)) =
+        let injected = Self::take_operation_completion_record_failure_for_test(&self.run_id)
+            .then_some(("limit_exceeded", None));
+        #[cfg(not(any(test, feature = "test-support")))]
+        let injected: Option<(&'static str, Option<i32>)> = None;
+        let failure = injected.or_else(|| {
             self.finish_external_operation_classified(journal, node, operation_id, outcome)
-        {
+                .err()
+                .map(|(_, failure_kind, os_code)| (failure_kind, os_code))
+        });
+        if let Some((failure_kind, os_code)) = failure {
             // Bounded run-scoped signal for the owner: one boolean, no paths,
             // ids, displays, or outcome content. The step error, settlement,
-            // journal, events, and warning below are unchanged.
+            // journal, events, and warning are unchanged.
             self.operation_completion_record_failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!(
@@ -960,12 +974,12 @@ impl RunContext {
         let policy = &self.contract.manifest.permissions.side_effects;
         match policy {
             SideEffects::None => {
-                journal
-                    .event(
-                        "side_effect",
-                        json!({ "node": node.id, "kind": kind, "target": target, "decision": "denied", "policy": "none", "details": details }),
-                    )
-                    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+                record_event(
+                    journal,
+                    node,
+                    "side_effect",
+                    json!({ "node": node.id, "kind": kind, "target": target, "decision": "denied", "policy": "none", "details": details }),
+                )?;
                 Err(StepError::failed(
                     &node.id,
                     format!(
@@ -974,12 +988,12 @@ impl RunContext {
                 ))
             }
             SideEffects::Allowed => {
-                journal
-                    .event(
-                        "side_effect",
-                        json!({ "node": node.id, "kind": kind, "target": target, "decision": "allowed", "policy": "allowed", "details": details }),
-                    )
-                    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+                record_event(
+                    journal,
+                    node,
+                    "side_effect",
+                    json!({ "node": node.id, "kind": kind, "target": target, "decision": "allowed", "policy": "allowed", "details": details }),
+                )?;
                 Ok(None)
             }
             SideEffects::Confirm | SideEffects::DryRunFirst => {
@@ -987,12 +1001,12 @@ impl RunContext {
                 // not approved (false), never an error. Approval is an
                 // explicit durable accept; absence cannot read as approval.
                 if self.confirmations.get(&id).copied().unwrap_or(false) {
-                    journal
-                        .event(
-                            "side_effect",
-                            json!({ "node": node.id, "kind": kind, "target": target, "decision": "approved_by_user", "policy": format!("{policy:?}"), "details": details, "operation_digest": digest }),
-                        )
-                        .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+                    record_event(
+                        journal,
+                        node,
+                        "side_effect",
+                        json!({ "node": node.id, "kind": kind, "target": target, "decision": "approved_by_user", "policy": format!("{policy:?}"), "details": details, "operation_digest": digest }),
+                    )?;
                     return Ok(None);
                 }
                 let dry_run = matches!(policy, SideEffects::DryRunFirst);
@@ -1001,19 +1015,19 @@ impl RunContext {
                 // across the dry-run and decision events. The owned value
                 // moves into the returned spec below exactly once.
                 if dry_run {
-                    journal
-                        .event(
-                            "dry_run",
-                            json!({ "node": node.id, "kind": kind, "target": target, "details": details.as_ref(), "operation_digest": digest }),
-                        )
-                        .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+                    record_event(
+                        journal,
+                        node,
+                        "dry_run",
+                        json!({ "node": node.id, "kind": kind, "target": target, "details": details.as_ref(), "operation_digest": digest }),
+                    )?;
                 }
-                journal
-                    .event(
-                        "side_effect",
-                        json!({ "node": node.id, "kind": kind, "target": target, "decision": "confirmation_required", "policy": format!("{policy:?}"), "dry_run": dry_run, "details": details.as_ref(), "operation_digest": digest }),
-                    )
-                    .map_err(|error| StepError::failed(&node.id, error.to_string()))?;
+                record_event(
+                    journal,
+                    node,
+                    "side_effect",
+                    json!({ "node": node.id, "kind": kind, "target": target, "decision": "confirmation_required", "policy": format!("{policy:?}"), "dry_run": dry_run, "details": details.as_ref(), "operation_digest": digest }),
+                )?;
                 Ok(Some(ConfirmSpec {
                     id,
                     title: format!("Confirm side effect `{kind}` for node `{}`", node.id),
