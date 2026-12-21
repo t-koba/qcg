@@ -430,8 +430,11 @@ fn assert_cache_keeps_deadline(record: DurableIdempotencyRecord, created: u64) {
     assert!(cache.is_empty(), "cache insertion must not restart the TTL");
 }
 
-#[test]
-fn fresh_cache_expires_at_the_persisted_ready_boundary() {
+#[tokio::test]
+async fn ready_timestamp_keeps_its_persisted_deadline_across_cache_and_protocol() {
+    // Exercise the real cache constructor and pruning with a controlled
+    // wall clock, without advancing monotonic time or sleeping near a
+    // deadline.
     let (_guard, runs_dir) = test_dir("idempotency-test-ready-cache-deadline");
     let created = 1_000_000;
     let record = ready_record("near-expired", "digest", "run-A", 7, created);
@@ -455,14 +458,11 @@ fn fresh_cache_expires_at_the_persisted_ready_boundary() {
         std::fs::read(path).expect("observation never deletes"),
         bytes
     );
-}
 
-#[tokio::test]
-async fn waiter_claim_and_commit_winner_keep_the_ready_timestamp() {
-    let (_guard, runs_dir) = test_dir("idempotency-test-ready-protocol-deadline");
+    // The waiter, claim and both commit-convergence arms must keep that
+    // same persisted timestamp rather than restarting the TTL.
     let key = "key-ready-deadline";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
-    let ttl = policy::IDEMPOTENCY_TTL;
     let before = now_unix().expect("clock");
     let mut record =
         store_durable_ready(&runs_dir, key, "digest", "run-A", &owner, generation, ttl)
@@ -780,11 +780,12 @@ fn gate_held_expired_exact_claim_may_commit_but_mismatches_are_refused() {
 }
 
 #[test]
-fn ready_and_orphan_parse_errors_keep_location_without_record_values() {
+fn record_parse_errors_keep_location_without_record_values() {
     let root = TempGuard(temp_runs_dir_created("idempotency-test-record-log"));
     let key = "PRIVATE_KEY";
     let ready = idempotency_path(&root.0, key);
     let orphan = orphan_path_for_run(&root.0, "run");
+    let pending = pending_path(&root.0, key);
     for path in [&ready, &orphan] {
         write_record(
             path,
@@ -808,15 +809,10 @@ fn ready_and_orphan_parse_errors_keep_location_without_record_values() {
     assert_eq!(failure.file(), orphan.file_name());
     assert!(failure.to_string().starts_with("json_Data at 1:"));
     assert!(!format!("{failure:?}").contains("PRIVATE_"));
-}
 
-#[test]
-fn pending_digest_failure_preserves_context_not_record_values() {
-    let root = TempGuard(temp_runs_dir_created("idempotency-test-pending-log"));
-    let key = "PRIVATE_KEY";
-    let path = pending_path(&root.0, key);
+    // Pending parse failures keep their location too, never record values.
     write_record(
-        &path,
+        &pending,
         br#"{"generation":"PRIVATE_VALUE","operation_id":"00000000-0000-0000-0000-000000000000"}"#,
     );
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -835,7 +831,7 @@ fn pending_digest_failure_preserves_context_not_record_values() {
     for field in [
         "parse_pending",
         "json_Data at 1:",
-        path.file_name().unwrap(),
+        pending.file_name().unwrap(),
     ] {
         assert!(logs.contains(field), "{logs}");
     }
@@ -1040,7 +1036,7 @@ fn internal_logs_report_os_failure_without_custom_error_text() {
 }
 
 #[test]
-fn ready_retirement_logs_categories_not_corrupt_pending_values() {
+fn ready_retirement_failures_preserve_pending_and_hide_values() {
     let (_guard, runs_dir) = test_dir("idempotency-test-ready-retirement-log-private-value");
     let key = "ready-retirement-log-key";
     let ready = ready_record(key, "digest", "run", 1, 1);
@@ -1079,11 +1075,8 @@ fn ready_retirement_logs_categories_not_corrupt_pending_values() {
         std::fs::read(path.as_std_path()).expect("ambiguous pending evidence remains"),
         corrupt
     );
-}
 
-#[test]
-fn ready_retirement_sync_failure_preserves_cause_and_restores_pending() {
-    let (_guard, runs_dir) = test_dir("idempotency-test-ready-retirement-sync-error");
+    // A failed retirement sync keeps its cause and restores exact Pending.
     let key = "ready-retirement-sync-key";
     let binding = binding('a');
     let mut ready = ready_record(key, "digest", "run", 1, 1);
@@ -1106,11 +1099,8 @@ fn ready_retirement_sync_failure_preserves_cause_and_restores_pending() {
         std::fs::read(path.as_std_path()).expect("pending evidence should be restored"),
         bytes
     );
-}
-
-#[test]
-fn ready_sync_failure_logs_only_static_diagnostics() {
-    let (_guard, runs_dir) = test_dir("idempotency-test-ready-sync-log-private-path");
+    // An ordinary Ready sync failure is warn-only; only its static
+    // diagnostics reach the logs.
     let key = "ready-sync-log-key";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run");
     FAIL_READY_SYNC.with(|fail| fail.set(true));
@@ -1134,7 +1124,7 @@ fn ready_sync_failure_logs_only_static_diagnostics() {
 }
 
 #[test]
-fn orphan_sidecar_logs_exclude_private_paths_and_error_details() {
+fn orphan_sidecars_are_skipped_and_logged_without_private_data() {
     let (_guard, runs_dir) = test_dir("idempotency-test-orphan-log-private-path-sentinel");
     let unreadable = runs_dir
         .join("run-oversized")
@@ -1160,6 +1150,26 @@ fn orphan_sidecar_logs_exclude_private_paths_and_error_details() {
         .join("meta")
         .join("idempotency.json");
     write_record(&corrupt, b"raw-idempotency-source-sentinel: {not json");
+
+    // An orphan sidecar older than the TTL is skipped (and reaped), so a
+    // key is never pinned to a permanently conflicting digest.
+    let stale = OrphanIdempotencyRecord {
+        binding: None,
+        key: "key-ttl".to_string(),
+        digest: "old-digest".to_string(),
+        run_id: "run-old".to_string(),
+        created_at_unix: 1,
+    };
+    write_record(
+        &runs_dir
+            .join("run-old")
+            .join("meta")
+            .join("idempotency.json"),
+        &serde_json::to_vec(&stale).expect("record should serialize"),
+    );
+    let found = find_orphan_run(&runs_dir, "key-ttl", std::time::Duration::from_secs(3600))
+        .expect("expired and corrupt sidecars must be skipped, not fail the key");
+    assert!(found.is_none(), "expired orphan must not pin the key");
 
     let (found, logs) = capture_logs(|| {
         find_orphan_bound(
@@ -1189,38 +1199,7 @@ fn orphan_sidecar_logs_exclude_private_paths_and_error_details() {
 }
 
 #[test]
-fn expired_orphan_sidecar_never_pins_the_key() {
-    // E02: an orphan sidecar older than the TTL is skipped (and
-    // reaped), so a key is never pinned to a permanently conflicting
-    // digest. A corrupt sidecar is skipped as well: Ready is primary.
-    let (_guard, runs_dir) = test_dir("idempotency-test-orphan-ttl");
-    let run_dir = runs_dir.join("run-old");
-    let stale = OrphanIdempotencyRecord {
-        binding: None,
-        key: "key-ttl".to_string(),
-        digest: "old-digest".to_string(),
-        run_id: "run-old".to_string(),
-        created_at_unix: 1,
-    };
-    write_record(
-        &run_dir.join("meta").join("idempotency.json"),
-        &serde_json::to_vec(&stale).expect("record should serialize"),
-    );
-    // Corrupt sidecar in another run must not fail this key either.
-    write_record(
-        &runs_dir
-            .join("run-bad")
-            .join("meta")
-            .join("idempotency.json"),
-        b"{not json",
-    );
-    let found = find_orphan_run(&runs_dir, "key-ttl", std::time::Duration::from_secs(3600))
-        .expect("expired and corrupt sidecars must be skipped, not fail the key");
-    assert!(found.is_none(), "expired orphan must not pin the key");
-}
-
-#[test]
-fn records_missing_required_identity_are_corrupt_not_defaulted() {
+fn record_identity_is_required_and_damaged_pending_is_retained() {
     // E02: no backward-compatibility shim. Records without a generation,
     // operation identity or publication identity must fail closed instead
     // of defaulting and aliasing a newer owner's claim.
@@ -1286,10 +1265,51 @@ fn records_missing_required_identity_are_corrupt_not_defaulted() {
         write_record(&path, &serde_json::to_vec(&record).unwrap());
         assert!(read_ready(&runs_dir, key).is_err());
     }
+
+    // E02: operation identity is required. A pre-operation-id record
+    // (missing or null) fails closed at parse with a named diagnostic;
+    // an invalid identity fails closed at validation. Neither is adopted
+    // nor deleted, regardless of age.
+    let key = "pre-operation-id";
+    claim_pending(&runs_dir, key, "digest", "run-1").unwrap();
+    expire_pending_claim(&runs_dir, key);
+    let path = pending_path(&runs_dir, key);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (invalid, expected) in [
+        (None, "pre-operation-id"),
+        (Some(serde_json::json!(null)), "pre-operation-id"),
+        (
+            Some(serde_json::json!("not-an-id")),
+            "invalid idempotency operation identity",
+        ),
+        (Some(serde_json::json!(7)), "json_"),
+    ] {
+        record.as_object_mut().unwrap().remove("operation_id");
+        if let Some(invalid) = invalid {
+            record["operation_id"] = invalid;
+        }
+        let bytes = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let (result, logs) = capture_logs(|| claim_pending(&runs_dir, key, "digest", "run-2"));
+        assert!(
+            result.is_err(),
+            "missing/invalid operation identity must fail closed"
+        );
+        assert!(
+            logs.contains(expected),
+            "expected {expected} diagnostic in logs: {logs}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "ambiguous ownership must be retained, never adopted or deleted"
+        );
+    }
 }
 
 #[test]
-fn request_expiry_retires_crash_left_exact_pending_before_new_claim() {
+fn expiry_reaps_only_expired_ready_and_retires_crash_left_pending() {
     let (_guard, runs_dir) = test_dir("idempotency-test-ready-reap-pending");
     let key = "key-expired-pending";
     let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-1");
@@ -1330,14 +1350,10 @@ fn request_expiry_retires_crash_left_exact_pending_before_new_claim() {
             .expect("new Pending should parse");
     assert_eq!(next_pending.run_id.as_deref(), Some("run-2"));
     assert_eq!(next_pending.generation, next_generation);
-}
 
-#[test]
-fn ready_reap_keeps_a_fresh_record() {
     // C01: expiry reaping runs under the lock and only removes expired
     // records. A fresh Ready published after an old observation (real
     // or simulated) must survive the reap.
-    let (_guard, runs_dir) = test_dir("idempotency-test-ready-reap");
     let key = "key-1";
     let path = idempotency_path(&runs_dir, key);
     let write = |age_secs: u64| {
@@ -1475,95 +1491,7 @@ fn outcome_name(outcome: &ClaimOutcome) -> &'static str {
 }
 
 #[test]
-fn expired_pre_operation_id_or_invalid_operation_identity_is_retained_not_adopted() {
-    // E02: operation identity is required. A pre-operation-id record
-    // (missing or null) fails closed at parse with a named diagnostic;
-    // an invalid identity fails closed at validation. Neither is adopted
-    // nor deleted, regardless of age.
-    let (_guard, runs_dir) = test_dir("idempotency-test-pre-operation-id");
-    let key = "pre-operation-id";
-    claim_pending(&runs_dir, key, "digest", "run-1").unwrap();
-    expire_pending_claim(&runs_dir, key);
-    let path = pending_path(&runs_dir, key);
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for (invalid, expected) in [
-        (None, "pre-operation-id"),
-        (Some(serde_json::json!(null)), "pre-operation-id"),
-        (
-            Some(serde_json::json!("not-an-id")),
-            "invalid idempotency operation identity",
-        ),
-        (Some(serde_json::json!(7)), "json_"),
-    ] {
-        record.as_object_mut().unwrap().remove("operation_id");
-        if let Some(invalid) = invalid {
-            record["operation_id"] = invalid;
-        }
-        let bytes = serde_json::to_vec(&record).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        let (result, logs) = capture_logs(|| claim_pending(&runs_dir, key, "digest", "run-2"));
-        assert!(
-            result.is_err(),
-            "missing/invalid operation identity must fail closed"
-        );
-        assert!(
-            logs.contains(expected),
-            "expected {expected} diagnostic in logs: {logs}"
-        );
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            bytes,
-            "ambiguous ownership must be retained, never adopted or deleted"
-        );
-    }
-}
-
-#[test]
-fn generations_increase_across_expiry_chains() {
-    // B02: adoption of an expired claim advances the generation, so a
-    // superseded owner can never present a current one.
-    let (_guard, runs_dir) = test_dir("idempotency-test-generations");
-    let key = "key-1";
-    let first = claim_pending(&runs_dir, key, "digest", "run-1").expect("first claim should win");
-    let gen1 = match first {
-        ClaimOutcome::Owner { generation, .. } => generation,
-        other => panic!("expected owner, got {}", outcome_name(&other)),
-    };
-    assert_eq!(gen1, 1, "fresh chain starts at generation 1");
-    let original: DurablePendingRecord =
-        serde_json::from_slice(&std::fs::read(pending_path(&runs_dir, key)).unwrap()).unwrap();
-    let operation_id = original.operation_id.clone();
-    assert!(uuid::Uuid::parse_str(&operation_id).is_ok());
-    // Age the claim past its TTL without touching anything else.
-    expire_pending_claim(&runs_dir, key);
-    let second =
-        claim_pending(&runs_dir, key, "digest", "run-9").expect("adoption claim should win");
-    match second {
-        ClaimOutcome::Owner {
-            run_id,
-            generation,
-            operation_id: adopted_id,
-            ..
-        } => {
-            assert_eq!(adopted_id, operation_id);
-            let adopted: DurablePendingRecord =
-                serde_json::from_slice(&std::fs::read(pending_path(&runs_dir, key)).unwrap())
-                    .unwrap();
-            assert_eq!(adopted.operation_id, operation_id);
-            assert_eq!(
-                run_id.as_deref(),
-                Some("run-1"),
-                "adoption reuses the run id"
-            );
-            assert_eq!(generation, 2, "adoption advances the generation");
-        }
-        other => panic!("expected adopting owner, got {}", outcome_name(&other)),
-    }
-}
-
-#[test]
-fn orphan_sync_failure_leaves_no_private_stage() {
+fn staging_failures_report_the_object_and_leave_no_private_stage() {
     let root = TempGuard(temp_runs_dir_created("idempotency-test-orphan-stage"));
     FAIL_STAGE_SYNC.with(|fail| fail.set(true));
     let error = write_orphan_bound(&root.0, "PRIVATE_KEY", "digest", "run", None).unwrap_err();
@@ -1572,11 +1500,8 @@ fn orphan_sync_failure_leaves_no_private_stage() {
         std::fs::read_dir(root.0.join("run/meta")).unwrap().count(),
         0
     );
-}
+    FAIL_STAGE_SYNC.with(|fail| fail.set(false));
 
-#[test]
-fn pending_stage_failure_reports_object_and_preserves_foreign_file() {
-    let root = TempGuard(temp_runs_dir_created("idempotency-test-stage"));
     let path = pending_path(&root.0, "PRIVATE_KEY");
     std::fs::create_dir_all(&path).unwrap();
     let tmp = expiry::temp_dir(&root.0).unwrap().join("occupied");
@@ -1645,25 +1570,43 @@ fn staged_adoption_leaves_the_predecessor_until_replacement() {
 }
 
 #[test]
-fn superseded_commit_converges_or_fails_without_overwriting() {
-    // B02/E02: a committer whose claim was superseded by an expiry
-    // adoption must not replace the newer owner's outcome. Before any
-    // Ready exists it fails; after the successor commits it converges
-    // without Pending, but any leftover reservation still requires current
-    // ownership (fail-closed).
+fn expiry_adoption_preserves_identity_and_settles_commits() {
+    // B02/E02: adoption of an expired claim advances the generation and
+    // keeps the operation identity, so a superseded owner can never
+    // present a current one. A committer whose claim was superseded must
+    // not replace the newer owner's outcome: before any Ready exists it
+    // fails; after the successor commits it converges without Pending,
+    // but any leftover reservation still requires current ownership.
     let (_guard, runs_dir) = test_dir("idempotency-test-superseded-commit");
     let key = "key-1";
     let (stale_owner, gen1) = claim_owner(&runs_dir, key, "digest", "run-1");
+    assert_eq!(gen1, 1, "fresh chain starts at generation 1");
+    let original: DurablePendingRecord =
+        serde_json::from_slice(&std::fs::read(pending_path(&runs_dir, key)).unwrap()).unwrap();
+    let operation_id = original.operation_id.clone();
+    assert!(uuid::Uuid::parse_str(&operation_id).is_ok());
     // Age the first claim past its TTL so the next claim adopts it.
     expire_pending_claim(&runs_dir, key);
     let second = claim_pending(&runs_dir, key, "digest", "run-2").expect("adoption should win");
-    let (new_owner, gen2) = match second {
+    let (new_owner, gen2, adopted_id, adopted_run) = match second {
         ClaimOutcome::Owner {
-            owner, generation, ..
-        } => (owner, generation),
+            owner,
+            generation,
+            operation_id,
+            run_id,
+        } => (owner, generation, operation_id, run_id),
         other => panic!("expected adopting owner, got {}", outcome_name(&other)),
     };
-    assert!(gen2 > gen1, "adoption advances the generation");
+    assert_eq!(adopted_id, operation_id);
+    let adopted: DurablePendingRecord =
+        serde_json::from_slice(&std::fs::read(pending_path(&runs_dir, key)).unwrap()).unwrap();
+    assert_eq!(adopted.operation_id, operation_id);
+    assert_eq!(
+        adopted_run.as_deref(),
+        Some("run-1"),
+        "adoption reuses the run id"
+    );
+    assert_eq!(gen2, 2, "adoption advances the generation");
     // The stale owner commits nothing new: without a Ready record and
     // with a different claim id it fails instead of overwriting.
     let error = store_ready(&runs_dir, key, "digest", "run-1", &stale_owner, gen1)
@@ -1704,25 +1647,7 @@ fn superseded_commit_converges_or_fails_without_overwriting() {
 }
 
 #[test]
-fn digest_conflict_is_typed_and_never_overwrites() {
-    // E02: the same key committed for a different request digest is a
-    // typed conflict, never an overwrite of the committed record.
-    let (_guard, runs_dir) = test_dir("idempotency-test-digest-conflict");
-    let key = "key-1";
-    let (owner, generation) = claim_owner(&runs_dir, key, "digest-a", "run-1");
-    let committed = store_ready(&runs_dir, key, "digest-a", "run-1", &owner, generation)
-        .expect("first commit should succeed");
-    assert_eq!(committed, "run-1");
-    let error = store_ready(&runs_dir, key, "digest-b", "run-9", &owner, generation)
-        .expect_err("a different digest must conflict");
-    assert!(
-        matches!(error, StoreReadyError::DigestConflict),
-        "digest mismatch must type as a conflict, got: {error}"
-    );
-}
-
-#[test]
-fn commit_requires_a_live_matching_claim() {
+fn commit_refuses_invalid_claims_and_types_digest_conflicts() {
     // E02: Absent/Unusable/Expired/None-reservation claims and a
     // mismatched reserved run id are refused instead of publishing a new
     // Ready record.
@@ -1778,6 +1703,20 @@ fn commit_requires_a_live_matching_claim() {
             .expect("load should not fail")
             .is_none(),
         "refused None-reservation commit must leave no Ready"
+    );
+
+    // E02: the same key committed for a different request digest is a
+    // typed conflict, never an overwrite of the committed record.
+    let key = "key-conflict";
+    let (owner, generation) = claim_owner(&runs_dir, key, "digest-a", "run-1");
+    let committed = store_ready(&runs_dir, key, "digest-a", "run-1", &owner, generation)
+        .expect("first commit should succeed");
+    assert_eq!(committed, "run-1");
+    let error = store_ready(&runs_dir, key, "digest-b", "run-9", &owner, generation)
+        .expect_err("a different digest must conflict");
+    assert!(
+        matches!(error, StoreReadyError::DigestConflict),
+        "digest mismatch must type as a conflict, got: {error}"
     );
 }
 
