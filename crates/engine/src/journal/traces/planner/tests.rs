@@ -305,6 +305,13 @@ type = "test.probe"
             .find(|event| event["t"] == "run_started")
             .unwrap()["inputs"]
     }
+    fn run_started_inputs(&mut self) -> &mut Value {
+        &mut self
+            .events
+            .iter_mut()
+            .find(|event| event["t"] == "run_started")
+            .unwrap()["inputs"]
+    }
     fn fs(&self) -> FsGateway {
         FsGateway::new_with_operational_limits(
             self.workspace.clone(),
@@ -521,25 +528,20 @@ async fn identity_changes_with_validated_source_inputs_or_refuses_unbound_source
     let mut f = Fixture::new().await;
     let original = f.analyze().unwrap().identity;
     let inputs = f.original_inputs().clone();
-    let start = f
-        .events
-        .iter()
-        .position(|event| event["t"] == "run_started")
-        .unwrap();
-    f.events[start]["inputs"]["private"] = json!("first changed value");
+    f.run_started_inputs()["private"] = json!("first changed value");
     // A changed caller view without the same persisted source is not accepted.
     assert_eq!(f.analyze().unwrap_err(), Refusal::SourceBinding);
     f.rewrite_source();
     let first = f.analyze().unwrap();
     assert_ne!(first.identity, original);
-    f.events[start]["inputs"]["private"] = json!("second changed value");
+    f.run_started_inputs()["private"] = json!("second changed value");
     f.rewrite_source();
     let second = f.analyze().unwrap();
     assert_eq!(first.retry_roots, second.retry_roots);
     assert_eq!(first.stale_outcomes, second.stale_outcomes);
     assert_eq!(first.preserved_outcomes, second.preserved_outcomes);
     assert_ne!(first.identity, second.identity);
-    f.events[start]["inputs"] = inputs;
+    *f.run_started_inputs() = inputs;
     f.rewrite_source();
     assert_eq!(original, f.analyze().unwrap().identity);
 }
@@ -639,7 +641,7 @@ fn any_succeeded_schedule(
 }
 
 #[tokio::test]
-async fn multi_need_any_succeeded_refuses_gates_no_alternative_can_open() {
+async fn multi_need_any_succeeded_requires_a_reliable_alternative() {
     let f = Fixture::new().await;
     // b (retry root) declares AnySucceeded. `a` and `c` read b's output, so each
     // is gated on b by its captured-read reset gate and no alternative can
@@ -666,16 +668,11 @@ async fn multi_need_any_succeeded_refuses_gates_no_alternative_can_open() {
             "{reason}"
         );
     }
-}
-
-#[tokio::test]
-async fn multi_need_any_succeeded_preserved_success_alternative_is_admitted() {
     // b needs a and c (both gated on b by captured reads) plus x, a preserved
     // source success that is NOT in the reset set. x is already Success in the
     // child, so it reliably opens b's AnySucceeded gate; a and c can then
     // settle. Refusing this plan would over-refuse a genuinely schedulable
     // reset.
-    let f = Fixture::new().await;
     let schedule =
         any_succeeded_schedule(&f.contract, &["c", "x"], &["x"], &["a", "c", "x"]).unwrap();
     assert_eq!(schedule["a"].predecessors, BTreeSet::from(["b".to_owned()]));
@@ -1053,38 +1050,29 @@ async fn persisted_event_mismatch_and_substituted_source_trace_refuse() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn changed_and_missing_values_or_files_are_stale_without_gate_edges() {
+async fn workspace_input_changes_are_stale_and_ambiguous_identities_refuse() {
     let mut f = Fixture::new().await;
     // Isolate captured-input currentness from scheduler-gate invalidation.
     let original_inputs = f.original_inputs().clone();
     for mut value in [json!({"private":"changed"}), json!({})] {
         value["upload"] = original_inputs["upload"].clone();
-        f.events
-            .iter_mut()
-            .find(|event| event["t"] == "run_started")
-            .unwrap()["inputs"] = value;
+        *f.run_started_inputs() = value;
         f.rewrite_source();
         let plan = f.analyze().unwrap();
         assert_eq!(plan.stale_outcomes, ["a"]);
         assert!(plan.preserved_outcomes.is_empty());
         assert_eq!(plan.retry_roots, ["b"]);
     }
-    f.events
-        .iter_mut()
-        .find(|event| event["t"] == "run_started")
-        .unwrap()["inputs"] = original_inputs;
+    *f.run_started_inputs() = original_inputs;
     f.rewrite_source();
     assert_eq!(f.analyze().unwrap().preserved_outcomes, ["a"]);
     std::fs::write(f.workspace.join("files/upload/private.json"), b"{ }").unwrap();
     assert_eq!(f.analyze().unwrap().stale_outcomes, ["a"]);
     std::fs::remove_file(f.workspace.join("files/upload/private.json")).unwrap();
     assert_eq!(f.analyze().unwrap().stale_outcomes, ["a"]);
-}
+    std::fs::write(f.workspace.join("files/upload/private.json"), b"{}").unwrap();
 
-#[cfg(unix)]
-#[tokio::test]
-async fn ambiguous_file_and_unsupported_identity_refuse_even_after_stale_input() {
-    let mut f = Fixture::new().await;
+    // Denied, ambiguous or non-file identities refuse even after a stale input.
     let denied = FsGateway::new(f.workspace.clone(), &Permissions::default());
     assert_eq!(
         f.analyze_with(&registry(), &denied, JournalLimits::default())
@@ -1148,7 +1136,7 @@ async fn ambiguous_file_and_unsupported_identity_refuse_even_after_stale_input()
 #[cfg(unix)]
 #[tokio::test]
 async fn workspace_file_binding_requires_exact_declared_path_and_value_digest() {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
     let mut read = read_dependency(
         "a",
         &["files", "upload", "private.json"],
@@ -1182,18 +1170,7 @@ async fn workspace_file_binding_requires_exact_declared_path_and_value_digest() 
             Err(Refusal::InputIdentity)
         );
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn workspace_file_binding_refuses_missing_invalid_ambiguous_or_over_limit_inputs() {
-    let mut f = Fixture::new().await;
-    let read = read_dependency(
-        "a",
-        &["files", "upload", "private.json"],
-        ReadKind::WorkspaceFile,
-        ReadIdentity::Digest(Sha256::digest(b"{}").into()),
-    );
+    read.path = vec!["files".into(), "upload".into(), "private.json".into()];
     for inputs in [
         json!({}),
         json!({"upload": "files/upload/private.json"}),
@@ -1244,17 +1221,14 @@ async fn source_diagnostic_refuses_workspace_digest_not_bound_to_original_fileva
     assert_eq!(f.analyze().unwrap().preserved_outcomes, ["a"]);
     // The trace still matches the actual workspace file. Only the admitted
     // value differs, and no executor lookup of `upload` can mask this gate.
-    f.events
-        .iter_mut()
-        .find(|event| event["t"] == "run_started")
-        .unwrap()["inputs"]["upload"]["text"] = json!("different admitted bytes");
+    f.run_started_inputs()["upload"]["text"] = json!("different admitted bytes");
     f.rewrite_source();
     assert_eq!(f.analyze().unwrap_err(), Refusal::InputIdentity);
 }
 
 #[tokio::test]
-async fn hook_and_foreach_contracts_are_unsupported() {
-    let f = Fixture::new().await;
+async fn unsupported_hooks_foreach_state_budget_and_limits_refuse() {
+    let mut f = Fixture::new().await;
 
     let mut hooked = f.contract.clone();
     hooked.manifest.hooks.run_started.push(contract::HookDef {
@@ -1275,11 +1249,7 @@ async fn hook_and_foreach_contracts_are_unsupported() {
         supported_state(&f.state, &foreach),
         Err(Refusal::UnsupportedState)
     );
-}
 
-#[tokio::test]
-async fn unsupported_state_budget_and_limits_refuse() {
-    let mut f = Fixture::new().await;
     let original = f.state.clone();
     let changes: &[fn(&mut RunState)] = &[
         |s| {
@@ -2016,36 +1986,28 @@ async fn child_reset_overlay_refuses_missing_mismatched_duplicate_or_out_of_wind
     assert_eq!(state.vars.template_snapshot(), before);
     reintroduced.push(patch);
     assert!(RunState::fold_values(&reintroduced).is_err());
-}
 
-#[tokio::test]
-async fn child_reset_overlay_refuses_contract_mismatch_between_child_state_and_candidate() {
-    let f = Fixture::new().await;
-    let genuine = f.analyze().unwrap();
     // A candidate claiming a different source contract, with internally
     // consistent binding/overlay regenerated by the helper, must still be
     // refused at adoption: the child's own folded contract (from run_started)
     // is the independent re-attestation point. This isolates the distinct
     // `state.contract_sha256 != candidate.source_contract_sha256` guard.
-    let mut forged = genuine.clone();
+    let mut forged = candidate.clone();
     forged.source_contract_sha256 = "b".repeat(64);
-    let events = reset_child_events(&f, &forged);
-    let mut state = RunState::fold_values(&events[..events.len() - 2]).unwrap();
-    let fork = &events[events.len() - 2];
+    let forged_events = reset_child_events(&f, &forged);
+    let mut forged_state =
+        RunState::fold_values(&forged_events[..forged_events.len() - 2]).unwrap();
+    let fork = &forged_events[forged_events.len() - 2];
     assert_eq!(
         fork["source_contract_sha256"],
         json!(forged.source_contract_sha256)
     );
-    state.apply(fork).unwrap();
+    forged_state.apply(fork).unwrap();
     assert_ne!(
-        state.contract_sha256.as_deref(),
+        forged_state.contract_sha256.as_deref(),
         Some(forged.source_contract_sha256.as_str())
     );
-    assert!(state.apply(events.last().unwrap()).is_err());
-
-    // The genuine candidate's compatible claim still folds to completion.
-    let genuine_events = reset_child_events(&f, &genuine);
-    assert!(RunState::fold_admission_values(&genuine_events).is_ok());
+    assert!(forged_state.apply(forged_events.last().unwrap()).is_err());
 }
 
 #[tokio::test]
@@ -2340,11 +2302,9 @@ async fn reset_executor_proofs_revalidate_after_full_refold_before_execution() {
             }
         }
     }
-}
 
-#[tokio::test]
-async fn reset_executor_proofs_require_exact_overlay_owner_coverage() {
-    let f = Fixture::new().await;
+    // Exact overlay owner coverage: every preserved and reset owner is attested,
+    // and no extra, empty or absent owner is.
     for mutation in [
         "missing-preserved",
         "missing-reset",
@@ -2352,7 +2312,7 @@ async fn reset_executor_proofs_require_exact_overlay_owner_coverage() {
         "empty",
         "none",
     ] {
-        let mut candidate = f.analyze().unwrap();
+        let mut candidate = candidate.clone();
         match mutation {
             "missing-preserved" => {
                 candidate.expected_executor_attestations.remove("a");
@@ -2432,11 +2392,6 @@ async fn public_entry_plans_only_from_the_sealed_source_run_layout() {
         serde_json::to_value(&planned.inherited_budget).unwrap(),
         serde_json::to_value(&f.state.budget).unwrap()
     );
-}
-
-#[tokio::test]
-async fn public_entry_refuses_unsealed_non_failed_or_changed_executor_sources() {
-    let f = Fixture::with_package(Some("1"), true).await;
     // A changed executor declaration refuses even a sealed, failed source.
     let mut changed = StepRegistry::new();
     changed.register(Probe::read_only(None));
