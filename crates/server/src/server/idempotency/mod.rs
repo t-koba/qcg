@@ -24,6 +24,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use policy::IDEMPOTENCY_HEADER;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,6 +36,66 @@ use crate::server::runs::respond_with_snapshot;
 /// pre-existing run directory, unlike ordinary mutations on a known run.
 fn creates_run(scope: &str) -> bool {
     matches!(scope, "start_run" | "fork_run" | "continue_run")
+}
+
+/// Admission invariants fail closed with a stable internal error.
+fn missing_claim_identity() -> ApiHttpError {
+    ApiHttpError::internal(
+        "admit_idempotency_claim",
+        "idempotency admission completed without a claim identity",
+    )
+}
+
+/// The execution gate owned by the current admission.
+fn claim_gate(gate: &Option<Arc<ExecutionGate>>) -> Result<Arc<ExecutionGate>, ApiHttpError> {
+    gate.as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| ApiHttpError::internal("admit_idempotency_claim", "missing execution gate"))
+}
+
+/// Boot-frozen policy clock; failure is internal, never a request's fault.
+fn now_unix() -> Result<u64, ApiHttpError> {
+    durable::now_unix()
+        .map_err(|_| ApiHttpError::internal("read_idempotency_clock", "before_unix_epoch"))
+}
+
+/// Release this admission's durable claim before withdrawing or waiting.
+async fn release_claim_or_503(
+    execution_gate: &Option<Arc<ExecutionGate>>,
+    key: &str,
+    claim: Option<(String, u64)>,
+) -> Result<(), ApiHttpError> {
+    let Some((owner, generation)) = claim else {
+        return Ok(());
+    };
+    release_durable_pending_or_503(
+        claim_gate(execution_gate)?,
+        key.to_owned(),
+        owner,
+        generation,
+    )
+    .await
+}
+
+/// Withdraw this owner's Pending entry, returning its waiter to wake.
+fn take_pending_owner(
+    entries: &mut BTreeMap<String, IdempotencyEntry>,
+    key: &str,
+    owner_id: uuid::Uuid,
+) -> Option<tokio::sync::watch::Sender<bool>> {
+    if !matches!(
+        entries.get(key),
+        Some(IdempotencyEntry::Pending {
+            owner_id: current,
+            ..
+        }) if *current == owner_id
+    ) {
+        return None;
+    }
+    match entries.remove(key) {
+        Some(IdempotencyEntry::Pending { completed, .. }) => Some(completed),
+        _ => None,
+    }
 }
 
 pub(crate) fn request_digest(
@@ -131,6 +192,25 @@ async fn snapshot_response(
     })
 }
 
+/// Load and replay a durable Ready for a start lookup, if one is current.
+async fn replay_start_ready(
+    state: &Arc<AppState>,
+    key: &str,
+    created: bool,
+    digest: &str,
+) -> Result<Option<Response>, ApiHttpError> {
+    let Some(record) = load_durable_ready_async(
+        state.runs_dir.clone(),
+        key.to_owned(),
+        state.idempotency_ttl,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    replay_ready(state, record, created, digest).await
+}
+
 /// Replay/join before package preflight; absent/expired claims need current-package validation.
 pub(crate) async fn lookup_start_idempotency<F, Fut>(
     call: &IdempotentCall<'_, F, Fut>,
@@ -160,14 +240,7 @@ where
             _ => false,
         }
     };
-    if let Some(record) = load_durable_ready_async(
-        call.state.runs_dir.clone(),
-        key.clone(),
-        call.state.idempotency_ttl,
-    )
-    .await?
-        && let Some(response) = replay_ready(call.state, record, call.created, &digest).await?
-    {
+    if let Some(response) = replay_start_ready(call.state, &key, call.created, &digest).await? {
         return Ok(StartIdempotencyLookup::Ready(response));
     }
 
@@ -189,14 +262,7 @@ where
 
     // A pending owner can publish Ready between the first Ready read and the
     // pending observation. Re-read before declaring this request new.
-    if let Some(record) = load_durable_ready_async(
-        call.state.runs_dir.clone(),
-        key.clone(),
-        call.state.idempotency_ttl,
-    )
-    .await?
-        && let Some(response) = replay_ready(call.state, record, call.created, &digest).await?
-    {
+    if let Some(response) = replay_start_ready(call.state, &key, call.created, &digest).await? {
         return Ok(StartIdempotencyLookup::Ready(response));
     }
     Ok(StartIdempotencyLookup::Absent)
@@ -224,8 +290,8 @@ where
     Fut: std::future::Future<Output = Result<String, ApiError>>,
 {
     let binding = prepared.as_ref().map(service::PreparedForkPlan::binding);
-    if prepared.is_some() && (call.scope != "fork_run" || idempotency_key(call.headers)?.is_none())
-    {
+    let idempotency_key = idempotency_key(call.headers)?;
+    if prepared.is_some() && (call.scope != "fork_run" || idempotency_key.is_none()) {
         return Err(ApiHttpError::internal(
             "admit_idempotency_claim",
             "prepared fork requires a keyed fork claim",
@@ -233,7 +299,7 @@ where
     }
     let IdempotentCall {
         state,
-        headers,
+        headers: _,
         scope,
         target,
         body,
@@ -243,7 +309,7 @@ where
         execute,
     } = call;
     let request_digest = request_digest(scope, target, body, digest_context);
-    let Some(idempotency_key) = idempotency_key(headers)? else {
+    let Some(idempotency_key) = idempotency_key else {
         // Unkeyed starts still need their reservation; mutations validate it against their target.
         let run_id = execute(ExecutorContext {
             reserved_run_id: reserved_run_id.clone(),
@@ -271,9 +337,7 @@ where
                 prune_idempotency(
                     &mut idempotency,
                     Instant::now(),
-                    durable::now_unix().map_err(|_| {
-                        ApiHttpError::internal("read_idempotency_clock", "before_unix_epoch")
-                    })?,
+                    now_unix()?,
                     policy_ttl,
                     policy_max_entries,
                 );
@@ -446,15 +510,7 @@ where
                         }
                         let reexamined = match idempotency.get(&idempotency_key) {
                             Some(IdempotencyEntry::Ready { record, .. })
-                                if !record.expired_at(
-                                    durable::now_unix().map_err(|_| {
-                                        ApiHttpError::internal(
-                                            "read_idempotency_clock",
-                                            "before_unix_epoch",
-                                        )
-                                    })?,
-                                    policy_ttl,
-                                ) =>
+                                if !record.expired_at(now_unix()?, policy_ttl) =>
                             {
                                 Reexamined::Ready
                             }
@@ -474,22 +530,13 @@ where
                             Reexamined::Ready => {
                                 // We have not executed: release our exact claim
                                 // and replay. Release failures must surface as 503.
-                                let release = claim_owner.clone().zip(claim_generation);
                                 drop(idempotency);
-                                if let Some((owner, generation)) = release {
-                                    release_durable_pending_or_503(
-                                        Arc::clone(execution_gate.as_ref().ok_or_else(|| {
-                                            ApiHttpError::internal(
-                                                "admit_idempotency_claim",
-                                                "missing execution gate",
-                                            )
-                                        })?),
-                                        idempotency_key.clone(),
-                                        owner,
-                                        generation,
-                                    )
-                                    .await?;
-                                }
+                                release_claim_or_503(
+                                    &execution_gate,
+                                    &idempotency_key,
+                                    claim_owner.clone().zip(claim_generation),
+                                )
+                                .await?;
                                 execution_gate.take();
                                 continue;
                             }
@@ -498,25 +545,16 @@ where
                                 binding: stored_binding,
                                 waiter,
                             } => {
-                                let release = claim_owner.clone().zip(claim_generation);
                                 drop(idempotency);
-                                if let Some((owner, generation)) = release {
-                                    // Fail fast with 503 on release failure
-                                    // (E02): a corrupt claim must not degrade
-                                    // to warn plus wait-until-TTL.
-                                    release_durable_pending_or_503(
-                                        Arc::clone(execution_gate.as_ref().ok_or_else(|| {
-                                            ApiHttpError::internal(
-                                                "admit_idempotency_claim",
-                                                "missing execution gate",
-                                            )
-                                        })?),
-                                        idempotency_key.clone(),
-                                        owner,
-                                        generation,
-                                    )
-                                    .await?;
-                                }
+                                // Fail fast with 503 on release failure (E02):
+                                // a corrupt claim must not degrade to warn plus
+                                // wait-until-TTL.
+                                release_claim_or_503(
+                                    &execution_gate,
+                                    &idempotency_key,
+                                    claim_owner.clone().zip(claim_generation),
+                                )
+                                .await?;
                                 if digest != request_digest || stored_binding.as_ref() != binding {
                                     return Err(idempotency_conflict());
                                 }
@@ -576,17 +614,13 @@ where
             ));
         };
         // Fail closed if the owner arm omitted its claim identity.
-        let (owner, generation) = claim_owner.clone().zip(claim_generation).ok_or_else(|| {
-            ApiHttpError::internal(
-                "admit_idempotency_claim",
-                "idempotency admission completed without a claim identity",
-            )
-        })?;
+        let (owner, generation) = claim_owner
+            .clone()
+            .zip(claim_generation)
+            .ok_or_else(missing_claim_identity)?;
         // The gate spans claim/validation/service acceptance; expiry cannot replace its owner.
         match check_pending_owner_async(
-            Arc::clone(execution_gate.as_ref().ok_or_else(|| {
-                ApiHttpError::internal("admit_idempotency_claim", "missing execution gate")
-            })?),
+            claim_gate(&execution_gate)?,
             idempotency_key.clone(),
             owner,
             generation,
@@ -614,15 +648,8 @@ where
     let ((claim_owner, claim_generation), operation_id) = claim_owner
         .zip(claim_generation)
         .zip(operation_id)
-        .ok_or_else(|| {
-            ApiHttpError::internal(
-                "admit_idempotency_claim",
-                "idempotency admission completed without a claim identity",
-            )
-        })?;
-    let gate = Arc::clone(execution_gate.as_ref().ok_or_else(|| {
-        ApiHttpError::internal("admit_idempotency_claim", "missing execution gate")
-    })?);
+        .ok_or_else(missing_claim_identity)?;
+    let gate = claim_gate(&execution_gate)?;
     let execution = async {
         if let Some(plan) = prepared.as_ref() {
             let request: api::ForkRun = serde_json::from_slice(body)
@@ -787,20 +814,7 @@ where
             // reconciliation. Age alone never retires ambiguous evidence.
             let completed = {
                 let mut idempotency = state.idempotency.lock().await;
-                if matches!(
-                    idempotency.get(&idempotency_key),
-                    Some(IdempotencyEntry::Pending {
-                        owner_id: current,
-                        ..
-                    }) if *current == owner_id
-                ) {
-                    match idempotency.remove(&idempotency_key) {
-                        Some(IdempotencyEntry::Pending { completed, .. }) => Some(completed),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
+                take_pending_owner(&mut idempotency, &idempotency_key, owner_id)
             };
             pending_guard.disarm();
             if let Some(completed) = completed {
@@ -813,27 +827,12 @@ where
     let committed_run_id = committed.run_id.clone();
     let completed = {
         let mut idempotency = state.idempotency.lock().await;
-        let completed = if matches!(
-            idempotency.get(&idempotency_key),
-            Some(IdempotencyEntry::Pending {
-                owner_id: current,
-                ..
-            }) if *current == owner_id
-        ) {
-            match idempotency.remove(&idempotency_key) {
-                Some(IdempotencyEntry::Pending { completed, .. }) => Some(completed),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let completed = take_pending_owner(&mut idempotency, &idempotency_key, owner_id);
         idempotency.insert(idempotency_key.clone(), IdempotencyEntry::ready(committed));
         completed
     };
     release_durable_pending_or_503(
-        Arc::clone(execution_gate.as_ref().ok_or_else(|| {
-            ApiHttpError::internal("admit_idempotency_claim", "missing execution gate")
-        })?),
+        claim_gate(&execution_gate)?,
         idempotency_key.clone(),
         claim_owner.clone(),
         claim_generation,
@@ -905,11 +904,7 @@ async fn replay_bound(
     let current = storage("read_ready", move || durable::read_ready(&dir, &key))
         .await
         .map_err(durable::StoreError::internal_http)?;
-    let expired = record.expired_at(
-        durable::now_unix()
-            .map_err(|_| ApiHttpError::internal("read_idempotency_clock", "before_unix_epoch"))?,
-        state.idempotency_ttl,
-    );
+    let expired = record.expired_at(now_unix()?, state.idempotency_ttl);
     if current.as_ref() != Some(&record) || expired {
         if current.is_none() && !expired {
             return Err(ApiHttpError::internal(
@@ -948,15 +943,13 @@ async fn release_durable_pending_or_503(
     owner: String,
     generation: u64,
 ) -> Result<(), ApiHttpError> {
-    if release_durable_pending_async(gate, key, owner, generation)
+    release_durable_pending_async(gate, key, owner, generation)
         .await
-        .is_err()
-    {
-        return Err(ApiHttpError::service_unavailable(
-            "idempotent request is still in progress elsewhere; retry with the same key",
-        ));
-    }
-    Ok(())
+        .map_err(|_| {
+            ApiHttpError::service_unavailable(
+                "idempotent request is still in progress elsewhere; retry with the same key",
+            )
+        })
 }
 
 /// Dropping this future stops retries; no blocking lock wait survives it.
