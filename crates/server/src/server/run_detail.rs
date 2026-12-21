@@ -1,7 +1,6 @@
 use super::config::AppState;
 use super::error::{ApiHttpError, ReadContext};
 use super::idempotency::{ExecutorContext, IdempotentCall, with_idempotency};
-use anyhow::Result;
 use api::{AnswerPayload, ConfirmDecision};
 use axum::Json;
 use axum::body::Body;
@@ -59,6 +58,13 @@ pub(crate) async fn delete_run(
         .map_err(|e| ApiHttpError::from_api("delete_run", e))?;
     Ok(StatusCode::NO_CONTENT)
 }
+/// Serializes an HTTP body, attributing a failure to `operation`.
+fn json_body(
+    value: &impl serde::Serialize,
+    operation: &'static str,
+) -> Result<Vec<u8>, ApiHttpError> {
+    serde_json::to_vec(value).map_err(|e| ApiHttpError::internal(operation, e))
+}
 /// Digest body for a target-scoped idempotent mutation: the child id, a NUL
 /// separator, then the JSON payload, exactly as the service side reads it.
 fn idempotent_body(
@@ -66,24 +72,21 @@ fn idempotent_body(
     payload: &impl serde::Serialize,
     operation: &'static str,
 ) -> Result<Vec<u8>, ApiHttpError> {
-    let mut body = Vec::with_capacity(id.len() + 1);
-    body.extend_from_slice(id.as_bytes());
+    let mut body = id.as_bytes().to_vec();
     body.push(0);
-    body.extend_from_slice(
-        &serde_json::to_vec(payload).map_err(|e| ApiHttpError::internal(operation, e))?,
-    );
+    body.extend_from_slice(&json_body(payload, operation)?);
     Ok(body)
 }
 /// Reservation guard for target mutations (E02): the pending claim carries the
 /// target id, and executing a different run than reserved could never commit.
 /// Returns the claimed operation id for the mutations that adopt it.
 fn reserved_target(context: ExecutorContext, id: &str) -> Result<Option<String>, api::ApiError> {
-    match context.reserved_run_id {
-        Some(reserved) if reserved == id => Ok(context.operation_id),
-        _ => Err(api::ApiError::Internal {
+    if context.reserved_run_id.as_deref() != Some(id) {
+        return Err(api::ApiError::Internal {
             detail: "idempotency reservation does not match the target run".into(),
-        }),
+        });
     }
+    Ok(context.operation_id)
 }
 pub(crate) async fn answer_run(
     State(state): State<Arc<AppState>>,
@@ -239,6 +242,19 @@ pub(super) enum IfNoneMatch {
     Star,
     Tags(Vec<Vec<u8>>),
 }
+
+/// Leading optional whitespace (`OWS`, RFC 7230) of a list member.
+fn trim_ows_start(mut bytes: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
+/// `etagc` (RFC 7232): `!`, visible ASCII except `"`, or obs-text.
+fn is_etagc(byte: u8) -> bool {
+    byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80
+}
 /// Parses `If-None-Match` fail-closed: `*` alone, or a comma-separated
 /// entity-tag list where each entry is `[W/]"opaque-tag"`. Empty list members
 /// are ignored around valid tags, but a list with no tags, a bare `*` inside a
@@ -250,71 +266,52 @@ pub(super) fn parse_if_none_match(headers: &HeaderMap) -> Result<IfNoneMatch, Ap
     let invalid = || {
         ApiHttpError::bad_request("If-None-Match must be `*` or a comma-separated entity-tag list")
     };
-    let mut none_match = Vec::new();
+    let mut combined = Vec::new();
     let mut present = false;
     for value in headers.get_all(header::IF_NONE_MATCH).iter() {
         if present {
-            none_match.push(b',');
+            combined.push(b',');
         }
         present = true;
-        none_match.extend_from_slice(value.as_bytes());
+        combined.extend_from_slice(value.as_bytes());
     }
     if !present {
         return Ok(IfNoneMatch::Absent);
     }
-    let mut start = 0;
-    let mut end = none_match.len();
-    while matches!(none_match.get(start), Some(b' ' | b'\t')) {
-        start += 1;
-    }
-    while end > start && matches!(none_match[end - 1], b' ' | b'\t') {
-        end -= 1;
-    }
-    let bytes = &none_match[start..end];
-    if bytes.is_empty() {
-        return Err(invalid());
-    }
-    if bytes == b"*" {
+    // A lone `*` matches any existing representation; inside a list it is not
+    // an entity-tag, so the list parse below rejects it.
+    let star = trim_ows_start(&combined);
+    if star.first() == Some(&b'*') && trim_ows_start(&star[1..]).is_empty() {
         return Ok(IfNoneMatch::Star);
     }
+    let mut rest: &[u8] = &combined;
     let mut tags = Vec::new();
-    let mut cursor = 0;
     let mut needs_comma = false;
-    while cursor < bytes.len() {
-        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
-            cursor += 1;
-        }
-        if cursor == bytes.len() {
+    loop {
+        rest = trim_ows_start(rest);
+        if rest.is_empty() {
             break;
         }
-        if bytes[cursor] == b',' {
-            cursor += 1;
+        if let Some(after) = rest.strip_prefix(b",".as_slice()) {
+            rest = after;
             needs_comma = false;
             continue;
         }
         if needs_comma {
             return Err(invalid());
         }
-        if bytes[cursor..].starts_with(b"W/") {
-            cursor += 2;
-        }
-        if bytes.get(cursor) != Some(&b'"') {
+        let tagged = rest.strip_prefix(b"W/".as_slice()).unwrap_or(rest);
+        let Some(quoted) = tagged.strip_prefix(b"\"".as_slice()) else {
+            return Err(invalid());
+        };
+        let Some(end) = quoted.iter().position(|&byte| byte == b'"') else {
+            return Err(invalid());
+        };
+        if quoted[..end].iter().any(|&byte| !is_etagc(byte)) {
             return Err(invalid());
         }
-        cursor += 1;
-        let tag_start = cursor;
-        while cursor < bytes.len() && bytes[cursor] != b'"' {
-            let byte = bytes[cursor];
-            if !(byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80) {
-                return Err(invalid());
-            }
-            cursor += 1;
-        }
-        if cursor == bytes.len() {
-            return Err(invalid());
-        }
-        tags.push(bytes[tag_start..cursor].to_vec());
-        cursor += 1;
+        tags.push(quoted[..end].to_vec());
+        rest = &quoted[end + 1..];
         needs_comma = true;
     }
     if tags.is_empty() {
@@ -339,79 +336,92 @@ pub(super) fn current_opaque_tag(etag: &str) -> String {
         .trim_matches('"')
         .to_string()
 }
-/// Single conditional-bytes entry point (E16): callers pass the exact
-/// bytes to serve plus the content type; the validator is the exact-body
-/// digest computed once here, so no caller-supplied ETag can diverge from
-/// the body and the hash runs exactly once total. Supports `If-None-Match`
-/// lists and weak comparison per RFC 7232: any listed validator matching
-/// the current ETag (weakly) yields 304. Syntactically invalid validators
-/// fail closed with 400 instead of falling through to 200: a malformed
-/// precondition must surface, never silently cache-bypass (E16).
-pub(crate) fn conditional_response(
-    headers: &HeaderMap,
-    body: Vec<u8>,
-    content_type: &'static str,
-) -> Result<Response, ApiHttpError> {
-    // Single hash total (E16): the served validator is the exact-body
-    // digest computed here; there is no caller ETag arg to discard or
-    // diverge.
-    let served = body_etag(&body);
-    conditional_response_with_etag(headers, body, content_type, &served)
+/// One validator response head for conditional and mutation responses alike:
+/// the ETag, the never-cache policy and, for responses carrying a
+/// representation, its content type (E16).
+fn etag_response(
+    status: StatusCode,
+    content_type: Option<&'static str>,
+    etag: &str,
+) -> axum::http::response::Builder {
+    let builder = Response::builder()
+        .status(status)
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "no-store");
+    match content_type {
+        Some(content_type) => builder.header(header::CONTENT_TYPE, content_type),
+        None => builder,
+    }
 }
+
 /// One 304 shape for every conditional endpoint: the current validator and an
 /// empty body, never cached.
 pub(super) fn not_modified_response(
     etag: String,
     operation: &'static str,
 ) -> Result<Response, ApiHttpError> {
-    Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, "no-store")
+    etag_response(StatusCode::NOT_MODIFIED, None, &etag)
         .body(Body::empty())
         .map_err(|e| ApiHttpError::internal(operation, e))
 }
-/// Core conditional responder sharing one precomputed validator (E16):
-/// [`conditional_response`] funnels here so the hash runs exactly once per
-/// response. `served` must be `body_etag(&body)`.
+
+/// Core conditional responder (E16): one owner for the exact-body validator,
+/// the `If-None-Match` decision and the 200/304 shapes, so the hash runs
+/// exactly once per response. A reservation stays held in the 200 body and is
+/// released unused when the response is a 304 or the builder fails.
 fn conditional_response_with_etag(
     headers: &HeaderMap,
-    body: impl Into<Body>,
+    body: Vec<u8>,
+    reservation: Option<super::artifact_response::Reservation>,
     content_type: &'static str,
-    served: &str,
 ) -> Result<Response, ApiHttpError> {
+    let served = body_etag(&body);
     let precondition = parse_if_none_match(headers)?;
-    if if_none_match_matches(&precondition, &current_opaque_tag(served)) {
-        return not_modified_response(served.to_string(), "conditional_response_with_etag");
+    if if_none_match_matches(&precondition, &current_opaque_tag(&served)) {
+        return not_modified_response(served, "conditional_response_with_etag");
     }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::ETAG, served)
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(body.into())
+    etag_response(StatusCode::OK, Some(content_type), &served)
+        .body(match reservation {
+            Some(reservation) => reservation.into_body(body),
+            None => Body::from(body),
+        })
         .map_err(|e| ApiHttpError::internal("conditional_response_with_etag", e))
 }
+
+/// Single conditional-bytes entry point (E16): callers pass the exact bytes to
+/// serve plus the content type; the validator is the exact-body digest, so no
+/// caller-supplied ETag can diverge from the body. Supports `If-None-Match`
+/// lists and weak comparison per RFC 7232: any listed validator matching the
+/// current ETag (weakly) yields 304. Syntactically invalid validators fail
+/// closed with 400 instead of falling through to 200: a malformed precondition
+/// must surface, never silently cache-bypass (E16).
+pub(crate) fn conditional_response(
+    headers: &HeaderMap,
+    body: Vec<u8>,
+    content_type: &'static str,
+) -> Result<Response, ApiHttpError> {
+    conditional_response_with_etag(headers, body, None, content_type)
+}
+
 /// Budget-guarded conditional JSON body (generator detail): the caller has
 /// already counted and reserved the exact serialized size from the aggregate
 /// response budget. The reservation moves into the 200 body and stays held
-/// while the body is unpolled; a 304 or a builder error drops the `Body`
-/// without retaining bytes, releasing the reservation. The validator is the
-/// exact-body digest computed once here, so no caller-supplied ETag can
-/// diverge from the served bytes.
+/// while the body is unpolled; a 304 or a builder error releases it. The
+/// validator is the exact-body digest, so no caller-supplied ETag can diverge
+/// from the served bytes.
 pub(crate) fn reserved_conditional_response(
     headers: &HeaderMap,
     body: Vec<u8>,
     reservation: super::artifact_response::Reservation,
     content_type: &'static str,
 ) -> Result<Response, ApiHttpError> {
-    let served = body_etag(&body);
-    conditional_response_with_etag(headers, reservation.into_body(body), content_type, &served)
+    conditional_response_with_etag(headers, body, Some(reservation), content_type)
 }
+
 /// Exact-body validator response shared by conditional reads and mutation
-/// responses: one builder so status-only callers cannot diverge the
-/// validator, content type, or cache headers (E16). `location` carries an
-/// optional `Location` header for creations.
+/// responses: one builder so status-only callers cannot diverge the validator,
+/// content type, or cache headers (E16). `location` carries an optional
+/// `Location` header for creations.
 pub(crate) fn json_response_with_etag(
     status: StatusCode,
     body: Vec<u8>,
@@ -419,11 +429,7 @@ pub(crate) fn json_response_with_etag(
     location: Option<String>,
 ) -> Result<Response, ApiHttpError> {
     let etag = body_etag(&body);
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, "no-store");
+    let mut builder = etag_response(status, Some("application/json"), &etag);
     if let Some(location) = location {
         builder = builder.header(header::LOCATION, location);
     }
@@ -448,8 +454,7 @@ pub(crate) async fn run_queue_position(
                 .run_queue_position(id)
                 .await
                 .map_err(|e| ApiHttpError::from_api("run_queue_position", e))?;
-            let body = serde_json::to_vec(&position)
-                .map_err(|e| ApiHttpError::internal("run_queue_position", e))?;
+            let body = json_body(&position, "run_queue_position")?;
             json_response_with_etag(StatusCode::OK, body, None, None)
         })
         .await
@@ -500,8 +505,7 @@ pub(crate) async fn read_cost_metrics(
             // Exact-body validator like snapshots and artifact lists (E16): cost
             // totals move without the run seq moving, so a seq-only ETag would
             // return a stale 304. Single entry point computes the digest once.
-            let body = serde_json::to_vec(&metrics)
-                .map_err(|e| ApiHttpError::internal("read_cost_metrics", e))?;
+            let body = json_body(&metrics, "read_cost_metrics")?;
             conditional_response(&headers, body, "application/json")
         })
         .await
