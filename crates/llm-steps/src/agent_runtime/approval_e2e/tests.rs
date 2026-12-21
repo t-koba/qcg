@@ -35,6 +35,11 @@ fn task(status: TaskStatus) -> Task {
 
 const EMPTY_TASK_POLLS: usize = 10;
 
+/// Wraps a task payload exactly as `tasks/get` returns it.
+fn task_result(payload: TaskPayload) -> GetTaskResult {
+    GetTaskResult::new(DetailedTask::new(task(payload.status()), payload))
+}
+
 const NO_STATE_URL: &str = "https://example.test/external?step=synthetic-agent-no-state";
 
 #[derive(Clone)]
@@ -130,16 +135,11 @@ impl ServerHandler for CountingTool {
                 request.input_responses.as_ref(),
             ) {
                 (None, None) => {
-                    let input = InputRequest::Elicitation(ElicitRequest::new(
-                        ElicitRequestParams::UrlElicitationParams {
-                            meta: None,
-                            message: "Sign in on the external site".into(),
-                            url: NO_STATE_URL.into(),
-                            elicitation_id: String::new(),
-                        },
-                    ));
                     return Ok(InputRequiredResult::new(
-                        Some(BTreeMap::from([("external".into(), input)])),
+                        Some(BTreeMap::from([(
+                            "external".into(),
+                            url_input("Sign in on the external site", NO_STATE_URL),
+                        )])),
                         None,
                     )
                     .into());
@@ -149,17 +149,11 @@ impl ServerHandler for CountingTool {
                     return Ok(InputRequiredResult::new(Some(BTreeMap::new()), None).into());
                 }
                 (None, Some(responses)) if responses.is_empty() => {
-                    let input = InputRequest::Elicitation(ElicitRequest::new(
-                        ElicitRequestParams::FormElicitationParams {
-                            meta: None,
-                            message: format!("Provide a name after {NO_STATE_URL}"),
-                            requested_schema: serde_json::from_value(json!({
-                                "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
-                            })).unwrap(),
-                        },
-                    ));
                     return Ok(InputRequiredResult::new(
-                        Some(BTreeMap::from([(NO_STATE_URL.into(), input)])),
+                        Some(BTreeMap::from([(
+                            NO_STATE_URL.into(),
+                            name_input(&format!("Provide a name after {NO_STATE_URL}")),
+                        )])),
                         Some(NO_STATE_URL.into()),
                     )
                     .into());
@@ -203,39 +197,27 @@ impl ServerHandler for CountingTool {
                 }
                 assert_eq!(responses["external"], json!({"action":"decline"}));
             } else {
-                let input = InputRequest::Elicitation(ElicitRequest::new(
-                    ElicitRequestParams::UrlElicitationParams {
-                        meta: None,
-                        message: "Sign in on the external site".into(),
-                        url: if args["unsafe"] == true {
-                            "http://example.test/unsafe?secret=1".into()
-                        } else {
-                            "https://example.test/external?token=synthetic-agent-url".into()
-                        },
-                        elicitation_id: String::new(),
-                    },
-                ));
+                let url = if args["unsafe"] == true {
+                    "http://example.test/unsafe?secret=1"
+                } else {
+                    "https://example.test/external?token=synthetic-agent-url"
+                };
                 return Ok(InputRequiredResult::new(
-                    Some(BTreeMap::from([("external".into(), input)])),
+                    Some(BTreeMap::from([(
+                        "external".into(),
+                        url_input("Sign in on the external site", url),
+                    )])),
                     Some("synthetic-opaque-agent-state".into()),
                 )
                 .into());
             }
         }
         if args["ask"] == true && request.input_responses.is_none() {
-            let input = InputRequest::Elicitation(ElicitRequest::new(
-                ElicitRequestParams::FormElicitationParams {
-                    meta: None,
-                    message: "Provide a name".into(),
-                    requested_schema: serde_json::from_value(json!({
-                        "type": "object", "properties": {"name": {"type": "string"}},
-                        "required": ["name"]
-                    }))
-                    .unwrap(),
-                },
-            ));
             return Ok(InputRequiredResult::new(
-                Some(BTreeMap::from([("profile".into(), input)])),
+                Some(BTreeMap::from([(
+                    "profile".into(),
+                    name_input("Provide a name"),
+                )])),
                 Some("opaque-state".into()),
             )
             .into());
@@ -313,10 +295,7 @@ impl ServerHandler for CountingTool {
                 input_requests: task_input_requests(),
             }
         };
-        Ok(GetTaskResult::new(DetailedTask::new(
-            task(payload.status()),
-            payload,
-        )))
+        Ok(task_result(payload))
     }
 
     async fn update_task(
@@ -404,12 +383,7 @@ impl MockMcp {
             result_override,
         };
         let (url, task) = serve_mcp(tool).await;
-        let runtime = runtime_with_mcp(json!({
-            "id": "mock", "transport": "streamable_http", "lifecycle": "discover",
-            "url": url, "auth": "none",
-            "allowed_hosts": ["127.0.0.1"], "timeout_seconds": 3,
-            "allowed_destinations": destinations, "destination_decider": decider
-        }));
+        let runtime = discover_runtime_with(&url, destinations, decider);
         Self {
             catalog_changed,
             hits,
@@ -465,12 +439,17 @@ fn runtime_with_mcp(spec: Value) -> llm::LlmRuntime {
     runtime
 }
 
-fn discover_runtime(url: &str) -> llm::LlmRuntime {
+fn discover_runtime_with(url: &str, destinations: Value, decider: Value) -> llm::LlmRuntime {
     runtime_with_mcp(json!({
         "id":"mock", "transport":"streamable_http", "lifecycle":"discover",
         "url": url, "auth":"none",
         "allowed_hosts":["127.0.0.1"], "timeout_seconds":3,
+        "allowed_destinations": destinations, "destination_decider": decider
     }))
+}
+
+fn discover_runtime(url: &str) -> llm::LlmRuntime {
+    discover_runtime_with(url, json!([]), json!([]))
 }
 
 fn mcp_declarations(names: &[&str]) -> Vec<ToolDecl> {
@@ -484,28 +463,38 @@ fn mcp_declarations(names: &[&str]) -> Vec<ToolDecl> {
         .collect()
 }
 
+fn url_input(message: &str, url: &str) -> InputRequest {
+    InputRequest::Elicitation(ElicitRequest::new(
+        ElicitRequestParams::UrlElicitationParams {
+            meta: None,
+            message: message.into(),
+            url: url.into(),
+            elicitation_id: String::new(),
+        },
+    ))
+}
+
+fn name_input(message: &str) -> InputRequest {
+    InputRequest::Elicitation(ElicitRequest::new(
+        ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: message.into(),
+            requested_schema: serde_json::from_value(json!({
+                "type": "object", "properties": {"name": {"type": "string"}},
+                "required": ["name"]
+            }))
+            .unwrap(),
+        },
+    ))
+}
+
 fn task_input_requests() -> BTreeMap<String, InputRequest> {
     BTreeMap::from([
         (
             "external".into(),
-            InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::UrlElicitationParams {
-                meta: None,
-                message: "Continue on the external site".into(),
-                url: NO_STATE_URL.into(),
-                elicitation_id: String::new(),
-            })),
+            url_input("Continue on the external site", NO_STATE_URL),
         ),
-        (
-            "profile".into(),
-            InputRequest::Elicitation(ElicitRequest::new(ElicitRequestParams::FormElicitationParams {
-                meta: None,
-                message: "Provide a name".into(),
-                requested_schema: serde_json::from_value(json!({
-                    "type":"object", "properties":{"name":{"type":"string"}}, "required":["name"]
-                }))
-                .unwrap(),
-            })),
-        ),
+        ("profile".into(), name_input("Provide a name")),
     ])
 }
 
@@ -652,10 +641,7 @@ impl ServerHandler for ChangingCatalog {
                 input_requests: task_input_requests(),
             }
         };
-        Ok(GetTaskResult::new(DetailedTask::new(
-            task(payload.status()),
-            payload,
-        )))
+        Ok(task_result(payload))
     }
 
     async fn update_task(
@@ -732,18 +718,25 @@ fn chat_response(content: llm::ChatContent, stop: llm::StopReason) -> llm::ChatR
     }
 }
 
+/// The identity every fake provider in this file reports.
+macro_rules! fake_provider {
+    () => {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        fn capabilities(&self) -> llm::Capabilities {
+            tool_provider_capabilities()
+        }
+    };
+}
+
 #[derive(Clone)]
 struct CapturedFinalProvider(Arc<Mutex<Vec<Vec<String>>>>);
 
 #[async_trait::async_trait]
 impl llm::LlmProvider for CapturedFinalProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-
-    fn capabilities(&self) -> llm::Capabilities {
-        tool_provider_capabilities()
-    }
+    fake_provider!();
 
     async fn complete(
         &self,
@@ -920,6 +913,22 @@ fn assert_iterations_exhausted(result: Result<StepOutcome, StepError>) {
     }
 }
 
+/// The refused recovery of a payload whose original bytes cannot be verified.
+fn assert_placeholder_refusal(result: Result<StepOutcome, StepError>) {
+    assert!(
+        matches!(result, Err(StepError::Refused { ref message, .. }) if message.contains("placeholders")),
+        "unexpected error: {:?}",
+        result.err()
+    );
+}
+
+fn assert_no_operation(journal: &JournalWriter, operation_id: &str) {
+    assert!(
+        !journal.state().operation_records.contains_key(operation_id),
+        "unexpected operation record for `{operation_id}`"
+    );
+}
+
 async fn prepare_mcp(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -973,6 +982,14 @@ fn original(ask: bool) -> llm::ChatToolCall {
         id: "call-1".into(),
         name: "remote".into(),
         args: json!({"token": "original-test-value", "ask": ask}),
+    }
+}
+
+/// The one declared MCP call with the given arguments.
+fn tool_call(args: Value) -> llm::ChatToolCall {
+    llm::ChatToolCall {
+        args,
+        ..original(false)
     }
 }
 
@@ -1139,9 +1156,7 @@ async fn agent_task_continues_after_tool_list_removal_without_replaying_call() {
 
     // First invocation starts the durable task under the old string schema and
     // suspends for elicited input.
-    let initial_run = run(&harness, BTreeMap::new());
-    let journal = journal(&harness);
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let (initial_run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
     let ctx = context(&initial_run, &journal, &mut vars, &runtime);
     let mut mcp = prepare_mcp(&ctx, &node, &runtime, &declarations).await;
     let specs = crate::request::AgentToolSpecs::new(&ctx, &declarations).unwrap();
@@ -1315,12 +1330,7 @@ async fn pending_mcp_approval_is_bound_to_the_model_offer() {
             else {
                 panic!("the model call must wait for approval");
             };
-            assert!(
-                !journal
-                    .state()
-                    .operation_records
-                    .contains_key(&operation_id)
-            );
+            assert_no_operation(&journal, &operation_id);
             assert!(mock.hits().is_empty());
             let checkpoint = &journal.state().checkpoints[&model::NodePath::root(&node.id)];
             assert!(checkpoint.get("pending_mcp_offer").is_some());
@@ -1390,12 +1400,7 @@ async fn pending_mcp_approval_is_bound_to_the_model_offer() {
                     "{mode}"
                 );
                 assert!(mock.hits().is_empty());
-                assert!(
-                    !journal
-                        .state()
-                        .operation_records
-                        .contains_key(&operation_id)
-                );
+                assert_no_operation(&journal, &operation_id);
             }
         }
         assert_eq!(
@@ -1441,21 +1446,15 @@ async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_o
             record_agent_checkpoint(&ctx, &node, 0, "waiting_for_user", &stored, &tools).unwrap();
             form.id
         };
-        let run = run(
+        let (run, journal, mut vars) = agent_inputs(
             &harness,
             BTreeMap::from([(question_id, json!({"response_0": {"name": "Ada"}}))]),
         );
-        let journal = journal(&harness);
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
         if redacted {
             // Full agent checkpoint recovery, including saved-question binding checks.
             let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
-            assert!(
-                matches!(result, Err(StepError::Refused { ref message, .. }) if message.contains("placeholders")),
-                "unexpected error: {:?}",
-                result.err()
-            );
+            assert_placeholder_refusal(result);
             assert_eq!(mock.hits(), vec![call.args]);
         } else {
             let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
@@ -1513,10 +1512,8 @@ async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_o
                 .unwrap();
             }
         }
-        let run = run(&harness, BTreeMap::new());
-        let journal = journal(&harness);
+        let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
         let before = payload_bytes(&harness);
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
         let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
         assert!(
@@ -1524,18 +1521,9 @@ async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_o
             "unresolved payload reached MCP: {:?}",
             mock.hits()
         );
-        assert!(
-            matches!(result, Err(StepError::Refused { ref message, .. }) if message.contains("placeholders")),
-            "unexpected error: {:?}",
-            result.err()
-        );
+        assert_placeholder_refusal(result);
         assert_eq!(harness.operation_started_count(&operation_id), 0);
-        assert!(
-            !journal
-                .state()
-                .operation_records
-                .contains_key(&operation_id)
-        );
+        assert_no_operation(&journal, &operation_id);
         assert_eq!(
             payload_bytes(&harness),
             before,
@@ -1578,11 +1566,7 @@ async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_o
         let before =
             serde_json::to_value(&journal.state().operation_records[&operation_id]).unwrap();
         let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
-        assert!(
-            matches!(result, Err(StepError::Refused { ref message, .. }) if message.contains("placeholders")),
-            "unexpected error: {:?}",
-            result.err()
-        );
+        assert_placeholder_refusal(result);
         assert!(mock.hits().is_empty());
         assert_eq!(harness.operation_started_count(&operation_id), 1);
         assert_eq!(
@@ -1649,87 +1633,68 @@ async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_o
 #[tokio::test]
 async fn http_tool_scope_errors_do_not_echo_untrusted_values() {
     let harness = ApprovalHarness::setup("http-scope-error");
-    let run = run(&harness, BTreeMap::new());
-    let journal = journal(&harness);
+    let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
     let node = ApprovalHarness::node();
     let runtime = test_runtime();
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &runtime);
     let methods = vec!["GET".to_string()];
     let hosts = vec!["allowed.example".to_string()];
-
     let url = "https://SENTINEL_USER:SENTINEL_TOKEN@blocked.example/private/SENTINEL_PATH?token=SENTINEL_QUERY";
-    let error = match super::super::http::execute_http(
-        &mut ctx,
-        &node,
-        "fetch",
-        "call-1",
-        &json!({"method":"GET", "url":url}),
-        &methods,
-        &hosts,
-    )
-    .await
-    {
-        Err(error) => error.to_string(),
-        Ok(_) => panic!("out-of-scope host must fail before network access"),
-    };
-    assert!(error.contains("outside declared hosts"), "{error}");
-    for secret in [
-        "SENTINEL_USER",
-        "SENTINEL_TOKEN",
-        "SENTINEL_PATH",
-        "SENTINEL_QUERY",
-        "https://",
+
+    // Each row must fail with its own exact reason and echo none of the
+    // untrusted values it was given.
+    for (call_id, args, expected, leaked, label, failure) in [
+        (
+            "call-1",
+            json!({"method":"GET", "url":url}),
+            "outside declared hosts",
+            &[
+                "SENTINEL_USER",
+                "SENTINEL_TOKEN",
+                "SENTINEL_PATH",
+                "SENTINEL_QUERY",
+                "https://",
+            ][..],
+            "URL detail",
+            "out-of-scope host must fail before network access",
+        ),
+        (
+            "call-2",
+            json!({"method":"SENTINEL_METHOD_SECRET", "url":"https://allowed.example/"}),
+            "method is not declared",
+            &["SENTINEL_METHOD_SECRET"][..],
+            "method",
+            "undeclared method must fail",
+        ),
+        (
+            "call-3",
+            json!({
+                "method":"GET",
+                "url":"https://allowed.example/",
+                "headers":{"SENTINEL_HEADER_SECRET": 1}
+            }),
+            "header values must be strings",
+            &["SENTINEL_HEADER_SECRET"][..],
+            "header name",
+            "non-string header must fail",
+        ),
     ] {
-        assert!(
-            !error.contains(secret),
-            "URL detail `{secret}` leaked: {error}"
-        );
+        let error = match super::super::http::execute_http(
+            &mut ctx, &node, "fetch", call_id, &args, &methods, &hosts,
+        )
+        .await
+        {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("{failure}"),
+        };
+        assert!(error.contains(expected), "{error}");
+        for &secret in leaked {
+            assert!(
+                !error.contains(secret),
+                "{label} `{secret}` leaked: {error}"
+            );
+        }
     }
-
-    let error = match super::super::http::execute_http(
-        &mut ctx,
-        &node,
-        "fetch",
-        "call-2",
-        &json!({"method":"SENTINEL_METHOD_SECRET", "url":"https://allowed.example/"}),
-        &methods,
-        &hosts,
-    )
-    .await
-    {
-        Err(error) => error.to_string(),
-        Ok(_) => panic!("undeclared method must fail"),
-    };
-    assert!(error.contains("method is not declared"), "{error}");
-    assert!(
-        !error.contains("SENTINEL_METHOD_SECRET"),
-        "method leaked: {error}"
-    );
-
-    let error = match super::super::http::execute_http(
-        &mut ctx,
-        &node,
-        "fetch",
-        "call-3",
-        &json!({
-            "method":"GET",
-            "url":"https://allowed.example/",
-            "headers":{"SENTINEL_HEADER_SECRET": 1}
-        }),
-        &methods,
-        &hosts,
-    )
-    .await
-    {
-        Err(error) => error.to_string(),
-        Ok(_) => panic!("non-string header must fail"),
-    };
-    assert!(error.contains("header values must be strings"), "{error}");
-    assert!(
-        !error.contains("SENTINEL_HEADER_SECRET"),
-        "header name leaked: {error}"
-    );
 }
 
 // Drive real model turns and the final-response validation branch, not just
@@ -1739,7 +1704,7 @@ async fn http_tool_scope_errors_do_not_echo_untrusted_values() {
 async fn iteration_exhaustion_reports_validation_and_spent_checkpoint_facts() {
     for max_turns in [1, 3] {
         let harness = ApprovalHarness::setup(&format!("iteration-validation-{max_turns}"));
-        let run = run(&harness, BTreeMap::new());
+        let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
         std::fs::write(harness.root.join("prompt.md"), "FAKE_JSON: {}\n").unwrap();
         std::fs::write(
             harness.root.join("response.schema.json"),
@@ -1753,9 +1718,7 @@ async fn iteration_exhaustion_reports_validation_and_spent_checkpoint_facts() {
             "max_iterations": max_turns, "max_tokens_total": 10000
         }))
         .unwrap();
-        let journal = journal(&harness);
         let runtime = Arc::new(test_runtime());
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &runtime);
         let error = agent_step(&runtime)
             .execute(&mut ctx, &node)
@@ -1822,15 +1785,13 @@ async fn iteration_exhaustion_reports_validation_and_spent_checkpoint_facts() {
     // A checkpoint that already spent its allowance reports the spent
     // iterations without another model or tool call.
     let harness = ApprovalHarness::setup("iterations-already-spent");
-    let run = run(&harness, BTreeMap::new());
-    let journal = journal(&harness);
+    let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
     let runtime = Arc::new(test_runtime());
     let mut node = ApprovalHarness::node();
     node.params = serde_json::from_value(json!({
         "prompt": "prompt.md", "max_iterations": 3, "max_tokens_total": 1000
     }))
     .unwrap();
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let mut ctx = context(&run, &journal, &mut vars, &runtime);
     let mut stored = checkpoint(original(false));
     stored.pending_side_effect = None;
@@ -1892,7 +1853,7 @@ async fn specialist_exhaustion_keeps_typed_facts_through_failure_policy() {
             Exhaustion::Iterations => "specialist-iteration-exhaustion",
             Exhaustion::Tokens => "specialist-token-exhaustion",
         });
-        let run = run(&harness, BTreeMap::new());
+        let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
         let (prompt, max_tokens) = match exhaustion {
             Exhaustion::Iterations => (
                 "FAKE_TOOL: {\"name\":\"researcher\",\"args\":{\"question\":\"Research this.\"}}\n",
@@ -1930,9 +1891,7 @@ async fn specialist_exhaustion_keeps_typed_facts_through_failure_policy() {
             "tools": [specialist]
         }))
         .unwrap();
-        let journal = journal(&harness);
         let runtime = Arc::new(test_runtime());
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &runtime);
         let error = agent_step(&runtime)
             .execute(&mut ctx, &node)
@@ -2148,13 +2107,7 @@ for line in sys.stdin:
 
     #[async_trait::async_trait]
     impl llm::LlmProvider for AskProvider {
-        fn id(&self) -> &str {
-            "fake"
-        }
-
-        fn capabilities(&self) -> llm::Capabilities {
-            tool_provider_capabilities()
-        }
+        fake_provider!();
 
         async fn complete(
             &self,
@@ -2173,22 +2126,12 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn discovery_without_a_tool_call_settles_once() {
-        enum Expected {
-            Success,
-            Pause,
-        }
-        let provider = |expected: &Expected| match expected {
-            Expected::Success => Arc::new(CapturedFinalProvider(Arc::new(Mutex::new(Vec::new()))))
-                as Arc<dyn llm::LlmProvider>,
-            Expected::Pause => Arc::new(AskProvider) as Arc<dyn llm::LlmProvider>,
-        };
-        for expected in [Expected::Success, Expected::Pause] {
-            let succeeds = matches!(expected, Expected::Success);
-            let harness = ApprovalHarness::setup(if succeeds {
-                "mcp-discovery-launch-success"
-            } else {
-                "mcp-discovery-launch-pause"
-            });
+        // Both exits of a discovery-only launch must settle it exactly once.
+        for (succeeds, name) in [
+            (true, "mcp-discovery-launch-success"),
+            (false, "mcp-discovery-launch-pause"),
+        ] {
+            let harness = ApprovalHarness::setup(name);
             let path = harness.root.join("server.py");
             std::fs::write(&path, HEALTHY_SERVER).unwrap();
             use std::os::unix::fs::PermissionsExt;
@@ -2196,7 +2139,11 @@ for line in sys.stdin:
             permissions.set_mode(0o755);
             std::fs::set_permissions(&path, permissions).unwrap();
             let mut runtime = stdio_runtime(vec![path.to_string()]);
-            runtime.provider = provider(&expected);
+            runtime.provider = if succeeds {
+                Arc::new(CapturedFinalProvider(Arc::new(Mutex::new(Vec::new()))))
+            } else {
+                Arc::new(AskProvider)
+            };
             let runtime = Arc::new(runtime);
             let run = run_with_command(&harness, path.as_str());
             let journal = journal(&harness);
@@ -2252,14 +2199,11 @@ async fn actual_agent_mcp_url_consent_and_errors_stay_private_and_settle() {
         let mock = MockMcp::start().await;
         let node = node();
         let tools = tools();
-        let call = llm::ChatToolCall {
-            args: if unsafe_url {
-                json!({"ask_external": true, "unsafe": true})
-            } else {
-                json!({"ask_external": true, "reject_external": true})
-            },
-            ..original(false)
-        };
+        let call = tool_call(if unsafe_url {
+            json!({"ask_external": true, "unsafe": true})
+        } else {
+            json!({"ask_external": true, "reject_external": true})
+        });
         let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
         let ctx = context(&run, &journal, &mut vars, &mock.runtime);
         let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
@@ -2336,10 +2280,7 @@ async fn actual_agent_mcp_url_consent_and_errors_stay_private_and_settle() {
     let mock = MockMcp::start().await;
     let node = node();
     let tools = tools();
-    let call = llm::ChatToolCall {
-        args: json!({"ask_external": true}),
-        ..original(false)
-    };
+    let call = tool_call(json!({"ask_external": true}));
     let vals = json!({"response_0":"decline"});
     let question = {
         let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
@@ -2369,12 +2310,10 @@ async fn actual_agent_mcp_url_consent_and_errors_stay_private_and_settle() {
         assert!(harness.root.join("meta/mcp-url/pending.json").exists());
         question
     };
-    let run = run(
+    let (run, journal, mut vars) = agent_inputs(
         &harness,
         BTreeMap::from([(question.id.clone(), vals.clone())]),
     );
-    let journal = journal(&harness);
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
     let ctx = context(&run, &journal, &mut vars, &mock.runtime);
     let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
     let error = execute_offered(&ctx, &node, &mcp, &call)
@@ -2402,10 +2341,7 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
         let mock = MockMcp::start_with_policy(json!([]), json!([]), expected_echo).await;
         let harness = ApprovalHarness::setup("mcp-url-optional-request-state");
         let node = node();
-        let call = llm::ChatToolCall {
-            args: json!({"no_state":true,"invalid":invalid}),
-            ..original(false)
-        };
+        let call = tool_call(json!({"no_state":true,"invalid":invalid}));
         let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
         let agent = agent_step(&mock.runtime);
         let mut answers = BTreeMap::new();
@@ -2455,8 +2391,7 @@ async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_afte
             answers.insert(question.id, answer);
         }
 
-        let run = run(&harness, answers);
-        let journal = journal(&harness);
+        let (run, journal, mut vars) = agent_inputs(&harness, answers);
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
         let error = agent.execute(&mut ctx, &node).await.unwrap_err();
         let state = journal.state();
@@ -2527,14 +2462,11 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
         let sidecars = harness.root.join("meta/pending-payloads");
         let mock = start_task_mock(NO_STATE_URL, Some(sidecars.clone())).await;
         let node = node();
-        let call = llm::ChatToolCall {
-            args: if mode == "pre_input_restart" {
-                json!({"start_task":true,"pre_input_restart":true,"query":"original"})
-            } else {
-                json!({"start_task":true,"query":"original"})
-            },
-            ..original(false)
-        };
+        let call = tool_call(if mode == "pre_input_restart" {
+            json!({"start_task":true,"pre_input_restart":true,"query":"original"})
+        } else {
+            json!({"start_task":true,"query":"original"})
+        });
         let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
         let agent = agent_step(&mock.runtime);
         if mode == "pre_input_restart" {
@@ -2577,11 +2509,9 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
                 assert_eq!(std::fs::read_dir(&sidecars).unwrap().count(), 1);
             }
 
-            let run = run(&harness, BTreeMap::new());
-            let journal = journal(&harness);
+            let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
             let gate = journal.state().ensure_resumable_operations(&run.metadata);
             assert!(gate.is_ok(), "{gate:?}");
-            let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
             let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
             let error = agent
                 .execute(&mut ctx, &node)
@@ -2665,15 +2595,13 @@ async fn actual_agent_mcp_task_restart_keeps_the_same_private_handle() {
             }
             journal.state().answers
         };
-        let run = run(&harness, answers);
-        let journal = journal(&harness);
+        let (run, journal, mut vars) = agent_inputs(&harness, answers);
         let gate = journal.state().ensure_resumable_operations(&run.metadata);
         assert_eq!(
             gate.is_ok(),
             matches!(mode, "complete" | "expired"),
             "{mode}: {gate:?}"
         );
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
         let error = agent
             .execute(&mut ctx, &node)
@@ -2743,10 +2671,7 @@ async fn actual_agent_mcp_task_cancels_even_if_parent_drops_the_poll() {
         let sidecars = harness.root.join("meta/pending-payloads");
         let mock = start_task_mock("safe", Some(sidecars)).await;
         let node = node();
-        let call = llm::ChatToolCall {
-            args: json!({"start_task": true, "blocked": true, "query": "original"}),
-            ..original(false)
-        };
+        let call = tool_call(json!({"start_task": true, "blocked": true, "query": "original"}));
         let agent = agent_step(&mock.runtime);
         let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
         let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
@@ -2834,13 +2759,7 @@ struct PromptInjectionProvider {
 
 #[async_trait::async_trait]
 impl llm::LlmProvider for PromptInjectionProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-
-    fn capabilities(&self) -> llm::Capabilities {
-        tool_provider_capabilities()
-    }
+    fake_provider!();
 
     async fn complete(
         &self,
@@ -2904,13 +2823,7 @@ impl TaskRequiredProvider {
 
 #[async_trait::async_trait]
 impl llm::LlmProvider for TaskRequiredProvider {
-    fn id(&self) -> &str {
-        "fake"
-    }
-
-    fn capabilities(&self) -> llm::Capabilities {
-        tool_provider_capabilities()
-    }
+    fake_provider!();
 
     async fn complete(
         &self,
@@ -3332,9 +3245,7 @@ async fn agent_discovery_authorization_policy_reenters_and_sanitizes_oauth_failu
             assert_eq!(events[0]["action"], "degrade");
             assert_eq!(events[0]["source"], "node_parameter");
         } else {
-            let initial_run = run(&harness, BTreeMap::new());
-            let initial_journal = journal(&harness);
-            let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+            let (initial_run, initial_journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
             let mut ctx = context(&initial_run, &initial_journal, &mut vars, &runtime);
             let result = agent_step(&runtime).execute(&mut ctx, &node).await.unwrap();
             let StepOutcome::NeedsUser { question, .. } = result else {
