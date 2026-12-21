@@ -152,6 +152,31 @@ impl FsGateway {
             .unwrap_or(Self::DEFAULT_STAGED_MODE)
     }
 
+    /// The gateway's denial for `path`, shared by every error site.
+    fn denied(&self, path: &Utf8Path) -> GatewayError {
+        GatewayError::PathDenied {
+            path: path.to_path_buf(),
+            workspace: self.workspace.clone(),
+        }
+    }
+
+    /// Canonical workspace root, or the caller's denial when it cannot be
+    /// established.
+    fn canonical_workspace(&self, path: &Utf8Path) -> Result<Utf8PathBuf, GatewayError> {
+        let workspace = dunce::canonicalize(&self.workspace).map_err(|_| self.denied(path))?;
+        Utf8PathBuf::from_path_buf(workspace).map_err(|_| self.denied(path))
+    }
+
+    /// Normal components of a portable relative path.
+    fn normal_parts(path: &Utf8Path) -> Vec<String> {
+        path.components()
+            .filter_map(|component| match component {
+                camino::Utf8Component::Normal(part) => Some(part.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Verifies a workspace file or directory tree against the byte and
     /// entry limits without following symlinks at any component, so a
     /// parent swapped after validation cannot redirect the walk (E13).
@@ -162,13 +187,10 @@ impl FsGateway {
         limit: Option<usize>,
         count_limit: Option<usize>,
     ) -> Result<(), GatewayError> {
-        let denied = || GatewayError::PathDenied {
-            path: target.to_path_buf(),
-            workspace: self.workspace.clone(),
-        };
-        let workspace = dunce::canonicalize(&self.workspace).map_err(|_| denied())?;
-        let workspace = Utf8PathBuf::from_path_buf(workspace).map_err(|_| denied())?;
-        let relative = target.strip_prefix(&workspace).map_err(|_| denied())?;
+        let workspace = self.canonical_workspace(target)?;
+        let relative = target
+            .strip_prefix(&workspace)
+            .map_err(|_| self.denied(target))?;
         super::handle::bounded_tree_stats(&workspace, relative.as_str(), limit, count_limit)
             .map_err(GatewayError::Io)
     }
@@ -188,20 +210,10 @@ impl FsGateway {
         let mut entries = 0_usize;
         let metadata = std::fs::symlink_metadata(target)?;
         if metadata.file_type().is_symlink() {
-            return Err(GatewayError::PathDenied {
-                path: target.to_path_buf(),
-                workspace: self.workspace.clone(),
-            });
+            return Err(self.denied(target));
         }
         if metadata.is_file() {
-            let size = usize::try_from(metadata.len()).map_err(|_| {
-                GatewayError::Io(std::io::Error::other("file input size is invalid"))
-            })?;
-            if let Some(limit) = limit
-                && size > limit
-            {
-                return Err(GatewayError::Io(FileTreeLimit::bytes(Some(limit))));
-            }
+            add_file_bytes(&mut total, &metadata, limit)?;
             return Ok(());
         }
         let mut stack = vec![target.to_path_buf()];
@@ -210,26 +222,12 @@ impl FsGateway {
                 let entry = entry?;
                 let file_type = entry.file_type()?;
                 if file_type.is_symlink() {
-                    let path = Utf8PathBuf::from_path_buf(entry.path()).map_err(|_| {
-                        GatewayError::PathDenied {
-                            path: target.to_path_buf(),
-                            workspace: self.workspace.clone(),
-                        }
-                    })?;
-                    return Err(GatewayError::PathDenied {
-                        path,
-                        workspace: self.workspace.clone(),
-                    });
+                    let path = Utf8PathBuf::from_path_buf(entry.path())
+                        .map_err(|_| self.denied(target))?;
+                    return Err(self.denied(&path));
                 }
                 // Counter overflow fails closed instead of saturating (E13).
-                entries = entries.checked_add(1).ok_or_else(|| {
-                    GatewayError::Io(std::io::Error::other("file input entry count overflowed"))
-                })?;
-                if let Some(limit) = count_limit
-                    && entries > limit
-                {
-                    return Err(GatewayError::Io(FileTreeLimit::entries(Some(limit))));
-                }
+                count_entry(&mut entries, count_limit)?;
                 if file_type.is_dir() {
                     stack.push(Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| {
                         GatewayError::Io(std::io::Error::new(
@@ -241,18 +239,7 @@ impl FsGateway {
                     // The cumulative total is checked BEFORE reading the
                     // next file so an oversized tree cannot bloat past the
                     // limit mid-walk; overflow fails closed (E13).
-                    total = total
-                        .checked_add(usize::try_from(entry.metadata()?.len()).map_err(|_| {
-                            GatewayError::Io(std::io::Error::other("file input size is invalid"))
-                        })?)
-                        .ok_or_else(|| {
-                            GatewayError::Io(std::io::Error::other("file input size overflowed"))
-                        })?;
-                    if let Some(limit) = limit
-                        && total > limit
-                    {
-                        return Err(GatewayError::Io(FileTreeLimit::bytes(Some(limit))));
-                    }
+                    add_file_bytes(&mut total, &entry.metadata()?, limit)?;
                 }
             }
         }
@@ -273,13 +260,10 @@ impl FsGateway {
         limit: Option<usize>,
         count_limit: Option<usize>,
     ) -> Result<(), GatewayError> {
-        let denied = || GatewayError::PathDenied {
-            path: target.to_path_buf(),
-            workspace: self.workspace.clone(),
-        };
-        let workspace = dunce::canonicalize(&self.workspace).map_err(|_| denied())?;
-        let workspace = Utf8PathBuf::from_path_buf(workspace).map_err(|_| denied())?;
-        let relative = target.strip_prefix(&workspace).map_err(|_| denied())?;
+        let workspace = self.canonical_workspace(target)?;
+        let relative = target
+            .strip_prefix(&workspace)
+            .map_err(|_| self.denied(target))?;
         super::handle::snapshot_tree(&workspace, relative.as_str(), dest, limit, count_limit)
             .map_err(GatewayError::Io)
     }
@@ -299,10 +283,7 @@ impl FsGateway {
     ) -> Result<(), GatewayError> {
         let metadata = std::fs::symlink_metadata(target)?;
         if metadata.file_type().is_symlink() {
-            return Err(GatewayError::PathDenied {
-                path: target.to_path_buf(),
-                workspace: self.workspace.clone(),
-            });
+            return Err(self.denied(target));
         }
         if metadata.is_file() {
             if let Some(parent) = dest.parent() {
@@ -312,17 +293,7 @@ impl FsGateway {
             // best-effort path: copying through it would write outside the
             // snapshot (E13). E13i: permission errors fail closed (propagated),
             // only NotFound (absent destination) proceeds.
-            match std::fs::symlink_metadata(dest) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(GatewayError::PathDenied {
-                        path: dest.to_path_buf(),
-                        workspace: self.workspace.clone(),
-                    });
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(GatewayError::Io(error)),
-            }
+            self.reject_symlinked_dest(dest)?;
             std::fs::copy(target, dest)?;
             return Ok(());
         }
@@ -337,25 +308,12 @@ impl FsGateway {
                 // Non-UTF-8 names cannot be validated against the
                 // workspace, so they fail closed instead of passing
                 // through or being silently skipped.
-                let denied = || GatewayError::PathDenied {
-                    path: target.to_path_buf(),
-                    workspace: self.workspace.clone(),
-                };
+                let denied = || self.denied(target);
                 let entry_path = Utf8PathBuf::from_path_buf(entry.path()).map_err(|_| denied())?;
                 if file_type.is_symlink() {
-                    return Err(GatewayError::PathDenied {
-                        path: entry_path,
-                        workspace: self.workspace.clone(),
-                    });
+                    return Err(self.denied(&entry_path));
                 }
-                entries = entries.checked_add(1).ok_or_else(|| {
-                    GatewayError::Io(std::io::Error::other("file input entry count overflowed"))
-                })?;
-                if let Some(limit) = count_limit
-                    && entries > limit
-                {
-                    return Err(GatewayError::Io(FileTreeLimit::entries(Some(limit))));
-                }
+                count_entry(&mut entries, count_limit)?;
                 let entry_name = entry.file_name();
                 let entry_name = entry_name.to_str().ok_or_else(denied)?;
                 let entry_dest = out.join(entry_name);
@@ -367,34 +325,23 @@ impl FsGateway {
                     // single-file path above (E13). E13i: only NotFound
                     // proceeds; permission and other inspection failures
                     // fail closed.
-                    match std::fs::symlink_metadata(&entry_dest) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(GatewayError::PathDenied {
-                                path: entry_dest,
-                                workspace: self.workspace.clone(),
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(GatewayError::Io(error)),
-                    }
+                    self.reject_symlinked_dest(&entry_dest)?;
                     std::fs::copy(entry.path(), &entry_dest)?;
                     // Cumulative total checked during the copy walk with
                     // overflow failing closed (E13).
-                    total = total
-                        .checked_add(usize::try_from(entry.metadata()?.len()).map_err(|_| {
-                            GatewayError::Io(std::io::Error::other("file input size is invalid"))
-                        })?)
-                        .ok_or_else(|| {
-                            GatewayError::Io(std::io::Error::other("file input size overflowed"))
-                        })?;
-                    if let Some(limit) = limit
-                        && total > limit
-                    {
-                        return Err(GatewayError::Io(FileTreeLimit::bytes(Some(limit))));
-                    }
+                    add_file_bytes(&mut total, &entry.metadata()?, limit)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Refuses a planted symlink at a snapshot destination. Only a missing
+    /// destination proceeds; inspection failures fail closed (E13i).
+    #[cfg(not(unix))]
+    fn reject_symlinked_dest(&self, dest: &Utf8Path) -> Result<(), GatewayError> {
+        if path_is_symlink(dest)? {
+            return Err(self.denied(dest));
         }
         Ok(())
     }
@@ -420,12 +367,10 @@ impl FsGateway {
         path: &str,
         allow_missing_leaf: bool,
     ) -> Result<Utf8PathBuf, GatewayError> {
+        let denied = || self.denied(Utf8Path::new(path));
         if path == "." && !allow_missing_leaf {
             let workspace = dunce::canonicalize(&self.workspace)?;
-            return Utf8PathBuf::from_path_buf(workspace).map_err(|_| GatewayError::PathDenied {
-                path: Utf8PathBuf::from(path),
-                workspace: self.workspace.clone(),
-            });
+            return Utf8PathBuf::from_path_buf(workspace).map_err(|_| denied());
         }
         let relative = Utf8Path::new(path);
         if path.contains('\0')
@@ -435,10 +380,7 @@ impl FsGateway {
                 .components()
                 .any(|component| !matches!(component, camino::Utf8Component::Normal(_)))
         {
-            return Err(GatewayError::PathDenied {
-                path: Utf8PathBuf::from(path),
-                workspace: self.workspace.clone(),
-            });
+            return Err(denied());
         }
         let joined = self.workspace.join(path);
         // Ensure the trusted base exists before canonicalization. This only
@@ -449,11 +391,7 @@ impl FsGateway {
         // side effect outside the workspace (E13).
         std::fs::create_dir_all(&self.workspace)?;
         let workspace = dunce::canonicalize(&self.workspace)?;
-        let workspace =
-            Utf8PathBuf::from_path_buf(workspace).map_err(|_| GatewayError::PathDenied {
-                path: Utf8PathBuf::from(path),
-                workspace: self.workspace.clone(),
-            })?;
+        let workspace = Utf8PathBuf::from_path_buf(workspace).map_err(|_| denied())?;
         #[cfg(unix)]
         if allow_missing_leaf {
             return self.resolve_workspace_path_unix_no_mkdir(path, &workspace, &joined);
@@ -468,31 +406,15 @@ impl FsGateway {
             // this resolution is the enforcement and is documented as
             // best-effort here (E13).
             let candidate = dunce::canonicalize(&joined)?;
-            let candidate =
-                Utf8PathBuf::from_path_buf(candidate).map_err(|_| GatewayError::PathDenied {
-                    path: Utf8PathBuf::from(path),
-                    workspace: self.workspace.clone(),
-                })?;
+            let candidate = Utf8PathBuf::from_path_buf(candidate).map_err(|_| denied())?;
             if !candidate.starts_with(&workspace) {
-                return Err(GatewayError::PathDenied {
-                    path: Utf8PathBuf::from(path),
-                    workspace: self.workspace.clone(),
-                });
+                return Err(denied());
             }
             return Ok(candidate);
         }
-        let parts: Vec<String> = relative
-            .components()
-            .filter_map(|component| match component {
-                camino::Utf8Component::Normal(part) => Some(part.to_string()),
-                _ => None,
-            })
-            .collect();
+        let parts = Self::normal_parts(relative);
         let Some((file_name, parent_parts)) = parts.split_last() else {
-            return Err(GatewayError::PathDenied {
-                path: Utf8PathBuf::from(path),
-                workspace: self.workspace.clone(),
-            });
+            return Err(denied());
         };
         // Validate and create each parent level before touching the next one.
         // A symlinked parent pointing outside is rejected without creating
@@ -500,69 +422,40 @@ impl FsGateway {
         let mut current = workspace.clone();
         for part in parent_parts {
             let next = current.join(part);
-            match std::fs::symlink_metadata(&next) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(GatewayError::PathDenied {
-                        path: Utf8PathBuf::from(path),
-                        workspace: self.workspace.clone(),
-                    });
+            let created = match std::fs::symlink_metadata(&next) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    return Err(denied());
                 }
-                Ok(metadata) if !metadata.is_dir() => {
-                    return Err(GatewayError::PathDenied {
-                        path: Utf8PathBuf::from(path),
-                        workspace: self.workspace.clone(),
-                    });
-                }
-                Ok(_) => {
-                    let canonical = dunce::canonicalize(&next)?;
-                    let canonical = Utf8PathBuf::from_path_buf(canonical).map_err(|_| {
-                        GatewayError::PathDenied {
-                            path: Utf8PathBuf::from(path),
-                            workspace: self.workspace.clone(),
-                        }
-                    })?;
-                    if !canonical.starts_with(&workspace) {
-                        return Err(GatewayError::PathDenied {
-                            path: Utf8PathBuf::from(path),
-                            workspace: self.workspace.clone(),
-                        });
-                    }
-                    current = canonical;
-                }
+                Ok(_) => false,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     std::fs::create_dir(&next)?;
-                    let canonical = dunce::canonicalize(&next)?;
-                    let canonical = Utf8PathBuf::from_path_buf(canonical).map_err(|_| {
-                        GatewayError::PathDenied {
-                            path: Utf8PathBuf::from(path),
-                            workspace: self.workspace.clone(),
-                        }
-                    })?;
-                    if !canonical.starts_with(&workspace) {
-                        // Race or symlink swap: reclaim what was just
-                        // created inside the rejected location when possible.
-                        // Best-effort and documented here: the denial below
-                        // stays authoritative (E13).
-                        if let Err(error) = std::fs::remove_dir(&canonical) {
-                            tracing::warn!(
-                                diagnostic_code = "rejected_directory_reclaim_failed",
-                                operation = "remove_rejected_directory",
-                                path = %policy::sanitize_diagnostic_value(canonical.as_str()),
-                                failure_kind = crate::engine::io_failure_kind(error.kind()),
-                                os_code = ?error.raw_os_error(),
-                                cause = %error,
-                                "failed to reclaim a directory created inside a rejected location"
-                            );
-                        }
-                        return Err(GatewayError::PathDenied {
-                            path: Utf8PathBuf::from(path),
-                            workspace: self.workspace.clone(),
-                        });
-                    }
-                    current = canonical;
+                    true
                 }
                 Err(error) => return Err(GatewayError::Io(error)),
+            };
+            let canonical = dunce::canonicalize(&next)?;
+            let canonical = Utf8PathBuf::from_path_buf(canonical).map_err(|_| denied())?;
+            if !canonical.starts_with(&workspace) {
+                if created {
+                    // Race or symlink swap: reclaim what was just created
+                    // inside the rejected location when possible. Best-effort
+                    // and documented here: the denial below stays
+                    // authoritative (E13).
+                    if let Err(error) = std::fs::remove_dir(&canonical) {
+                        tracing::warn!(
+                            diagnostic_code = "rejected_directory_reclaim_failed",
+                            operation = "remove_rejected_directory",
+                            path = %policy::sanitize_diagnostic_value(canonical.as_str()),
+                            failure_kind = crate::engine::io_failure_kind(error.kind()),
+                            os_code = ?error.raw_os_error(),
+                            cause = %error,
+                            "failed to reclaim a directory created inside a rejected location"
+                        );
+                    }
+                }
+                return Err(denied());
             }
+            current = canonical;
         }
         let candidate = current.join(file_name);
         // Reject an existing terminal symlink instead of following it.
@@ -570,22 +463,11 @@ impl FsGateway {
         // must be denied outright so pin checks cannot be bypassed. This is
         // the non-Unix enforcement (Unix enforces on the open parent handle
         // at use time); inspection failures fail closed (E13).
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(GatewayError::PathDenied {
-                    path: Utf8PathBuf::from(path),
-                    workspace: self.workspace.clone(),
-                });
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(GatewayError::Io(error)),
+        if path_is_symlink(&candidate)? {
+            return Err(denied());
         }
         if !candidate.starts_with(&workspace) {
-            return Err(GatewayError::PathDenied {
-                path: Utf8PathBuf::from(path),
-                workspace: self.workspace.clone(),
-            });
+            return Err(denied());
         }
         Ok(candidate)
     }
@@ -606,18 +488,8 @@ impl FsGateway {
         workspace: &Utf8PathBuf,
         _joined: &Utf8PathBuf,
     ) -> Result<Utf8PathBuf, GatewayError> {
-        let denied = || GatewayError::PathDenied {
-            path: Utf8PathBuf::from(path),
-            workspace: self.workspace.clone(),
-        };
-        let relative = Utf8Path::new(path);
-        let parts: Vec<String> = relative
-            .components()
-            .filter_map(|component| match component {
-                camino::Utf8Component::Normal(part) => Some(part.to_string()),
-                _ => None,
-            })
-            .collect();
+        let denied = || self.denied(Utf8Path::new(path));
+        let parts = Self::normal_parts(Utf8Path::new(path));
         let Some((file_name, parent_parts)) = parts.split_last() else {
             return Err(denied());
         };
@@ -679,13 +551,8 @@ impl FsGateway {
             // only available validation here and is documented as such
             // (E13). The stage/commit leaf checks on the open parent handle
             // enforce the invariant at use time.
-            match std::fs::symlink_metadata(&candidate) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(denied());
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(GatewayError::Io(error)),
+            if path_is_symlink(&candidate)? {
+                return Err(denied());
             }
         }
         if !candidate.starts_with(workspace) {
@@ -715,22 +582,17 @@ impl FsGateway {
         &self,
         target: &'a Utf8Path,
     ) -> Result<(Utf8PathBuf, &'a Utf8Path), GatewayError> {
-        let denied = || GatewayError::PathDenied {
-            path: target.to_path_buf(),
-            workspace: self.workspace.clone(),
-        };
-        let workspace = dunce::canonicalize(&self.workspace).map_err(|_| denied())?;
-        let workspace = Utf8PathBuf::from_path_buf(workspace).map_err(|_| denied())?;
+        let workspace = self.canonical_workspace(target)?;
         // Accept canonical or configured prefixes; re-anchor on canonical (E13).
         let relative = target
             .strip_prefix(&workspace)
             .or_else(|_| target.strip_prefix(&self.workspace))
-            .map_err(|_| denied())?;
+            .map_err(|_| self.denied(target))?;
         if relative
             .components()
             .any(|c| !matches!(c, camino::Utf8Component::Normal(_)))
         {
-            return Err(denied());
+            return Err(self.denied(target));
         }
         Ok((workspace, relative))
     }
@@ -742,6 +604,51 @@ impl FsGateway {
             .map(|metadata| metadata.file_type().is_file())
             .unwrap_or(false)
     }
+}
+
+/// Whether `path` exists and is a symlink. A missing path is not a symlink;
+/// inspection failures fail closed.
+fn path_is_symlink(path: &Utf8Path) -> Result<bool, GatewayError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.file_type().is_symlink()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(GatewayError::Io(error)),
+    }
+}
+
+/// Counts one walked entry, failing closed on overflow or the entry limit.
+#[cfg(not(unix))]
+fn count_entry(entries: &mut usize, count_limit: Option<usize>) -> Result<(), GatewayError> {
+    *entries = entries.checked_add(1).ok_or_else(|| {
+        GatewayError::Io(std::io::Error::other("file input entry count overflowed"))
+    })?;
+    if let Some(limit) = count_limit
+        && *entries > limit
+    {
+        return Err(GatewayError::Io(FileTreeLimit::entries(Some(limit))));
+    }
+    Ok(())
+}
+
+/// Adds one file's size to the walked total, failing closed on overflow or
+/// the byte limit.
+#[cfg(not(unix))]
+fn add_file_bytes(
+    total: &mut usize,
+    metadata: &std::fs::Metadata,
+    limit: Option<usize>,
+) -> Result<(), GatewayError> {
+    let size = usize::try_from(metadata.len())
+        .map_err(|_| GatewayError::Io(std::io::Error::other("file input size is invalid")))?;
+    *total = total
+        .checked_add(size)
+        .ok_or_else(|| GatewayError::Io(std::io::Error::other("file input size overflowed")))?;
+    if let Some(limit) = limit
+        && *total > limit
+    {
+        return Err(GatewayError::Io(FileTreeLimit::bytes(Some(limit))));
+    }
+    Ok(())
 }
 
 /// Creates a snapshot destination directory with the symlink-escape check
