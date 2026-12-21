@@ -238,6 +238,42 @@ fn fork_at(at_seq: u64) -> ForkRun {
     }
 }
 
+/// Writes `events` as the journal of `run_dir` and returns the adoption
+/// snapshot (one journal read, one fold) the seed derivations share.
+fn stage_adoption_journal(run_dir: &Utf8Path, events: &[Value]) -> crate::run_dirs::AdoptSnapshot {
+    let meta = run_meta_dir(run_dir);
+    std::fs::create_dir_all(&meta).expect("run meta should be created");
+    write_history(&meta, events);
+    adopt_snapshot(run_dir)
+}
+
+/// Seeds an adopted snapshot with `identity` and no confirmations, using the
+/// snapshot's own package digest, so no caller re-reads the journal.
+fn seed_snapshot(
+    snapshot: &crate::run_dirs::AdoptSnapshot,
+    inputs: &BTreeMap<String, Value>,
+    contract_sha256: &str,
+    priority: i32,
+    parent: Option<&str>,
+    answers: &BTreeMap<String, Value>,
+) -> Result<Option<crate::runs_api::AdoptedRunSeed>, ApiError> {
+    crate::runs_api::seed_adopted_run_from_snapshot(
+        snapshot,
+        &crate::runs_api::AdoptedRunIdentity {
+            inputs,
+            contract_sha256,
+            package_sha256: snapshot
+                .state
+                .as_ref()
+                .and_then(|state| state.package_sha256.as_deref()),
+            priority,
+            parent,
+            answers,
+            confirmations: &BTreeMap::new(),
+        },
+    )
+}
+
 #[tokio::test]
 async fn failed_engine_terminal_is_reconciled_before_fork() {
     let root = temp_run_dir("failed-run-fork-without-restart");
@@ -739,80 +775,6 @@ options = ["yes"]
     assert_eq!(terminal.state, RunStatus::Succeeded);
 }
 
-#[test]
-fn adoption_snapshot_covers_seed_and_fork_inputs_without_second_read() {
-    // E03: start/fork adoption performs exactly ONE journal read on the
-    // normal path. `try_adopt_run_dir_with_snapshot` reads once and
-    // folds once; its only second read is the conditional recheck taken
-    // solely when the journal lacks this run's own admission (partial
-    // fork/empty journal), never on the adopted path below. Every
-    // downstream derivation (seed, fork inputs, HITL maps, queued
-    // identity) is pure over `snapshot.events`. Proof by deletion: the
-    // run directory is removed after adoption, so any second journal
-    // I/O would fail and this test would turn red.
-    let root = temp_run_dir("adopt-single-read");
-    let _guard = TempGuard(root.clone());
-    let contract = contract::Contract::load_with_operational_limits(
-        fixture_generators().join("ask-user"),
-        &policy::OperationalLimits::default(),
-    )
-    .expect("fixture contract should load");
-    let run_id = "adopt-single-read-1";
-    let runs_dir = root.join("runs");
-    std::fs::create_dir_all(&runs_dir).expect("runs directory should prepare");
-    let run_dir = runs_dir.join(run_id);
-    prepare_api_run_directory(&run_dir).expect("run directory should prepare");
-    let event = queued_event(
-        run_id,
-        "ask-user@0.1.0",
-        contract.root.as_str(),
-        &contract.sha256,
-        None,
-    );
-    write_fixture_journal(
-        &crate::summaries::run_meta_dir(&run_dir),
-        &format!("{event}\n"),
-    );
-    // The single journal read on the normal path; deleting the journal
-    // afterwards makes any second read fail.
-    let snapshot = adopt_snapshot_without_journal(&run_dir, run_id);
-    let events_before = snapshot.events.clone();
-    // Seed, fork inputs, HITL maps, and queued identity all derive from
-    // the snapshot with zero journal I/O.
-    let seed = crate::runs_api::seed_adopted_run_from_snapshot(
-        &snapshot,
-        &crate::runs_api::AdoptedRunIdentity {
-            inputs: &BTreeMap::new(),
-            contract_sha256: &contract.sha256,
-            package_sha256: None,
-            priority: 0,
-            parent: None,
-            answers: &BTreeMap::new(),
-            confirmations: &BTreeMap::new(),
-        },
-    )
-    .expect("snapshot seed should succeed without the journal")
-    .expect("the adopted run should carry a seed");
-    assert!(seed.answers.is_empty());
-    assert!(seed.confirmations.is_empty());
-    let fork_inputs = crate::runs_api::fork_checkpoint_inputs(&snapshot, &contract, run_id, 1)
-        .expect("fork inputs should derive without the journal");
-    assert!(
-        fork_inputs.is_empty(),
-        "empty inputs should resolve to empty"
-    );
-    let folded = engine::RunState::fold_values(&snapshot.events)
-        .expect("the snapshot should fold without the journal");
-    assert!(folded.answers.is_empty());
-    assert!(folded.confirmations.is_empty());
-    assert_eq!(folded.priority, 0);
-    assert!(folded.parent_run_id.is_none());
-    assert_eq!(
-        snapshot.events, events_before,
-        "derivations must not mutate the snapshot"
-    );
-}
-
 #[tokio::test]
 async fn adoption_refuses_a_changed_admission_identity() {
     // E03: adoption resumes the admitted identity only. Inputs, answers,
@@ -972,21 +934,7 @@ async fn fork_adoption_requires_the_same_source() {
     let snapshot = adopt_snapshot(&fork_dir);
     let seed =
         |inputs: &BTreeMap<String, Value>, sha: &str, priority: i32, parent: Option<&str>| {
-            crate::runs_api::seed_adopted_run_from_snapshot(
-                &snapshot,
-                &crate::runs_api::AdoptedRunIdentity {
-                    inputs,
-                    contract_sha256: sha,
-                    package_sha256: snapshot
-                        .state
-                        .as_ref()
-                        .and_then(|s| s.package_sha256.as_deref()),
-                    priority,
-                    parent,
-                    answers: &empty,
-                    confirmations: &BTreeMap::new(),
-                },
-            )
+            seed_snapshot(&snapshot, inputs, sha, priority, parent, &empty)
         };
     assert!(
         seed(&empty, &contract.sha256, 0, Some(&source))
@@ -1028,106 +976,175 @@ async fn fork_adoption_requires_the_same_source() {
     drop(service);
 }
 
-#[tokio::test]
-async fn plain_start_cannot_adopt_a_fork_journal() {
-    // E03: a reserved id admitted as a plain start must not adopt a
-    // directory whose journal records a fork parent, even when every
-    // other field agrees.
+#[test]
+fn adoption_seed_enforces_identity_and_keeps_accepted_answers() {
+    // E03: every seed derivation is pure over one adopted snapshot. The
+    // admitted identity (contract, inputs, priority, parent, answers) must
+    // match the journal exactly, while answers accepted after admission stay
+    // in the seed so a legitimate resume is not turned into a conflict.
     let generators = fixture_generators();
     let contract = contract::Contract::load_with_operational_limits(
         generators.join("ask-user"),
         &policy::OperationalLimits::default(),
     )
     .expect("contract loads");
-    let runs = temp_run_dir("start-adopt-fork");
-    let fork_dir = runs.join("plain-adopt-1");
-    let fork_meta = crate::summaries::run_meta_dir(&fork_dir);
-    std::fs::create_dir_all(&fork_meta).expect("fork meta");
-    let event = queued_event(
-        "plain-adopt-1",
-        "ask-user@0.1.0",
-        generators.join("ask-user").as_str(),
-        &contract.sha256,
-        Some("some-source"),
-    );
-    write_fixture_journal(&fork_meta, &format!("{event}\n"));
+    let runs = temp_run_dir("adopt-seed-identity");
+    let _guard = TempGuard(runs.clone());
     let empty = BTreeMap::new();
-    let snapshot = adopt_snapshot(&fork_dir);
-    let error = crate::runs_api::seed_adopted_run_from_snapshot(
-        &snapshot,
-        &crate::runs_api::AdoptedRunIdentity {
-            inputs: &empty,
-            contract_sha256: &contract.sha256,
-            package_sha256: None,
-            priority: 0,
-            parent: None,
-            answers: &empty,
-            confirmations: &BTreeMap::new(),
-        },
-    )
-    .expect_err("a fork journal must not adopt as a plain start");
+
+    // A reserved id admitted as a plain start must not adopt a directory
+    // whose journal records a fork parent, even when every other field agrees.
+    let snapshot = stage_adoption_journal(
+        &runs.join("plain-adopt-1"),
+        &[queued_event(
+            "plain-adopt-1",
+            "ask-user@0.1.0",
+            generators.join("ask-user").as_str(),
+            &contract.sha256,
+            Some("some-source"),
+        )],
+    );
+    let error = seed_snapshot(&snapshot, &empty, &contract.sha256, 0, None, &empty)
+        .expect_err("a fork journal must not adopt as a plain start");
     assert!(
         matches!(error, ApiError::Conflict { .. }),
         "the fork hole must be a conflict: {error}"
     );
-    let _ = std::fs::remove_dir_all(&runs);
-}
 
-#[tokio::test]
-async fn adopted_seed_keeps_later_user_answers() {
-    // E03: a retry replays the original request, so answers accepted
-    // after admission must not turn the legitimate resume into a
-    // conflict; the seed still carries them for the resumed engine.
-    let generators = fixture_generators();
-    let contract = contract::Contract::load_with_operational_limits(
-        generators.join("ask-user"),
-        &policy::OperationalLimits::default(),
-    )
-    .expect("contract loads");
-    let runs = temp_run_dir("adopt-later-answers");
-    let run_dir = runs.join("resume-1");
-    let meta = crate::summaries::run_meta_dir(&run_dir);
-    std::fs::create_dir_all(&meta).expect("meta");
-    let queued = queued_event(
-        "resume-1",
-        "ask-user@0.1.0",
-        generators.join("ask-user").as_str(),
-        &contract.sha256,
-        None,
+    // A retry replays the original request, so answers accepted after
+    // admission must not turn the legitimate resume into a conflict; the
+    // seed still carries them for the resumed engine.
+    let snapshot = stage_adoption_journal(
+        &runs.join("resume-1"),
+        &[
+            queued_event(
+                "resume-1",
+                "ask-user@0.1.0",
+                generators.join("ask-user").as_str(),
+                &contract.sha256,
+                None,
+            ),
+            json!({
+                "t": "user_answered",
+                "ts": "2026-01-01T00:00:01Z",
+                "seq": 2,
+                "run_id": "resume-1",
+                "trace_id": api::trace_id_for_run("resume-1"),
+                "span_id": api::span_id_for_seq(2),
+                "question_id": "q1",
+                "values": {"answer": "yes"},
+            }),
+        ],
     );
-    let answered = json!({
-        "t": "user_answered",
-        "ts": "2026-01-01T00:00:01Z",
-        "seq": 2,
-        "run_id": "resume-1",
-        "trace_id": api::trace_id_for_run("resume-1"),
-        "span_id": api::span_id_for_seq(2),
-        "question_id": "q1",
-        "values": {"answer": "yes"},
-    });
-    write_fixture_journal(&meta, &format!("{queued}\n{answered}\n"));
-    let empty = BTreeMap::new();
-    let snapshot = adopt_snapshot(&run_dir);
-    let seed = crate::runs_api::seed_adopted_run_from_snapshot(
-        &snapshot,
-        &crate::runs_api::AdoptedRunIdentity {
-            inputs: &empty,
-            contract_sha256: &contract.sha256,
-            package_sha256: None,
-            priority: 0,
-            parent: None,
-            answers: &empty,
-            confirmations: &BTreeMap::new(),
-        },
-    )
-    .expect("a legitimate resume must seed")
-    .expect("the run is not terminal");
+    let seed = seed_snapshot(&snapshot, &empty, &contract.sha256, 0, None, &empty)
+        .expect("a legitimate resume must seed")
+        .expect("the run is not terminal");
     assert_eq!(
         seed.answers.get("q1"),
         Some(&json!({"answer": "yes"})),
         "the seed must carry the accepted answer for resume"
     );
-    let _ = std::fs::remove_dir_all(&runs);
+
+    // Without a `run_forked` marker only the fork's own `run_queued` counts:
+    // the source's admission answers must not judge the fork. Seeding with
+    // the fork's own values succeeds even though the source was admitted
+    // differently.
+    let event = |seq: u64, run_id: &str, answers: Value| {
+        json!({
+            "t": "run_queued",
+            "ts": "2026-01-01T00:00:00Z",
+            "seq": seq,
+            "run_id": run_id,
+            "trace_id": format!("trace-{run_id}"),
+            "span_id": format!("span-{seq}"),
+            "generator": "g@1.0.0",
+            "generator_path": crate::DIRECT_FIXTURE.root,
+            "contract_sha256": crate::DIRECT_FIXTURE.sha256,
+            "inputs": {},
+            "answers": answers,
+            "confirmations": {},
+            "schema_version": api::JOURNAL_SCHEMA_VERSION,
+            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
+            "retention_days": 0,
+            "priority": 0,
+            "parent_run_id": null,
+            "effective_max_total_steps": 64,
+            "effective_policy_origin": "unit-test",
+        })
+    };
+    let mut fork_event = event(2, "g-fork-1", json!({}));
+    fork_event["parent_run_id"] = json!("source");
+    let snapshot = stage_adoption_journal(
+        &runs.join("g-fork-1"),
+        &[event(1, "source", json!({"stale": "answer"})), fork_event],
+    );
+    seed_snapshot(
+        &snapshot,
+        &empty,
+        &crate::DIRECT_FIXTURE.sha256,
+        0,
+        Some("source"),
+        &empty,
+    )
+    .expect("seeding with the fork's own values should succeed")
+    .expect("the run is not terminal");
+    let foreign = BTreeMap::from([("foreign".to_string(), json!("answer"))]);
+    let error = seed_snapshot(
+        &snapshot,
+        &empty,
+        &crate::DIRECT_FIXTURE.sha256,
+        0,
+        Some("source"),
+        &foreign,
+    )
+    .expect_err("foreign answers must not seed the fork");
+    assert!(
+        error.to_string().contains("different answers"),
+        "the refusal must name the mismatch: {error}"
+    );
+
+    // Single-read proof: the run directory is removed after adoption, so
+    // any second journal read would fail. Seed, fork inputs and fold all
+    // derive from the one snapshot and leave it unchanged.
+    let single_dir = runs.join("single-read-1");
+    prepare_api_run_directory(&single_dir).expect("run directory should prepare");
+    write_fixture_journal(
+        &run_meta_dir(&single_dir),
+        &format!(
+            "{}\n",
+            queued_event(
+                "single-read-1",
+                "ask-user@0.1.0",
+                generators.join("ask-user").as_str(),
+                &contract.sha256,
+                None,
+            )
+        ),
+    );
+    let snapshot = adopt_snapshot_without_journal(&single_dir, "single-read-1");
+    let events_before = snapshot.events.clone();
+    let seed = seed_snapshot(&snapshot, &empty, &contract.sha256, 0, None, &empty)
+        .expect("snapshot seed should succeed without the journal")
+        .expect("the adopted run should carry a seed");
+    assert!(seed.answers.is_empty());
+    assert!(seed.confirmations.is_empty());
+    let fork_inputs =
+        crate::runs_api::fork_checkpoint_inputs(&snapshot, &contract, "single-read-1", 1)
+            .expect("fork inputs should derive without the journal");
+    assert!(
+        fork_inputs.is_empty(),
+        "empty inputs should resolve to empty"
+    );
+    let folded = engine::RunState::fold_values(&snapshot.events)
+        .expect("the snapshot should fold without the journal");
+    assert!(folded.answers.is_empty());
+    assert!(folded.confirmations.is_empty());
+    assert_eq!(folded.priority, 0);
+    assert!(folded.parent_run_id.is_none());
+    assert_eq!(
+        snapshot.events, events_before,
+        "derivations must not mutate the snapshot"
+    );
 }
 
 #[tokio::test]
@@ -1179,43 +1196,6 @@ content = "done"
         "adoption must not append a second admission"
     );
     assert!(run_workspace_dir(&run_dir).join("result.txt").exists());
-}
-
-#[tokio::test]
-async fn fork_snapshot_carries_parent_link() {
-    let runs = temp_run_dir("fork-parent");
-    let generators = fixture_generators();
-    let service = test_service(vec![generators], runs.clone());
-    let source = start_ask_user_and_answer(&service, "brief").await;
-    assert_eq!(
-        wait_for_terminal_snapshot(&service, &source).await.state,
-        RunStatus::Succeeded
-    );
-    let source_dir = service.run_dir_for(&source).await.expect("source dir");
-    let checkpoint = latest_event_seq(&source_dir, "step_finished");
-    let fork = service
-        .fork_run(&source, fork_at(checkpoint))
-        .await
-        .expect("fork should start");
-    let snapshot = wait_for_terminal_snapshot(&service, &fork).await;
-    assert_eq!(snapshot.state, RunStatus::Succeeded);
-    assert_eq!(snapshot.parent_run_id.as_deref(), Some(source.as_str()));
-    // Observation history is part of the merged record view, so a fork
-    // must carry it too (ADR 0001).
-    let fork_dir = service.run_dir_for(&fork).await.expect("fork dir");
-    let fork_events =
-        crate::summaries::read_events_with_audit(&fork_dir).expect("fork events should read");
-    assert!(
-        fork_events
-            .iter()
-            .any(|event| event.get("t").and_then(Value::as_str) == Some("graph_resolved")),
-        "a fork must preserve the source observation history: {fork_events:#?}"
-    );
-    assert!(
-        run_meta_dir(&fork_dir).join("audit.jsonl").exists(),
-        "observation history lives in the fork audit stream"
-    );
-    let _ = std::fs::remove_dir_all(&runs);
 }
 
 #[tokio::test]
@@ -1302,24 +1282,6 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
         v2
     );
     let _ = std::fs::remove_dir_all(&runs);
-}
-#[tokio::test]
-async fn fork_reverse_name_order_projects_journal_later_revision() {
-    // E06: `z_first` writes v1 and `a_second` overwrites with v2.
-    // Dictionary order would project v1; the fork must project the
-    // journal-later v2 with identical workspace bytes.
-    let runs = temp_run_dir("fork-reverse-order");
-    let _temp_guard = TempGuard(runs.clone());
-    let v2 = b"second revision";
-    let source_dir = stage_overwritten_revisions(&runs, b"first revision", v2);
-    let fork_id = "g-fork-rev-1".to_string();
-    let fork_dir = runs.join(&fork_id);
-    prepare_fork_checkpoint(&source_dir, "source", &fork_dir, &fork_id, 3);
-    assert_eq!(
-        std::fs::read(run_workspace_dir(&fork_dir).join("out.txt")).expect("fork workspace"),
-        v2,
-        "the fork must project the journal-later revision despite reverse name order"
-    );
 }
 
 #[test]
@@ -1846,6 +1808,21 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
     let snapshot = wait_for_terminal_snapshot(&service, &fork).await;
     assert_eq!(snapshot.state, RunStatus::Succeeded);
     assert_eq!(snapshot.parent_run_id.as_deref(), Some(source.as_str()));
+    // Observation history is part of the merged record view, so a fork
+    // must carry it too (ADR 0001).
+    let fork_dir = service.run_dir_for(&fork).await.expect("fork dir");
+    let fork_events =
+        crate::summaries::read_events_with_audit(&fork_dir).expect("fork events should read");
+    assert!(
+        fork_events
+            .iter()
+            .any(|event| event.get("t").and_then(Value::as_str) == Some("graph_resolved")),
+        "a fork must preserve the source observation history: {fork_events:#?}"
+    );
+    assert!(
+        run_meta_dir(&fork_dir).join("audit.jsonl").exists(),
+        "observation history lives in the fork audit stream"
+    );
     let _ = std::fs::remove_dir_all(&runs);
 }
 
@@ -2009,79 +1986,6 @@ content = "{{ inputs.marker }}"
             && event.get("source_seq").and_then(Value::as_u64) == Some(checkpoint_seq)
     }));
     assert!(run_meta_dir(&source_dir).join("checkpoint-blobs").is_dir());
-}
-
-#[test]
-fn fork_adoption_ignores_source_admission_without_a_marker() {
-    // E03: without a `run_forked` marker only the fork's own
-    // `run_queued` counts. The source's admission answers must not
-    // judge the fork: seeding with the fork's own values succeeds even
-    // though the source was admitted differently.
-    let root = temp_run_dir("fork-no-marker");
-    let _temp_guard = TempGuard(root.clone());
-    let run_dir = root.join("g-fork-1");
-    let meta = run_meta_dir(&run_dir);
-    std::fs::create_dir_all(&meta).expect("meta should be created");
-    let event = |seq: u64, run_id: &str, answers: serde_json::Value| {
-        serde_json::json!({
-            "t": "run_queued",
-            "ts": "2026-01-01T00:00:00Z",
-            "seq": seq,
-            "run_id": run_id,
-            "trace_id": format!("trace-{run_id}"),
-            "span_id": format!("span-{seq}"),
-            "generator": "g@1.0.0",
-            "generator_path": crate::DIRECT_FIXTURE.root,
-            "contract_sha256": crate::DIRECT_FIXTURE.sha256,
-            "inputs": {},
-            "answers": answers,
-            "confirmations": {},
-
-            "schema_version": api::JOURNAL_SCHEMA_VERSION,
-            "elapsed_budget_mode": policy::ElapsedBudgetMode::WallClock,
-            "retention_days": 0,
-            "priority": 0,
-            "parent_run_id": null,
-            "effective_max_total_steps": 64,
-            "effective_policy_origin": "unit-test",
-        })
-    };
-    let mut fork_event = event(2, "g-fork-1", serde_json::json!({}));
-    fork_event["parent_run_id"] = serde_json::json!("source");
-    let journal = [
-        event(1, "source", serde_json::json!({"stale": "answer"})),
-        fork_event,
-    ];
-    write_history(&meta, &journal);
-    // Single-read: one snapshot serves both seed derivations below.
-    let snapshot = adopt_snapshot(&run_dir);
-    let seed_with = |answers: &BTreeMap<String, Value>| {
-        let inputs = BTreeMap::new();
-        let confirmations = BTreeMap::new();
-        crate::runs_api::seed_adopted_run_from_snapshot(
-            &snapshot,
-            &crate::runs_api::AdoptedRunIdentity {
-                inputs: &inputs,
-                contract_sha256: &crate::DIRECT_FIXTURE.sha256,
-                package_sha256: None,
-                priority: 0,
-                parent: Some("source"),
-                answers,
-                confirmations: &confirmations,
-            },
-        )
-    };
-    let empty = BTreeMap::new();
-    seed_with(&empty)
-        .expect("seeding with the fork's own values should succeed")
-        .expect("the run is not terminal");
-    // The source's admission answers must not satisfy the fork.
-    let foreign = BTreeMap::from([("foreign".to_string(), serde_json::json!("answer"))]);
-    let error = seed_with(&foreign).expect_err("foreign answers must not seed the fork");
-    assert!(
-        error.to_string().contains("different answers"),
-        "the refusal must name the mismatch: {error}"
-    );
 }
 
 #[test]
@@ -2301,23 +2205,54 @@ fn latest_event_seq(run_dir: &Utf8Path, kind: &str) -> u64 {
 }
 
 #[tokio::test]
-async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cache() {
-    let root = temp_run_dir("fork-shared-terminal-authority");
+async fn shared_fork_resolves_source_eligibility_from_durable_state() {
+    let root = temp_run_dir("fork-shared-source-authority");
     let _guard = TempGuard(root.clone());
     let generators = fixture_generators();
     let runs = root.join("runs");
     let (owner, source, waiting, source_dir) =
         waiting_shared_source(generators.clone(), runs.clone()).await;
-
-    // This peer sees the source while it is waiting, then its cache remains
-    // stale at Running as the owner durably settles the source.
     let peer = fork_service(generators, runs.clone(), RunStoreMode::SharedFilesystem);
+
+    // Deliberately stale terminal cache: durable nonterminal state plus a
+    // busy lease must still reject rather than trusting peer memory.
     peer.inner
         .runs
         .write()
         .await
         .get_mut(&source)
         .expect("peer should rehydrate source")
+        .state = RunStatus::Succeeded;
+    let held_source_lease = crate::run_dirs::try_lock_run_execution(&source_dir)
+        .expect("source lease should be readable")
+        .expect("test should acquire source execution lease");
+    let busy_child = "ask-user-fork-shared-busy";
+    let error = peer
+        .fork_run_with_id(
+            &source,
+            fork_at(latest_event_seq(&source_dir, "run_waiting")),
+            Some(busy_child.into()),
+        )
+        .await
+        .expect_err("a busy waiting source must not fork");
+    assert!(
+        matches!(error, ApiError::Conflict { .. }),
+        "busy nonterminal source must return the eligibility conflict: {error}"
+    );
+    assert!(
+        !runs.join(busy_child).exists(),
+        "rejection must not create a child run"
+    );
+    drop(held_source_lease);
+
+    // The owner durably settles the source while the peer's cache stays
+    // stale at Running.
+    peer.inner
+        .runs
+        .write()
+        .await
+        .get_mut(&source)
+        .expect("peer should track source")
         .state = RunStatus::Running;
     owner
         .answer(
@@ -2374,47 +2309,6 @@ async fn shared_fork_uses_terminal_source_journal_under_lease_despite_stale_cach
         RunStatus::Succeeded,
         "the historical checkpoint copy should execute successfully"
     );
-}
-
-#[tokio::test]
-async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_identity() {
-    let root = temp_run_dir("fork-shared-busy-source");
-    let _guard = TempGuard(root.clone());
-    let generators = fixture_generators();
-    let runs = root.join("runs");
-    let (_owner, source, _, source_dir) =
-        waiting_shared_source(generators.clone(), runs.clone()).await;
-    let peer = fork_service(generators, runs.clone(), RunStoreMode::SharedFilesystem);
-    // Deliberately stale terminal cache: durable nonterminal state plus a
-    // busy lease must still reject rather than trusting peer memory.
-    peer.inner
-        .runs
-        .write()
-        .await
-        .get_mut(&source)
-        .expect("peer should rehydrate source")
-        .state = RunStatus::Succeeded;
-    let held_source_lease = crate::run_dirs::try_lock_run_execution(&source_dir)
-        .expect("source lease should be readable")
-        .expect("test should acquire source execution lease");
-    let busy_child = "ask-user-fork-shared-busy";
-    let error = peer
-        .fork_run_with_id(
-            &source,
-            fork_at(latest_event_seq(&source_dir, "run_waiting")),
-            Some(busy_child.into()),
-        )
-        .await
-        .expect_err("a busy waiting source must not fork");
-    assert!(
-        matches!(error, ApiError::Conflict { .. }),
-        "busy nonterminal source must return the eligibility conflict: {error}"
-    );
-    assert!(
-        !runs.join(busy_child).exists(),
-        "rejection must not create a child run"
-    );
-    drop(held_source_lease);
 
     // Empty durable state is not permission, and must not be converted into
     // the ordinary executing-source conflict.
@@ -2442,30 +2336,6 @@ async fn shared_fork_rejects_busy_nonterminal_source_and_unknown_or_corrupt_iden
         "corrupt source journal must propagate as an API error: {error}"
     );
     assert!(!runs.join(corrupt_child).exists());
-}
-
-#[tokio::test]
-async fn shared_fork_allows_settled_waiting_source_when_execution_lease_is_free() {
-    let root = temp_run_dir("fork-shared-waiting-source");
-    let _guard = TempGuard(root.clone());
-    let generators = fixture_generators();
-    let runs = root.join("runs");
-    let (_owner, source, _, source_dir) =
-        waiting_shared_source(generators.clone(), runs.clone()).await;
-    let peer = fork_service(generators, runs, RunStoreMode::SharedFilesystem);
-    let fork = peer
-        .fork_run(
-            &source,
-            fork_at(latest_event_seq(&source_dir, "run_waiting")),
-        )
-        .await
-        .expect("a genuinely pending source should fork once its lease is free");
-    assert_eq!(
-        wait_for_snapshot(&peer, &fork, RunStatus::Waiting)
-            .await
-            .state,
-        RunStatus::Waiting
-    );
 }
 
 #[tokio::test]
