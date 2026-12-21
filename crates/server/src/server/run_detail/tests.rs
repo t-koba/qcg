@@ -86,6 +86,24 @@ fn reserve_error_status(state: &AppState, bytes: u64) -> u16 {
         .status
 }
 
+/// Artifact/zip limits with only the fields a test cares about set.
+fn limits(max_bytes: Option<u64>, max_entries: Option<usize>) -> service::ArtifactZipLimits {
+    service::ArtifactZipLimits {
+        max_bytes,
+        max_entries,
+    }
+}
+
+/// Exact problem status of a refused request, for status-only assertions.
+fn problem_status<T: std::fmt::Debug>(result: Result<T, ApiHttpError>) -> u16 {
+    result.unwrap_err().problem.status
+}
+
+/// Reserves exactly `bytes` and releases it immediately.
+fn release_budget(state: &AppState, bytes: u64) {
+    drop(state.artifact_response_budget.reserve(bytes).unwrap());
+}
+
 fn header_map(name: axum::http::HeaderName, value: impl AsRef<str>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(name, value.as_ref().parse().expect("header value"));
@@ -957,36 +975,34 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
     // path used by the reconnecting SSE endpoint.
     let cursor = last_sse_id(&body).expect("real event must establish the cursor");
     assert_eq!(cursor, shutdown_cursor);
-    let (mut replay, _settled, last) = service
+    let (replay, _settled, last) = service
         .history_events(&run_id, cursor)
         .await
         .expect("replay from the preserved cursor should prepare");
-    let mut delivered = Vec::new();
-    while let Some(event) = futures_util::StreamExt::next(&mut replay).await {
-        delivered.push(event.seq);
-    }
+    let delivered: Vec<u64> = replay.map(|event| event.seq).collect().await;
     assert_eq!(delivered, vec![42], "durable event 42 must be replayed");
     assert_eq!(last, 42);
 
     // Counterfactuals establish why marker IDs are unsafe: advancing to
     // shutdown's diagnostic seq 42 skips the next event, while adopting
     // the lagging failure seq 7 replays event 41 that was already seen.
-    let (mut skipped, _, _) = service
+    let (skipped, _, _) = service
         .history_events(&run_id, 42)
         .await
         .expect("advanced-cursor replay should prepare");
     assert!(
-        futures_util::StreamExt::next(&mut skipped).await.is_none(),
+        skipped
+            .map(|event| event.seq)
+            .collect::<Vec<_>>()
+            .await
+            .is_empty(),
         "an advanced cursor would lose durable event 42"
     );
-    let (mut repeated, _, _) = service
+    let (repeated, _, _) = service
         .history_events(&run_id, 7)
         .await
         .expect("rewound-cursor replay should prepare");
-    let mut repeated_seqs = Vec::new();
-    while let Some(event) = futures_util::StreamExt::next(&mut repeated).await {
-        repeated_seqs.push(event.seq);
-    }
+    let repeated_seqs: Vec<u64> = repeated.map(|event| event.seq).collect().await;
     assert_eq!(repeated_seqs, vec![41, 42]);
 
     // Exercise the production handler and its Last-Event-ID parse through
@@ -1365,24 +1381,8 @@ async fn shutdown_drain_serves_history_and_ends_bundle_and_zip_streams() {
 fn write_started_journal(runs: &camino::Utf8Path, run_id: &str) -> Vec<u8> {
     let meta = runs.join(run_id).join("meta");
     std::fs::create_dir_all(&meta).unwrap();
-    let started = serde_json::json!({
-        "t": "run_started",
-        "seq": 1,
-        "run_id": run_id,
-        "trace_id": "ab".repeat(16),
-        "span_id": "cd01",
-        "ts": "2099-01-01T00:00:00Z",
-        "generator": "hello-template@1.0.0",
-        "generator_path": service::DIRECT_FIXTURE.root,
-        "contract_sha256": service::DIRECT_FIXTURE.sha256,
-        "inputs": {},
-        "resource_hashes": [],
-        "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
-        "schema_version": api::JOURNAL_SCHEMA_VERSION,
-        "elapsed_budget_mode": "wall_clock"
-    });
     write_journal_identity(&meta.join("journal.jsonl"), None);
-    let journal = format!("{started}\n").into_bytes();
+    let journal = format!("{}\n", started_record(run_id, 1)).into_bytes();
     std::fs::write(meta.join("journal.jsonl"), &journal).unwrap();
     journal
 }
@@ -1546,8 +1546,7 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     std::io::Read::read_to_end(&mut file, &mut original).expect("artifact bytes should read");
     assert_eq!(sha256_hex(&original), artifact.sha256);
     // Exact full-body admission for the complete representation.
-    Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-        super::super::artifact_response::ArtifactResponseBudget::new(Some(artifact.bytes)).unwrap();
+    set_budget(&mut state, artifact.bytes);
     // 200 delivery carries the manifest sha256 as the strong ETag.
     let response = get_artifact(&state, &run_id, "README.md", HeaderMap::new())
         .await
@@ -1681,11 +1680,7 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
         .reserve(artifact.bytes)
         .unwrap();
     assert_eq!(
-        get_artifact(&state, &run_id, "README.md", HeaderMap::new())
-            .await
-            .unwrap_err()
-            .problem
-            .status,
+        problem_status(get_artifact(&state, &run_id, "README.md", HeaderMap::new()).await),
         503
     );
     drop(held);
@@ -1699,15 +1694,9 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
             .unwrap(),
     );
     // An individual response over budget is 413, even with corrupted contents.
-    Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-        super::super::artifact_response::ArtifactResponseBudget::new(Some(artifact.bytes - 1))
-            .unwrap();
+    set_budget(&mut state, artifact.bytes - 1);
     assert_eq!(
-        get_artifact(&state, &run_id, "README.md", HeaderMap::new())
-            .await
-            .unwrap_err()
-            .problem
-            .status,
+        problem_status(get_artifact(&state, &run_id, "README.md", HeaderMap::new()).await),
         413
     );
     let _ = std::fs::remove_dir_all(&runs);
@@ -1891,8 +1880,7 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     headers.insert(header::IF_NONE_MATCH, body_etag(&journal).parse().unwrap());
     let response = get_journal(&state, run_id, headers).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
-    let occupied = state.artifact_response_budget.reserve(body_len).unwrap();
-    drop(occupied);
+    release_budget(&state, body_len);
 
     let expected_audit = b" \t{\"seq\":2,\"t\":\"audit\"}\n";
     let mut audit = vec![b' '; 1024 * 1024];
@@ -1959,11 +1947,7 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
 
     let occupied = state.artifact_response_budget.reserve(merged_len).unwrap();
     assert_eq!(
-        get_journal(&state, run_id, HeaderMap::new(),)
-            .await
-            .unwrap_err()
-            .problem
-            .status,
+        problem_status(get_journal(&state, run_id, HeaderMap::new(),).await),
         503
     );
     drop(occupied);
@@ -1982,11 +1966,7 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     ] {
         std::fs::write(run_dir.join("meta/audit.jsonl"), malformed).unwrap();
         assert_eq!(
-            get_journal(&state, run_id, HeaderMap::new())
-                .await
-                .unwrap_err()
-                .problem
-                .status,
+            problem_status(get_journal(&state, run_id, HeaderMap::new()).await),
             500
         );
         drop(
@@ -2251,7 +2231,6 @@ fn journal_seq_parsing_matches_json_semantics_and_fails_closed() {
 
 #[tokio::test]
 async fn buffered_run_views_share_budget_until_response_bytes_drop() {
-    use super::super::artifact_response::ArtifactResponseBudget;
     async fn view(
         state: Arc<AppState>,
         snapshot: bool,
@@ -2304,8 +2283,7 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         };
         let bytes = expected.len() as u64;
         let cap = bytes * 2 + 4;
-        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-            ArtifactResponseBudget::new(Some(cap)).unwrap();
+        set_budget(&mut state, cap);
         let artifact = read_artifact(
             State(state.clone()),
             Path(("budget-run".into(), "a.bin".into())),
@@ -2320,11 +2298,7 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         let first = first.unwrap();
         let second = second.unwrap();
         assert_eq!(
-            view(state.clone(), snapshot, HeaderMap::new())
-                .await
-                .unwrap_err()
-                .problem
-                .status,
+            problem_status(view(state.clone(), snapshot, HeaderMap::new()).await),
             503
         );
         assert_eq!(first.headers()[header::ETAG], body_etag(&expected));
@@ -2339,8 +2313,7 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         drop(second);
         drop(artifact);
         drop(state.artifact_response_budget.reserve(cap).unwrap());
-        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-            ArtifactResponseBudget::new(Some(bytes)).unwrap();
+        set_budget(&mut state, bytes);
         let response = view(state.clone(), snapshot, HeaderMap::new())
             .await
             .unwrap();
@@ -2362,11 +2335,7 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         assert!(body_bytes(response, usize::MAX).await.is_empty());
         headers.insert(header::IF_NONE_MATCH, "malformed".parse().unwrap());
         assert_eq!(
-            view(state.clone(), snapshot, headers)
-                .await
-                .unwrap_err()
-                .problem
-                .status,
+            problem_status(view(state.clone(), snapshot, headers).await),
             400
         );
         drop(state.artifact_response_budget.reserve(bytes).unwrap());
@@ -2379,14 +2348,9 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
         .unwrap_err();
         assert_eq!(missing.problem.status, 404);
         drop(state.artifact_response_budget.reserve(bytes).unwrap());
-        Arc::get_mut(&mut state).unwrap().artifact_response_budget =
-            ArtifactResponseBudget::new(Some(bytes - 1)).unwrap();
+        set_budget(&mut state, bytes - 1);
         assert_eq!(
-            view(state.clone(), snapshot, HeaderMap::new())
-                .await
-                .unwrap_err()
-                .problem
-                .status,
+            problem_status(view(state.clone(), snapshot, HeaderMap::new()).await),
             413
         );
         drop(state.artifact_response_budget.reserve(bytes - 1).unwrap());
@@ -2429,10 +2393,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         (normalized.len() - 1, false),
         (raw.len() - 1, false),
     ] {
-        let limited = make_state(service::ArtifactZipLimits {
-            max_bytes: Some(limit as u64),
-            max_entries: None,
-        });
+        let limited = make_state(limits(Some(limit as u64), None));
         let result = get_artifacts(&limited, &run_id).await;
         assert_eq!(result.is_ok(), succeeds, "list cap {limit}");
         if let Err(error) = result {
@@ -2440,27 +2401,18 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         }
     }
     std::fs::write(run_dir.join("meta/outputs.json"), &normalized).unwrap();
-    let raw_exact = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(normalized.len() as u64),
-        max_entries: None,
-    });
+    let raw_exact = make_state(limits(Some(normalized.len() as u64), None));
     assert_eq!(
         get_artifacts(&raw_exact, &run_id).await.unwrap().status(),
         StatusCode::OK
     );
     std::fs::write(run_dir.join("meta/outputs.json"), &raw).unwrap();
-    let entry_limited = make_state(service::ArtifactZipLimits {
-        max_bytes: None,
-        max_entries: Some(0),
-    });
+    let entry_limited = make_state(limits(None, Some(0)));
     let entry_err = get_artifacts(&entry_limited, &run_id)
         .await
         .expect_err("zero entry cap must refuse the list");
     assert_eq!(entry_err.problem.status, 422);
-    let byte_limited = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(1024),
-        max_entries: None,
-    });
+    let byte_limited = make_state(limits(Some(1024), None));
     let strong = format!("\"{digest}\"");
     let mut precond = header_map(header::IF_NONE_MATCH, &strong);
     precond.insert(header::RANGE, "bytes=0-99".parse().expect("range"));
@@ -2483,10 +2435,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     .await
     .expect_err("actual full size must be checked before 304");
     assert_eq!(actual_err.problem.status, 413);
-    let mismatch_conditional = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(4096),
-        max_entries: None,
-    });
+    let mismatch_conditional = make_state(limits(Some(4096), None));
     let mismatch_error = get_artifact(
         &mismatch_conditional,
         &run_id,
@@ -2497,10 +2446,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     .expect_err("a matching tag cannot mask a manifest/file size mismatch");
     assert_eq!(mismatch_error.problem.status, 500);
     std::fs::write(run_dir.join("meta/outputs.json"), raw).unwrap();
-    let larger = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(4096),
-        max_entries: Some(10),
-    });
+    let larger = make_state(limits(Some(4096), Some(10)));
     let ok_single = get_artifact(&larger, &run_id, "large.bin", HeaderMap::new())
         .await
         .expect("explicit larger override must admit the file");
@@ -2529,9 +2475,49 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
             "If-Range {if_range}"
         );
     }
-    for (case, range, expected_body) in [
-        ("single range", "bytes=0-1", &payload[..2]),
-        ("mixed-case bytes unit", "Bytes=0-1", &payload[..2]),
+    let (ok, partial, unsatisfiable) = (
+        StatusCode::OK,
+        StatusCode::PARTIAL_CONTENT,
+        StatusCode::RANGE_NOT_SATISFIABLE,
+    );
+    // A satisfiable single range is 206 with its Content-Range, an
+    // unsatisfiable one is 416, and anything not parsed as one range
+    // (unknown unit, multipart) falls back to the full representation.
+    for (range, status, content_range, expected_body) in [
+        (
+            "bytes=0-1",
+            partial,
+            Some("bytes 0-1/2048"),
+            Some(&payload[..2]),
+        ),
+        (
+            "Bytes=0-1",
+            partial,
+            Some("bytes 0-1/2048"),
+            Some(&payload[..2]),
+        ),
+        (
+            "bytes=0-18446744073709551616",
+            partial,
+            Some("bytes 0-2047/2048"),
+            Some(payload.as_slice()),
+        ),
+        (
+            "bytes=-18446744073709551616",
+            partial,
+            Some("bytes 0-2047/2048"),
+            Some(payload.as_slice()),
+        ),
+        (
+            "bytes=18446744073709551616-",
+            unsatisfiable,
+            Some("bytes */2048"),
+            None,
+        ),
+        ("bytes=+0-+1", unsatisfiable, Some("bytes */2048"), None),
+        ("bytes=0-+1", unsatisfiable, Some("bytes */2048"), None),
+        ("items=0-1", ok, None, Some(payload.as_slice())),
+        ("bytes=0-1,2-3", ok, None, Some(payload.as_slice())),
     ] {
         let response = get_artifact(
             &larger,
@@ -2540,78 +2526,18 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
             header_map(header::RANGE, range),
         )
         .await
-        .expect("in-limit range must remain available");
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{case}");
-        assert_eq!(
-            response.headers().get(header::CONTENT_RANGE).unwrap(),
-            "bytes 0-1/2048",
-            "{case}"
-        );
-        assert_eq!(body_bytes(response, 16).await, expected_body, "{case}");
-    }
-    for range_value in [
-        "bytes=0-18446744073709551616",
-        "bytes=-18446744073709551616",
-    ] {
-        let response = get_artifact(
-            &larger,
-            &run_id,
-            "large.bin",
-            header_map(header::RANGE, range_value),
-        )
-        .await
-        .expect("oversized end and suffix decimals still describe satisfiable ranges");
-        assert_eq!(
-            response.status(),
-            StatusCode::PARTIAL_CONTENT,
-            "{range_value}"
-        );
-        assert_eq!(
-            response.headers().get(header::CONTENT_RANGE).unwrap(),
-            "bytes 0-2047/2048",
-            "{range_value}"
-        );
-        assert_eq!(
-            body_bytes(response, 4096).await,
-            payload.as_slice(),
-            "{range_value}"
-        );
-    }
-    for unsatisfiable in ["bytes=18446744073709551616-", "bytes=+0-+1", "bytes=0-+1"] {
-        let response = get_artifact(
-            &larger,
-            &run_id,
-            "large.bin",
-            header_map(header::RANGE, unsatisfiable),
-        )
-        .await
-        .expect("oversized start and signed numerals should be unsatisfiable");
-        assert_eq!(
-            response.status(),
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            "{unsatisfiable}"
-        );
-        assert_eq!(
-            response.headers().get(header::CONTENT_RANGE).unwrap(),
-            "bytes */2048",
-            "{unsatisfiable}"
-        );
-    }
-    for unsupported in ["items=0-1", "bytes=0-1,2-3"] {
-        let full = get_artifact(
-            &larger,
-            &run_id,
-            "large.bin",
-            header_map(header::RANGE, unsupported),
-        )
-        .await
-        .expect("unknown units and multipart ranges fall back to full response");
-        assert_eq!(full.status(), StatusCode::OK, "{unsupported}");
-        assert_eq!(
-            body_bytes(full, 4096).await,
-            payload.as_slice(),
-            "{unsupported}"
-        );
+        .expect("range request should respond");
+        assert_eq!(response.status(), status, "{range}");
+        if let Some(content_range) = content_range {
+            assert_eq!(
+                response.headers().get(header::CONTENT_RANGE).unwrap(),
+                content_range,
+                "{range}"
+            );
+        }
+        if let Some(expected_body) = expected_body {
+            assert_eq!(body_bytes(response, 4096).await, expected_body, "{range}");
+        }
     }
     let mut repeated_ranges = header_map(header::RANGE, "bytes=0-0");
     repeated_ranges.append(header::RANGE, "bytes=1-1".parse().unwrap());
@@ -2648,17 +2574,10 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     .unwrap();
     let condition = header_map(header::IF_NONE_MATCH, &strong);
     assert_eq!(
-        get_artifact(&ok_state, &run_id, "large.bin", condition.clone())
-            .await
-            .unwrap_err()
-            .problem
-            .status,
+        problem_status(get_artifact(&ok_state, &run_id, "large.bin", condition.clone()).await),
         413
     );
-    let overridden = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(16 * 1024 * 1024 + 1),
-        max_entries: Some(1001),
-    });
+    let overridden = make_state(limits(Some(16 * 1024 * 1024 + 1), Some(1001)));
     assert_eq!(
         get_artifact(&overridden, &run_id, "large.bin", condition)
             .await
@@ -2692,14 +2611,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         serde_json::to_vec(&serde_json::json!({"artifacts": many_artifacts})).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        get_artifacts(&ok_state, &run_id)
-            .await
-            .unwrap_err()
-            .problem
-            .status,
-        422
-    );
+    assert_eq!(problem_status(get_artifacts(&ok_state, &run_id).await), 422);
     assert_eq!(
         get_artifacts(&overridden, &run_id).await.unwrap().status(),
         StatusCode::OK
@@ -2725,10 +2637,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         .await
         .expect("conditional snapshot should respond");
     assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
-    let exact_state = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(body.len() as u64),
-        max_entries: None,
-    });
+    let exact_state = make_state(limits(Some(body.len() as u64), None));
     let exact = get_snapshot(&exact_state, &run_id, HeaderMap::new())
         .await
         .expect("exact body limit must pass");
@@ -2737,10 +2646,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         .await
         .expect("exact conditional must be 304");
     assert_eq!(not_modified_exact.status(), StatusCode::NOT_MODIFIED);
-    let over_state = make_state(service::ArtifactZipLimits {
-        max_bytes: Some((body.len() - 1) as u64),
-        max_entries: None,
-    });
+    let over_state = make_state(limits(Some((body.len() - 1) as u64), None));
     let over_err = get_snapshot(&over_state, &run_id, HeaderMap::new())
         .await
         .expect_err("over-limit snapshot body must fail");
@@ -2749,10 +2655,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         .await
         .expect_err("over-limit must reject before 304");
     assert_eq!(over_conditional_err.problem.status, 413);
-    let entry_state = make_state(service::ArtifactZipLimits {
-        max_bytes: None,
-        max_entries: Some(0),
-    });
+    let entry_state = make_state(limits(None, Some(0)));
     let entry_err = get_snapshot(&entry_state, &run_id, HeaderMap::new())
         .await
         .expect_err("entry overflow must fail");
@@ -2769,21 +2672,14 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         )
         .expect("mode");
     }
-    let digest = sha256_hex(&big);
     let mut manifest: model::OutputManifest = serde_json::from_slice(
         &std::fs::read(service::run_meta_dir(&run_dir).join("outputs.json")).expect("manifest"),
     )
     .expect("manifest json");
-    manifest.artifacts.push(model::OutputArtifact {
-        path: "big.bin".into(),
-        sha256: digest,
-        bytes: big.len() as u64,
-        label: "Big".into(),
-        required: true,
-        mime: None,
-        description: String::new(),
-        preview: Default::default(),
-    });
+    let mut artifact = artifact_for(&big);
+    artifact.path = "big.bin".into();
+    artifact.label = "Big".into();
+    manifest.artifacts.push(artifact);
     std::fs::write(
         service::run_meta_dir(&run_dir).join("outputs.json"),
         serde_json::to_vec(&manifest).expect("manifest write"),
@@ -2795,18 +2691,12 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         .await
         .expect_err("default 16MiB must reject >16MiB bundle");
     assert_eq!(default_err.problem.status, 413);
-    let entry_state = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(32 * 1024 * 1024),
-        max_entries: Some(0),
-    });
+    let entry_state = make_state(limits(Some(32 * 1024 * 1024), Some(0)));
     let entry_err = read_run_bundle(State(entry_state), Path(run_id.clone()))
         .await
         .expect_err("entry admission must reject before headers");
     assert_eq!(entry_err.problem.status, 422);
-    let override_state = make_state(service::ArtifactZipLimits {
-        max_bytes: Some(32 * 1024 * 1024),
-        max_entries: Some(2000),
-    });
+    let override_state = make_state(limits(Some(32 * 1024 * 1024), Some(2000)));
     let ok = read_run_bundle(State(override_state), Path(run_id.clone()))
         .await
         .expect("32MiB override must pass");
@@ -2825,70 +2715,14 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     )
     .expect("CLI unbounded must stream");
     assert!(!cli_buf.is_empty(), "CLI body must drain");
-    let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
-async fn dedicated_zip_stream_overrun_is_a_body_error_not_truncation() {
-    let runs = fresh_runs("dedicated-zip-stream");
-    let service = detail_service(&runs);
-    let run_id = "zip-stream-run".to_string();
-    let run_dir = runs.join(&run_id);
-    write_started_journal(&runs, &run_id);
-    std::fs::create_dir_all(run_dir.join("workspace")).expect("workspace");
-    let mut payload = vec![0u8; 4096];
-    let mut st: u32 = 0x9e3779b9;
-    for b in payload.iter_mut() {
-        st = st.wrapping_mul(1103515245).wrapping_add(12345);
-        *b = (st >> 16) as u8;
-    }
-    std::fs::write(run_dir.join("workspace/a.bin"), &payload).expect("artifact");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(
-            run_dir.join("workspace/a.bin"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .expect("mode");
-    }
-    let digest = sha256_hex(&payload);
-    let manifest = serde_json::json!({
-        "artifacts": [{ "path": "a.bin", "sha256": digest, "bytes": 4096, "label": "A", "required": true }]
-    });
-    std::fs::write(
-        run_dir.join("meta/outputs.json"),
-        serde_json::to_vec(&manifest).expect("manifest"),
-    )
-    .expect("manifest write");
+    // A zip stream that crosses its dedicated cap after headers is a body
+    // error, never a truncated 200.
     let mut probe = std::io::Cursor::new(Vec::new());
-    service::write_artifacts_zip_stream_with_limits(
-        &run_dir,
-        &mut probe,
-        &service::ArtifactZipLimits {
-            max_bytes: None,
-            max_entries: None,
-        },
-    )
-    .expect("full zip must succeed to size the overrun cap");
-    let full_bytes = service::read_artifacts_zip_with_limits(
-        &run_dir,
-        &service::ArtifactZipLimits {
-            max_bytes: None,
-            max_entries: None,
-        },
-    )
-    .expect("full bytes");
-    let capped = (full_bytes.len() - 1) as u64;
-    let state = Arc::new(detail_state(
-        service.clone(),
-        runs.clone(),
-        service::ArtifactZipLimits {
-            max_bytes: Some(capped),
-            max_entries: None,
-        },
-        Default::default(),
-    ));
+    service::write_artifacts_zip_stream_with_limits(&run_dir, &mut probe, &limits(None, None))
+        .expect("full zip must succeed to size the overrun cap");
+    let full_bytes =
+        service::read_artifacts_zip_with_limits(&run_dir, &limits(None, None)).expect("full bytes");
+    let state = make_state(limits(Some((full_bytes.len() - 1) as u64), None));
     let response = get_zip(&state, &run_id)
         .await
         .expect("zip handler sends headers before the stream fails");
