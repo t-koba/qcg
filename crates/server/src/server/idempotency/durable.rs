@@ -247,8 +247,11 @@ pub(crate) fn now_unix() -> Result<u64, std::time::SystemTimeError> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
 }
+fn clock_error(path: &camino::Utf8Path) -> StoreError {
+    StoreError::invalid("read_clock", path, "before_unix_epoch")
+}
 fn store_time(path: &camino::Utf8Path) -> Result<u64, StoreError> {
-    now_unix().map_err(|_| StoreError::invalid("read_clock", path, "before_unix_epoch"))
+    now_unix().map_err(|_| clock_error(path))
 }
 /// Read-only: absent/expired is None, but corruption and I/O failures are
 /// errors, never permission to execute twice. Mutation requires the lock.
@@ -268,17 +271,8 @@ fn load_durable_ready_at(
     let Some(record) = read_ready(runs_dir, key)? else {
         return Ok(None);
     };
-    Ok((!record.expired_at(
-        now().map_err(|_| {
-            StoreError::invalid(
-                "read_clock",
-                &idempotency_path(runs_dir, key),
-                "before_unix_epoch",
-            )
-        })?,
-        ttl,
-    ))
-    .then_some(record))
+    let now = now().map_err(|_| clock_error(&idempotency_path(runs_dir, key)))?;
+    Ok((!record.expired_at(now, ttl)).then_some(record))
 }
 pub(super) fn read_ready(
     runs_dir: &Utf8PathBuf,
@@ -305,7 +299,8 @@ fn validate_bound_pair(
     pending: Option<&[u8]>,
 ) -> Result<(), StoreError> {
     if let Some(bytes) = pending {
-        let invalid = |e| StoreError::json("parse_pending", &pending_path(runs_dir, &ready.key), e);
+        let path = pending_path(runs_dir, &ready.key);
+        let invalid = |e| StoreError::json("parse_pending", &path, e);
         let pending = match serde_json::from_slice::<DurablePendingRecord>(bytes) {
             Ok(record) => Some(record),
             Err(error) if ready.binding.is_some() => return Err(invalid(error)),
@@ -330,7 +325,7 @@ fn validate_bound_pair(
         {
             return Err(StoreError::invalid(
                 "validate_bound_pair",
-                &pending_path(runs_dir, &ready.key),
+                &path,
                 "binding_identity_mismatch",
             ));
         }
@@ -392,6 +387,17 @@ pub(crate) enum WaitOutcome {
         adopted_run_id: Option<String>,
     },
 }
+/// A Ready for another request is a conflict; a matching one ends the wait.
+fn committed_ready(
+    record: DurableIdempotencyRecord,
+    digest: &str,
+    binding: Option<&ForkPlanBinding>,
+) -> Result<WaitOutcome, ApiHttpError> {
+    if !record.is_committed_for(digest, binding) {
+        return Err(idempotency_conflict());
+    }
+    Ok(WaitOutcome::Ready(record))
+}
 pub(crate) async fn wait_for_peer_bound(
     runs_dir: &Utf8PathBuf,
     key: &str,
@@ -417,10 +423,7 @@ pub(crate) async fn wait_for_peer_bound(
             .map_err(StoreError::record_http)?
         };
         if let Some(record) = ready {
-            if !record.is_committed_for(digest, binding) {
-                return Err(idempotency_conflict());
-            }
-            return Ok(WaitOutcome::Ready(record));
+            return committed_ready(record, digest, binding);
         }
         let retry = match pending {
             PendingRead::Present { record, expired } => {
@@ -443,10 +446,7 @@ pub(crate) async fn wait_for_peer_bound(
             if let Some(record) =
                 super::load_durable_ready_async(runs_dir.clone(), key.into(), ttl).await?
             {
-                if !record.is_committed_for(digest, binding) {
-                    return Err(idempotency_conflict());
-                }
-                return Ok(WaitOutcome::Ready(record));
+                return committed_ready(record, digest, binding);
             }
             return retry.ok_or_else(|| {
                 ApiHttpError::service_unavailable(
@@ -481,6 +481,76 @@ impl From<StoreError> for StoreReadyError {
     }
 }
 
+/// Stage Ready bytes under a fresh temp name, publish atomically and sync the
+/// directory. Collisions retry boundedly; a temp is never overwritten.
+fn publish_ready(
+    runs_dir: &Utf8PathBuf,
+    path: &Utf8Path,
+    bytes: &[u8],
+    binding: Option<&ForkPlanBinding>,
+) -> Result<(), StoreReadyError> {
+    let temp_dir = expiry::temp_dir(runs_dir)?;
+    let mut attempts = 0;
+    let (tmp, stage) = loop {
+        attempts += 1;
+        let tmp = temp_dir.join(
+            path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()))
+                .file_name()
+                .unwrap(),
+        );
+        match create_stage(&tmp) {
+            Ok(file) => {
+                let stage = write_stage(file, &tmp, bytes)?;
+                break (tmp, stage);
+            }
+            Err(error) if attempts < 3 && error.kind() == io::ErrorKind::AlreadyExists => {
+                tracing::warn!(
+                    diagnostic_code = "idempotency_ready_staging_collision",
+                    operation = "stage_ready", file = tmp.file_name(),
+                    cause = %io_cause(&error),
+                    "ready staging collision; retrying with a fresh id"
+                );
+            }
+            Err(error) => return Err(StoreError::io("stage_ready", &tmp, error).into()),
+        }
+    };
+    publish_stage(stage, &tmp, path, "rename")?;
+    // Q2 remains warn-only for ordinary claims; a bound claim stays unresolved
+    // until directory sync succeeds, so Pending must remain on this failure.
+    if let Err(error) = ready_sync(runs_dir) {
+        if binding.is_some() {
+            return Err(error.into());
+        }
+        tracing::warn!(
+            diagnostic_code = "idempotency_ready_directory_sync_failed",
+            operation = "sync_directory", path = "idempotency", file = path.file_name(),
+            cause = %error,
+            "idempotency ready directory sync failed; file sync already durable"
+        );
+    }
+    Ok(())
+}
+/// Ready is committed: an incomplete retirement is retried by exact expiry, so
+/// only a bound claim turns it into an error.
+fn retire_committed(
+    runs_dir: &Utf8PathBuf,
+    ready: &DurableIdempotencyRecord,
+    owner: &str,
+    binding: Option<&ForkPlanBinding>,
+) -> Result<(), StoreError> {
+    if let Err(error) = retire_ready_pending(runs_dir, ready, Some(owner)) {
+        if binding.is_some() {
+            return Err(error);
+        }
+        tracing::warn!(
+            diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
+            operation = error.operation, file = pending_file(&ready.key),
+            generation = ready.generation, cause = %error,
+            "Ready committed; pending retirement incomplete"
+        );
+    }
+    Ok(())
+}
 #[allow(clippy::too_many_arguments)] // Exact protocol identity plus boot-frozen timing policy.
 pub(crate) fn store_ready_bound(
     gate: &ExecutionGate,
@@ -531,22 +601,9 @@ pub(crate) fn store_ready_bound(
         PendingRead::Unusable(error) => return Err(error.into()),
         PendingRead::Absent => return existing.ok_or_else(|| refused("claim_absent").into()),
     }
-    let retire = |ready: &DurableIdempotencyRecord| -> Result<(), StoreError> {
-        if let Err(error) = retire_ready_pending(runs_dir, ready, Some(owner)) {
-            if binding.is_some() {
-                return Err(error);
-            }
-            tracing::warn!(
-                diagnostic_code = "idempotency_ready_pending_retirement_incomplete",
-                operation = error.operation, file = pending_file(key), generation, cause = %error,
-                "Ready committed; pending retirement incomplete"
-            );
-        }
-        Ok(())
-    };
     if let Some(existing) = existing {
         if existing.run_id == run_id && existing.generation == generation {
-            retire(&existing)?;
+            retire_committed(runs_dir, &existing, owner, binding)?;
         }
         return Ok(existing);
     }
@@ -561,48 +618,8 @@ pub(crate) fn store_ready_bound(
     };
     let bytes = encode_json(&record, &path, "serialize_ready")?;
     expiry::register(runs_dir, &bytes)?;
-    // Retry unique staging collisions boundedly; never overwrite a temp.
-    let mut attempts = 0;
-    let (tmp, stage) = loop {
-        attempts += 1;
-        let tmp = expiry::temp_dir(runs_dir)?.join(
-            path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()))
-                .file_name()
-                .unwrap(),
-        );
-        match create_stage(&tmp) {
-            Ok(file) => {
-                let stage = write_stage(file, &tmp, &bytes)?;
-                break (tmp, stage);
-            }
-            Err(error) if attempts < 3 && error.kind() == io::ErrorKind::AlreadyExists => {
-                tracing::warn!(
-                    diagnostic_code = "idempotency_ready_staging_collision",
-                    operation = "stage_ready", file = tmp.file_name(),
-                    cause = %io_cause(&error),
-                    "ready staging collision; retrying with a fresh id"
-                );
-            }
-            Err(error) => return Err(StoreError::io("stage_ready", &tmp, error).into()),
-        }
-    };
-    publish_stage(stage, &tmp, &path, "rename")?;
-    // Q2 remains warn-only for ordinary claims; a bound claim stays unresolved
-    // until directory sync succeeds, so Pending must remain on this failure.
-    if let Err(error) = ready_sync(runs_dir) {
-        if binding.is_some() {
-            return Err(error.into());
-        }
-        tracing::warn!(
-            diagnostic_code = "idempotency_ready_directory_sync_failed",
-            operation = "sync_directory", path = "idempotency", file = path.file_name(),
-            cause = %error,
-            "idempotency ready directory sync failed; file sync already durable"
-        );
-    }
-    // Ready is committed: retirement failure must not turn success into a
-    // retryable mutation. Exact Ready expiry can retry leftover retirement.
-    retire(&record)?;
+    publish_ready(runs_dir, &path, &bytes, binding)?;
+    retire_committed(runs_dir, &record, owner, binding)?;
     Ok(record)
 }
 /// Best-effort reverse association beside the journal, used only without
@@ -628,13 +645,11 @@ pub(crate) fn write_orphan_bound(
     run_id: &str,
     binding: Option<&ForkPlanBinding>,
 ) -> Result<(), StoreError> {
+    // The id is a path component under the runs directory; the idempotency
+    // directory itself is reserved for key evidence.
     if run_id.is_empty()
-        || run_id.contains('/')
-        || run_id.contains('\\')
-        || run_id.contains('\0')
-        || run_id == "."
-        || run_id == ".."
-        || run_id == "idempotency"
+        || matches!(run_id, "." | ".." | "idempotency")
+        || run_id.contains(['/', '\\', '\0'])
     {
         return Err(StoreError::invalid(
             "write_orphan",
@@ -705,7 +720,7 @@ pub(crate) fn find_orphan_bound(
         }
         let file_type = entry
             .file_type()
-            .map_err(|e| StoreError::io("file_type", &runs_dir.join(&file_name), e))?;
+            .at("file_type", &runs_dir.join(&file_name))?;
         if !file_type.is_dir() {
             continue;
         }
@@ -776,9 +791,8 @@ pub(crate) fn find_orphan_bound(
         // for the same key with different runs or different digests are
         // damage, never readdir-order dependent (E02).
         if let Some(existing) = &found {
-            let (existing_run, existing_digest) = (&existing.run_id, &existing.digest);
-            if existing_run != &record.run_id
-                || existing_digest != &record.digest
+            if existing.run_id != record.run_id
+                || existing.digest != record.digest
                 || existing.binding != record.binding
             {
                 return Err(StoreError::invalid(
