@@ -524,13 +524,12 @@ impl McpRuntime {
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(tokio::time::Instant::now(), seconds);
         // Share one budget across the gate, credential loading, and OAuth setup.
-        let operation = self.prepare_oauth_authorization_inner(profile, redirect_uri);
-        tokio::pin!(operation);
-        tokio::select! {
-            biased;
-            _ = wait_for_deadline(deadline) => Err(McpError::TimedOut { seconds }),
-            result = &mut operation => result,
-        }
+        deadline_bounded(
+            deadline,
+            seconds,
+            self.prepare_oauth_authorization_inner(profile, redirect_uri),
+        )
+        .await
     }
 
     #[cfg(feature = "mcp-oauth")]
@@ -675,14 +674,11 @@ impl McpRuntime {
         let seconds = profile.spec.timeout_seconds;
         let deadline = deadline_after(start, seconds);
         let lifecycle_gate = self.lifecycle_gate(&server_id)?;
-        let (lifecycle, mut pending) = tokio::select! {
-            biased;
-            _ = wait_for_deadline(deadline) => return Err(McpError::TimedOut { seconds }),
-            guards = async {
-                let lifecycle = lifecycle_gate.lock_owned().await;
-                (lifecycle, self.inner.pending.lock().await)
-            } => guards,
-        };
+        let (lifecycle, mut pending) = deadline_bounded(deadline, seconds, async {
+            let lifecycle = lifecycle_gate.lock_owned().await;
+            Ok((lifecycle, self.inner.pending.lock().await))
+        })
+        .await?;
         if deadline_elapsed(deadline) {
             return Err(McpError::TimedOut { seconds });
         }
@@ -739,15 +735,14 @@ impl McpRuntime {
                 );
             }
         });
-        let result = tokio::select! {
-            biased;
-            _ = wait_for_deadline(deadline) => return Err(McpError::TimedOut { seconds }),
-            result = result => result.unwrap_or_else(|_| {
+        let result = deadline_bounded(deadline, seconds, async {
+            result.await.unwrap_or_else(|_| {
                 Err(McpError::Authorization(
                     "MCP OAuth callback task stopped unexpectedly".into(),
                 ))
-            }),
-        };
+            })
+        })
+        .await;
         if deadline_elapsed(deadline) {
             return Err(McpError::TimedOut { seconds });
         }
@@ -786,13 +781,12 @@ impl McpRuntime {
         }
         let runtime = self.clone();
         let server_id = profile.id().to_string();
-        let task_deadline = deadline;
         let (completion, result) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             // A keyring delete may outlive this request. Keep the lifecycle gate
             // until it and the corresponding in-memory cleanup have completed.
             let _lifecycle = lifecycle;
-            if deadline_elapsed(task_deadline) {
+            if deadline_elapsed(deadline) {
                 let _ = completion.send(Err(McpError::TimedOut { seconds }));
                 return;
             }
@@ -817,15 +811,14 @@ impl McpRuntime {
                 );
             }
         });
-        tokio::select! {
-            biased;
-            _ = wait_for_deadline(deadline) => Err(McpError::TimedOut { seconds }),
-            result = result => result.unwrap_or_else(|_| {
+        deadline_bounded(deadline, seconds, async {
+            result.await.unwrap_or_else(|_| {
                 Err(McpError::Authorization(
                     "MCP OAuth credential clear task stopped unexpectedly".into(),
                 ))
-            }),
-        }
+            })
+        })
+        .await
     }
 
     #[cfg(not(feature = "mcp-oauth"))]
@@ -1264,7 +1257,7 @@ impl McpRuntime {
                 profile.id()
             ))
         })?;
-        let command = match permission.isolation {
+        let (mut command, container_cleanup) = match permission.isolation {
             McpCommandIsolation::TrustedHost => (command_for(bin, args), None),
             McpCommandIsolation::Container => {
                 let backend = permission
@@ -1294,9 +1287,7 @@ impl McpRuntime {
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
                 server_env.extend(resolve_env_from(&profile.spec.env_from)?);
-                let workload: Vec<String> = std::iter::once(bin.to_string())
-                    .chain(args.iter().cloned())
-                    .collect();
+                let workload = profile.spec.command.clone();
                 let mount = container::Mount {
                     host: &access.workspace,
                     guest: "/work",
@@ -1361,7 +1352,6 @@ impl McpRuntime {
                 (command_for(bin, args), Some(session))
             }
         };
-        let (mut command, container_cleanup) = command;
         // Docker-family `-e NAME` passthrough reads values from the client
         // environment; managed families carry values in spawn argv instead,
         // so profile secrets never touch the client environment there.
@@ -1443,6 +1433,20 @@ where
             Err(McpError::TimedOut { seconds })
         }
         result = &mut connection => result,
+    }
+}
+
+// Bound one operation by the profile deadline, preferring the deadline over
+// an operation that becomes ready at the same moment.
+async fn deadline_bounded<T>(
+    deadline: Option<tokio::time::Instant>,
+    seconds: u64,
+    operation: impl std::future::Future<Output = Result<T, McpError>>,
+) -> Result<T, McpError> {
+    tokio::select! {
+        biased;
+        _ = wait_for_deadline(deadline) => Err(McpError::TimedOut { seconds }),
+        result = operation => result,
     }
 }
 
