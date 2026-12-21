@@ -34,6 +34,12 @@ const READ_CONCURRENCY: usize = 8;
 pub(crate) type RunFacts = BTreeMap<String, (String, String, Option<Revision>)>;
 type RunKey = (String, String);
 
+/// The journal path of a run directory: the run-meta layout has one
+/// expression shared by every reader and writer here.
+fn journal_path(run_dir: &Utf8Path) -> Utf8PathBuf {
+    run_meta_dir(run_dir).join("journal.jsonl")
+}
+
 /// Best-effort revision stamp of the journal at `path`, using the same
 /// file-identity mechanism as the read cache (length, modification time,
 /// and file identity) so a same-length/same-mtime atomic replacement is
@@ -262,10 +268,16 @@ impl Cache {
         self.index_bytes.saturating_add(self.gen_index_bytes)
     }
 
+    /// A membership transition bumps the revision so an in-flight scan
+    /// cannot splice batches from before and after it.
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Drop every cached index fact and invalidate in-flight scans.
     fn invalidate(&mut self) {
         self.clear_index();
-        self.revision = self.revision.wrapping_add(1);
+        self.bump_revision();
     }
 
     /// Whether charging `bytes` more would exceed the byte budget shared by
@@ -305,8 +317,39 @@ impl Cache {
         })
     }
 
+    /// Take the next ordered page as `(key, generator)` pairs.
+    fn take_candidates(
+        order: &BTreeSet<RunKey>,
+        facts: &RunFacts,
+        cursor: Option<&RunKey>,
+        descending: bool,
+        count: usize,
+    ) -> Vec<(RunKey, String)> {
+        Self::ordered_keys(order, cursor, descending)
+            .take(count)
+            .map(|key| (key.clone(), facts[&key.1].1.clone()))
+            .collect()
+    }
+
     fn has_complete(&self, scope: IndexScope) -> bool {
         self.complete == Some(scope) && self.writers == 0
+    }
+
+    /// Admit a membership writer: completeness checks must observe it and
+    /// any scan that overlapped it must revalidate.
+    fn begin_membership_write(&mut self) {
+        self.writers += 1;
+        self.bump_revision();
+    }
+
+    /// End a membership writer. One that admitted no fact leaves no complete
+    /// index behind; every end bumps the revision.
+    fn end_membership_write(&mut self, admitted: bool) {
+        self.writers -= 1;
+        if !admitted {
+            self.complete = None;
+        }
+        self.bump_revision();
     }
 
     fn index_is_current(&self, scope: IndexScope, revision: u64) -> bool {
@@ -319,6 +362,30 @@ impl Cache {
         self.bytes -= entry.bytes;
         self.full_count -= usize::from(matches!(entry.view, CachedView::Full(_)));
         Some(entry)
+    }
+
+    /// Replace a full view with its list form, re-charging the entry and
+    /// decrementing the full-view count. Recency is refreshed by [`Self::touch`].
+    fn replace_with_list(&mut self, path: &Utf8Path, item: api::RunListItem) {
+        let bytes = Entry::charge(path, list_payload(&item));
+        let entry = self.views.get_mut(path).expect("replaced entry exists");
+        self.bytes = self.bytes - entry.bytes + bytes;
+        self.full_count -= 1;
+        entry.bytes = bytes;
+        entry.prefix_digest = None;
+        entry.view = CachedView::List(item);
+    }
+
+    /// Mark `path` most recently used and return its view.
+    fn touch(&mut self, path: &Utf8Path) -> CachedView {
+        let entry = self.views.get_mut(path).expect("touched entry exists");
+        let old = entry.used;
+        let used = Instant::now();
+        entry.used = used;
+        let view = entry.view.clone();
+        self.recency.remove(&(old, path.to_owned()));
+        self.recency.insert((used, path.to_owned()), ());
+        view
     }
 }
 #[derive(Debug)]
@@ -459,10 +526,7 @@ impl ReadStore {
     ) -> bool {
         let stale = snapshot.iter().any(|(name, (_, _, stamp))| match stamp {
             None => true,
-            Some(old) => {
-                journal_stamp(&run_meta_dir(&runs_dir.join(name)).join("journal.jsonl")).as_ref()
-                    != Some(old)
-            }
+            Some(old) => journal_stamp(&journal_path(&runs_dir.join(name))).as_ref() != Some(old),
         });
         let mut cache = self.lock();
         if cache.complete.is_none() {
@@ -515,9 +579,7 @@ impl ReadStore {
         cache.disabled = true;
     }
     pub fn membership_write(self: &Arc<Self>) -> MembershipWrite {
-        let mut cache = self.lock();
-        cache.writers += 1;
-        cache.revision = cache.revision.wrapping_add(1);
+        self.lock().begin_membership_write();
         MembershipWrite(self.clone(), false)
     }
     #[cfg(test)]
@@ -594,11 +656,13 @@ impl ReadStore {
                     // would miss a journal replaced at the same run ID.
                     return None;
                 };
-                let candidates: Vec<_> =
-                    Cache::ordered_keys(order, cursor.as_ref(), page.descending)
-                        .take(count)
-                        .map(|key| (key.clone(), want.clone()))
-                        .collect();
+                let candidates = Cache::take_candidates(
+                    order,
+                    &cache.facts,
+                    cursor.as_ref(),
+                    page.descending,
+                    count,
+                );
                 return self.finish_candidates(cursor, candidates, count);
             }
             // The secondary order was dropped to keep the complete global
@@ -624,14 +688,13 @@ impl ReadStore {
             *cursor = next;
             return Some(candidates);
         }
-        let candidates: Vec<_> =
-            Cache::ordered_keys(&cache.order, cursor.as_ref(), page.descending)
-                .take(count)
-                .map(|key| {
-                    let generator = &cache.facts[&key.1].1;
-                    (key.clone(), generator.clone())
-                })
-                .collect();
+        let candidates = Cache::take_candidates(
+            &cache.order,
+            &cache.facts,
+            cursor.as_ref(),
+            page.descending,
+            count,
+        );
         self.finish_candidates(cursor, candidates, count)
     }
 
@@ -731,7 +794,7 @@ impl ReadStore {
             return;
         }
         // An in-flight scan must not splice batches from before and after a rebuild.
-        cache.revision = cache.revision.wrapping_add(1);
+        cache.bump_revision();
         cache.clear_index();
         if !cache.disabled && matches!(complete, Some(IndexScope::Shared { .. })) {
             cache.order_by_generator = Some(BTreeMap::new());
@@ -746,8 +809,7 @@ impl ReadStore {
         }
     }
     pub fn forget_view(&self, directory: &Utf8Path) {
-        self.lock()
-            .remove(&run_meta_dir(directory).join("journal.jsonl"));
+        self.lock().remove(&journal_path(directory));
     }
     // Prune only after a complete successful enumeration.
     pub fn prune(&self, root: &Utf8Path, live: &BTreeSet<&str>) {
@@ -989,7 +1051,7 @@ impl ReadStore {
         list: bool,
     ) -> Result<(CachedView, Revision), ServiceError> {
         use std::hash::{Hash, Hasher};
-        let path = run_meta_dir(directory).join("journal.jsonl");
+        let path = journal_path(directory);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         path.hash(&mut hash);
         let _flight = self.shards[hash.finish() as usize % self.shards.len()]
@@ -1003,31 +1065,18 @@ impl ReadStore {
         let identity_fp = sidecar.as_deref().map(Self::identity_fingerprint);
         let prior = {
             let mut entries = self.lock();
-            if let Some(entry) = entries.views.get(&path)
-                && revision.identity.is_some()
-                && entry.revision == revision
-                && Some(entry.identity) == identity_fp
-                && (list || matches!(entry.view, CachedView::Full(_)))
-            {
-                if list && matches!(entry.view, CachedView::Full(_)) {
-                    let old_bytes = entry.bytes;
-                    let item = entry.view.list(directory)?;
-                    let bytes = Entry::charge(&path, list_payload(&item));
-                    entries.bytes = entries.bytes - old_bytes + bytes;
-                    entries.full_count -= 1;
-                    let entry = entries.views.get_mut(&path).unwrap();
-                    entry.bytes = bytes;
-                    entry.prefix_digest = None;
-                    entry.view = CachedView::List(item);
+            let hit = entries.views.get(&path).is_some_and(|entry| {
+                revision.identity.is_some()
+                    && entry.revision == revision
+                    && Some(entry.identity) == identity_fp
+                    && (list || matches!(entry.view, CachedView::Full(_)))
+            });
+            if hit {
+                if list && matches!(entries.views[&path].view, CachedView::Full(_)) {
+                    let item = entries.views[&path].view.list(directory)?;
+                    entries.replace_with_list(&path, item);
                 }
-                let entry = entries.views.get_mut(&path).unwrap();
-                let old = entry.used;
-                let used = Instant::now();
-                entry.used = used;
-                let view = entry.view.clone();
-                entries.recency.remove(&(old, path.clone()));
-                entries.recency.insert((used, path.clone()), ());
-                return Ok((view, revision));
+                return Ok((entries.touch(&path), revision));
             }
             entries.remove(&path)
         };
@@ -1136,12 +1185,7 @@ impl MembershipWrite {
 }
 impl Drop for MembershipWrite {
     fn drop(&mut self) {
-        let mut cache = self.0.lock();
-        cache.writers -= 1;
-        if !self.1 {
-            cache.complete = None;
-        }
-        cache.revision = cache.revision.wrapping_add(1);
+        self.0.lock().end_membership_write(self.1);
     }
 }
 
@@ -1177,7 +1221,7 @@ impl LocalService {
         directory: &Utf8Path,
     ) -> Result<(RunState, engine::RunReadBounds), ServiceError> {
         self.blocking_fold(directory, |directory| {
-            let path = run_meta_dir(&directory).join("journal.jsonl");
+            let path = journal_path(&directory);
             let bounds = match ReadStore::resolve_bounds(&directory) {
                 Ok(bounds) => bounds,
                 Err(error) => {
