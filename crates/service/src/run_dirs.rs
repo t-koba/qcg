@@ -48,6 +48,11 @@ pub(crate) use tests::inject_cleanup_remove_failure;
 
 const FORK_ADMISSION_MARKER: &str = "fork-admission.pending";
 
+/// The run journal is the one fixed entry of a run's metadata directory.
+fn journal_path(metadata_dir: &Utf8Path) -> Utf8PathBuf {
+    metadata_dir.join("journal.jsonl")
+}
+
 fn fork_admission_marker(run_dir: &Utf8Path) -> Utf8PathBuf {
     run_meta_dir(run_dir).join(FORK_ADMISSION_MARKER)
 }
@@ -64,11 +69,9 @@ pub(crate) fn fork_admission_pending(run_dir: &Utf8Path) -> Result<bool, Service
     let marker = fork_admission_marker(run_dir);
     match plain_file_type(&marker)? {
         None => Ok(false),
-        Some(file_type) if file_type.is_symlink() || !file_type.is_file() => {
-            Err(ServiceError::Invalid(format!(
-                "fork admission marker `{marker}` is not a plain file"
-            )))
-        }
+        Some(file_type) if !file_type.is_file() => Err(ServiceError::Invalid(format!(
+            "fork admission marker `{marker}` is not a plain file"
+        ))),
         Some(_) => Ok(true),
     }
 }
@@ -121,8 +124,8 @@ pub(crate) fn resolve_write_bounds(
     }
     // Without an identity sidecar only an absent or empty journal may
     // derive bounds from the manifest; any other journal refuses.
-    let journal_path = metadata_dir.join("journal.jsonl");
-    if plain_metadata(&journal_path)?
+    let journal = journal_path(&metadata_dir);
+    if plain_metadata(&journal)?
         .is_some_and(|metadata| !metadata.file_type().is_file() || metadata.len() != 0)
     {
         return Err(ServiceError::Invalid(JOURNAL_IDENTITY_REFUSAL.into()));
@@ -138,7 +141,7 @@ fn journal_target(
         .file_name()
         .ok_or_else(|| ServiceError::Invalid("run directory must have a run id".into()))?
         .to_string();
-    let path = run_meta_dir(&record.run_dir).join("journal.jsonl");
+    let path = journal_path(&run_meta_dir(&record.run_dir));
     let bounds = resolve_write_bounds(
         &record.run_dir,
         &record.contract.manifest,
@@ -215,7 +218,7 @@ pub(crate) fn try_interrupt_admission(
     let run_id = run_dir
         .file_name()
         .ok_or_else(|| ServiceError::invalid("run directory has no file name"))?;
-    let journal = run_meta_dir(run_dir).join("journal.jsonl");
+    let journal = journal_path(&run_meta_dir(run_dir));
     if expected_seq.is_some() {
         // Recovery requires a durable queue and leaves a torn tail untouched
         // rather than letting the writer repair evidence from another failure.
@@ -291,9 +294,7 @@ fn plain_directory_exists(
 ) -> Result<bool, ServiceError> {
     match plain_file_type(path)? {
         None => Ok(false),
-        Some(file_type) if file_type.is_symlink() || !file_type.is_dir() => {
-            Err(ServiceError::Invalid(message()))
-        }
+        Some(file_type) if !file_type.is_dir() => Err(ServiceError::Invalid(message())),
         Some(_) => Ok(true),
     }
 }
@@ -363,8 +364,7 @@ fn reclaim_otlp_metrics_markers(run_dir: &Utf8Path) {
         .unwrap_or(Utf8Path::new("."));
     if let Err(error) = engine::metrics_index::Marker::reclaim(runs_dir, run_id) {
         let object = runs_dir.join(engine::metrics_index::DIRECTORY);
-        let error = ServiceError::Io(error);
-        let (cause, failure_kind, os_code) = error.diagnostic_fields();
+        let (cause, failure_kind, os_code) = crate::lifecycle::io_fields(&error);
         tracing::warn!(
             diagnostic_code = "otlp_metrics_marker_reclaim_failed",
             operation = "remove_metrics_markers",
@@ -411,7 +411,7 @@ pub(crate) fn prepare_api_run_directory(run_dir: &Utf8Path) -> Result<(), Servic
     OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(metadata_dir.join("journal.jsonl"))?;
+        .open(journal_path(&metadata_dir))?;
     Ok(())
 }
 
@@ -443,7 +443,7 @@ fn wipe_incomplete_run_dir(
         if Some(dir) == keep.parent() {
             // Remove the journal before a pending marker can disappear, even when a
             // contended list falls back to an unlocked census or cleanup stops early.
-            match std::fs::remove_file(dir.join("journal.jsonl")) {
+            match std::fs::remove_file(journal_path(dir)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -461,20 +461,18 @@ fn wipe_incomplete_run_dir(
             })?;
             if path == keep {
                 // Revalidate against swaps since the outer probe.
-                match plain_metadata(&path)? {
-                    Some(meta) if meta.file_type().is_symlink() => {
-                        return Err(ServiceError::Invalid(format!(
-                            "cancel control directory `{keep}` became a symlink; refusing wipe"
-                        )));
-                    }
-                    Some(_) | None => continue,
+                if plain_metadata(&path)?.is_some_and(|meta| meta.file_type().is_symlink()) {
+                    return Err(ServiceError::Invalid(format!(
+                        "cancel control directory `{keep}` became a symlink; refusing wipe"
+                    )));
                 }
+                continue;
             }
             // Vanished entries are races; other inspection failures must surface.
-            let is_real_dir = match plain_metadata(&path)? {
-                Some(metadata) => metadata.is_dir(),
-                None => continue,
+            let Some(metadata) = plain_metadata(&path)? else {
+                continue;
             };
+            let is_real_dir = metadata.is_dir();
             if is_real_dir && keep.starts_with(&path) {
                 wipe_except(&path, keep)?;
             } else if is_real_dir {
@@ -581,12 +579,19 @@ pub(crate) fn try_remove_empty_dir(
     }
     match std::fs::remove_dir(path.as_std_path()) {
         Ok(()) => None,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             let kind = error.kind();
-            let os_code = error.raw_os_error();
+            // `NotFound` means already gone: `cleanup_remove_cause` is clean.
             let cause = cleanup_remove_cause(is_meta, kind)?;
-            warn_empty_dir_removal(cause, site, path, run_dir, &error, kind, os_code);
+            warn_empty_dir_removal(
+                cause,
+                site,
+                path,
+                run_dir,
+                &error,
+                kind,
+                error.raw_os_error(),
+            );
             Some(cause)
         }
     }
@@ -746,6 +751,46 @@ pub(crate) fn try_adopt_run_dir_with_snapshot(
     })
 }
 
+fn event_kind(event: &Value) -> Option<&str> {
+    event.get("t").and_then(Value::as_str)
+}
+
+fn event_seq(event: &Value) -> Option<u64> {
+    event.get("seq").and_then(Value::as_u64)
+}
+
+/// Preparation writes the fork marker, then either an ordinary state patch or
+/// a typed reset overlay (never both) before admission. Any other post-marker
+/// record may represent execution or effects, so preserve it and refuse cleanup.
+fn check_fork_preparation_history(
+    run_id: &str,
+    events: &[Value],
+    (fork_seq, fork): (u64, &Value),
+) -> Result<(), ServiceError> {
+    let reset_bound = fork
+        .get("binding")
+        .and_then(|binding| binding.get("reset_candidate_sha256"))
+        .is_some();
+    let expected = if reset_bound {
+        "child_reset_overlay"
+    } else {
+        "state_patched"
+    };
+    let mut seen = false;
+    for event in events
+        .iter()
+        .filter(|event| event_seq(event).is_some_and(|seq| seq > fork_seq))
+    {
+        if seen || event_kind(event) != Some(expected) {
+            return Err(ServiceError::Invalid(format!(
+                "incomplete fork `{run_id}` has unexpected post-marker history; refusing cleanup"
+            )));
+        }
+        seen = true;
+    }
+    Ok(())
+}
+
 /// Check a single admission snapshot under the per-run admission lease.
 /// Callers must verify plain run/meta directories before permitting cleanup.
 /// Recovery applies this gate to forks only: ordinary crash recovery retains
@@ -770,53 +815,23 @@ pub(crate) fn check_run_admission(
         }
     }
     // Only an admission after the last fork marker completes this run.
-    let last_fork_seq = events
+    let last_fork = events
         .iter()
-        .filter(|event| event.get("t").and_then(Value::as_str) == Some("run_forked"))
-        .filter_map(|event| event.get("seq").and_then(Value::as_u64))
-        .max();
+        .filter(|event| event_kind(event) == Some("run_forked"))
+        .filter_map(|event| event_seq(event).map(|seq| (seq, event)))
+        .max_by_key(|(seq, _)| *seq);
+    let last_fork_seq = last_fork.map(|(seq, _)| seq);
     let pending_marker = fork_admission_pending(run_dir)?;
     let initialized = (!pending_marker || last_fork_seq.is_some())
         && events.iter().any(|event| {
-            event.get("t").and_then(Value::as_str) == Some("run_queued")
+            event_kind(event) == Some("run_queued")
                 && event.get("run_id").and_then(Value::as_str) == Some(run_id)
-                && last_fork_seq.is_none_or(|fork_seq| {
-                    event
-                        .get("seq")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|seq| seq > fork_seq)
-                })
+                && last_fork_seq
+                    .is_none_or(|fork_seq| event_seq(event).is_some_and(|seq| seq > fork_seq))
         });
     if !initialized {
-        if let Some(fork_seq) = last_fork_seq {
-            // Preparation writes the fork marker, then either an ordinary
-            // state patch or a typed reset overlay (never both) before
-            // admission. Any other post-marker record may represent execution
-            // or effects, so preserve it and refuse cleanup.
-            let reset_bound = events
-                .iter()
-                .rev()
-                .find(|event| event["t"] == "run_forked" && event["seq"].as_u64() == Some(fork_seq))
-                .and_then(|fork| fork.get("binding"))
-                .and_then(|binding| binding.get("reset_candidate_sha256"))
-                .is_some();
-            let expected = if reset_bound {
-                "child_reset_overlay"
-            } else {
-                "state_patched"
-            };
-            let mut seen = false;
-            for event in events
-                .iter()
-                .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq > fork_seq))
-            {
-                if seen || event["t"].as_str() != Some(expected) {
-                    return Err(ServiceError::Invalid(format!(
-                        "incomplete fork `{run_id}` has unexpected post-marker history; refusing cleanup"
-                    )));
-                }
-                seen = true;
-            }
+        if let Some(fork) = last_fork {
+            check_fork_preparation_history(run_id, events, fork)?;
         }
         // Under admission ownership, non-admission writers cannot change this verdict.
         let cleanup_failures = wipe_incomplete_run_dir(run_dir)?;
@@ -912,16 +927,14 @@ pub(crate) fn warn_if_shared_runs_dir_owned(
 }
 
 fn same_existing_directory(left: &Utf8Path, right: &Utf8Path) -> bool {
-    if left == right {
-        return true;
-    }
-    matches!(
-        (
-            std::fs::canonicalize(left.as_std_path()),
-            std::fs::canonicalize(right.as_std_path()),
-        ),
-        (Ok(left), Ok(right)) if left == right
-    )
+    left == right
+        || matches!(
+            (
+                std::fs::canonicalize(left.as_std_path()),
+                std::fs::canonicalize(right.as_std_path()),
+            ),
+            (Ok(left), Ok(right)) if left == right
+        )
 }
 
 /// Builds the full application step registry over an already-resolved runtime.
