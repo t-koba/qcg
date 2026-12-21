@@ -983,11 +983,15 @@ impl McpSession {
                         }
                     }
                     // The ack is eventually consistent; don't ask again for
-                    // input already sent during this resume attempt.
+                    // input already sent during this resume attempt. Only a
+                    // request that became fully answered continues polling:
+                    // an empty request from the server still needs surfacing
+                    // so the caller can ask for URL consent.
+                    let requested = !input.input_requests.is_empty();
                     input
                         .input_requests
                         .retain(|id, request| answered.get(id) != Some(request));
-                    if input.input_requests.is_empty() {
+                    if requested && input.input_requests.is_empty() {
                         continue;
                     }
                     return Ok(ToolCallResult::InputRequired(input));
