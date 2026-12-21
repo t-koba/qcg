@@ -143,24 +143,17 @@ impl Revision {
     }
     fn of(file: &File) -> std::io::Result<Self> {
         #[cfg(windows)]
-        {
-            let (identity, len, modified) = crate::file_info::windows_file_revision(file)?;
-            Ok(Self {
-                len,
-                modified,
-                identity,
-            })
-        }
+        let (identity, len, modified) = crate::file_info::windows_file_revision(file)?;
         #[cfg(not(windows))]
-        {
+        let (identity, len, modified) = {
             let meta = file.metadata()?;
-            let identity = file_identity(file, &meta)?;
-            Ok(Self {
-                len: meta.len(),
-                modified: meta.modified()?,
-                identity,
-            })
-        }
+            (file_identity(file, &meta)?, meta.len(), meta.modified()?)
+        };
+        Ok(Self {
+            len,
+            modified,
+            identity,
+        })
     }
 }
 
@@ -256,9 +249,8 @@ impl Cache {
         self.complete = None;
         self.facts.clear();
         self.order.clear();
-        self.order_by_generator = None;
+        self.clear_generator_order();
         self.index_bytes = 0;
-        self.gen_index_bytes = 0;
     }
 
     fn clear_generator_order(&mut self) {
@@ -313,8 +305,12 @@ impl Cache {
         })
     }
 
+    fn has_complete(&self, scope: IndexScope) -> bool {
+        self.complete == Some(scope) && self.writers == 0
+    }
+
     fn index_is_current(&self, scope: IndexScope, revision: u64) -> bool {
-        self.complete == Some(scope) && self.writers == 0 && self.revision == revision
+        self.has_complete(scope) && self.revision == revision
     }
 
     fn remove(&mut self, path: &Utf8Path) -> Option<Entry> {
@@ -548,7 +544,8 @@ impl ReadStore {
     /// Snapshot facts only when the requested membership generation is complete.
     pub fn complete_facts(&self, scope: IndexScope) -> Option<(u64, RunFacts)> {
         let cache = self.lock();
-        (cache.complete == Some(scope) && cache.writers == 0)
+        cache
+            .has_complete(scope)
             .then(|| (cache.revision, cache.facts.clone()))
     }
     pub fn has_complete_index(&self, scope: IndexScope) -> bool {
@@ -564,7 +561,7 @@ impl ReadStore {
         scope: IndexScope,
     ) -> Option<Vec<RunKey>> {
         let cache = self.entries.try_lock().ok()?;
-        if cache.complete != Some(scope) || cache.writers != 0 {
+        if !cache.has_complete(scope) {
             return None;
         }
         Some(
@@ -607,28 +604,20 @@ impl ReadStore {
             // The secondary order was dropped to keep the complete global
             // index within budget: scan and filter the global order instead
             // of re-censusing the directory.
-            #[cfg(test)]
             let mut examined = 0usize;
             let mut next = None;
-            let mut candidates = Vec::new();
-            for (index, key) in
-                Cache::ordered_keys(&cache.order, cursor.as_ref(), page.descending).enumerate()
-            {
-                if index >= count {
-                    break;
-                }
-                #[cfg(test)]
-                {
-                    examined = index + 1;
-                }
-                if index + 1 == count {
-                    next = Some(key.clone());
-                }
-                let generator = &cache.facts[&key.1].1;
-                if generator == want {
-                    candidates.push((key.clone(), generator.clone()));
-                }
-            }
+            let candidates: Vec<_> =
+                Cache::ordered_keys(&cache.order, cursor.as_ref(), page.descending)
+                    .take(count)
+                    .filter_map(|key| {
+                        examined += 1;
+                        if examined == count {
+                            next = Some(key.clone());
+                        }
+                        let generator = &cache.facts[&key.1].1;
+                        (generator == want).then(|| (key.clone(), generator.clone()))
+                    })
+                    .collect();
             #[cfg(test)]
             self.filtered_keys_scanned
                 .fetch_add(examined as u64, std::sync::atomic::Ordering::Relaxed);
@@ -672,12 +661,11 @@ impl ReadStore {
         name: String,
         fact: (String, String, Option<Revision>),
     ) -> bool {
-        let tracks_generators = cache.order_by_generator.is_some();
         if let Some((old_name, (started, generator, _))) = cache.facts.remove_entry(&name) {
             cache.index_bytes = cache
                 .index_bytes
                 .saturating_sub(Self::base_bytes(&old_name, &started, &generator));
-            if tracks_generators {
+            if cache.order_by_generator.is_some() {
                 cache.gen_index_bytes = cache
                     .gen_index_bytes
                     .saturating_sub(Self::gen_bytes(&old_name, &started, &generator));
@@ -702,13 +690,16 @@ impl ReadStore {
             cache.clear_index();
             return false;
         }
-        if tracks_generators && cache.over_budget(self.max_bytes, base.saturating_add(secondary)) {
-            // Only the combined charge overflows: drop the secondary
-            // order and keep the complete global facts/order warm.
-            cache.clear_generator_order();
+        // Only the combined charge overflows: drop the secondary order and
+        // keep the complete global facts/order warm.
+        let mut bytes = base;
+        if cache.order_by_generator.is_some() {
+            if cache.over_budget(self.max_bytes, base.saturating_add(secondary)) {
+                cache.clear_generator_order();
+            } else {
+                bytes = base.saturating_add(secondary);
+            }
         }
-        let tracks_generators = cache.order_by_generator.is_some();
-        let bytes = base.saturating_add(if tracks_generators { secondary } else { 0 });
         while cache.over_budget(self.max_bytes, bytes) {
             cache.evict_oldest();
         }
@@ -1080,19 +1071,15 @@ impl ReadStore {
             return Err(ServiceError::Invalid("run state exceeds byte limit".into()));
         }
         let complete = terminated && view.offset == revision.len;
-        let view = CachedView::Full(Arc::new(view));
         let (view, payload_bytes) = if list {
-            let item = view.list(directory)?;
+            let item = CachedView::Full(Arc::new(view)).list(directory)?;
             let bytes = list_payload(&item);
             (CachedView::List(item), bytes)
         } else {
-            let CachedView::Full(full) = &view else {
-                unreachable!()
-            };
-            let bytes = value_memory(&serde_json::to_value(&full.state)?)
-                + value_memory(&serde_json::to_value(&full.events)?)
+            let bytes = value_memory(&serde_json::to_value(&view.state)?)
+                + value_memory(&serde_json::to_value(&view.events)?)
                 + std::mem::size_of::<RunReadView>();
-            (view, bytes)
+            (CachedView::Full(Arc::new(view)), bytes)
         };
         // Both variants share this charge and LRU. Compact entry count is
         // bounded by the byte budget, not the active-run tracking limit.
@@ -1165,13 +1152,23 @@ impl LocalService {
         &self,
         directory: &Utf8Path,
     ) -> Result<RunState, ServiceError> {
-        #[cfg(test)]
-        crate::tests::cancel_observation::fail_observation(directory, "fold")?;
-        let directory = directory.to_owned();
-        self.blocking_work(move || {
+        self.blocking_fold(directory, |directory| {
             crate::summaries::fold_run_journal(&directory).map_err(ServiceError::journal)
         })
         .await
+    }
+
+    /// Fold a run's journal through the shared blocking-work bound, owning
+    /// the cancellation-observation seam and the directory copy both folds need.
+    async fn blocking_fold<T: Send + 'static>(
+        &self,
+        directory: &Utf8Path,
+        fold: impl FnOnce(Utf8PathBuf) -> Result<T, ServiceError> + Send + 'static,
+    ) -> Result<T, ServiceError> {
+        #[cfg(test)]
+        crate::tests::cancel_observation::fail_observation(directory, "fold")?;
+        let directory = directory.to_owned();
+        self.blocking_work(move || fold(directory)).await
     }
 
     /// Fold an existing run and retain the same budget for its settlement writer.
@@ -1179,10 +1176,7 @@ impl LocalService {
         &self,
         directory: &Utf8Path,
     ) -> Result<(RunState, engine::RunReadBounds), ServiceError> {
-        #[cfg(test)]
-        crate::tests::cancel_observation::fail_observation(directory, "fold")?;
-        let directory = directory.to_owned();
-        self.blocking_work(move || {
+        self.blocking_fold(directory, |directory| {
             let path = run_meta_dir(&directory).join("journal.jsonl");
             let bounds = match ReadStore::resolve_bounds(&directory) {
                 Ok(bounds) => bounds,
