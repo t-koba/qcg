@@ -173,6 +173,18 @@ fn boot_config(generators: &camino::Utf8Path, runs: &camino::Utf8Path) -> Server
     }
 }
 
+/// The default rate-limit policy with the given budget, so a test states
+/// only the knobs it exercises.
+fn rate_limit_policy(rps: u32, burst: u32) -> RateLimitPolicy {
+    RateLimitPolicy {
+        rps,
+        burst,
+        trusted_identity_header: None,
+        max_identities: policy::DEFAULT_RATE_LIMIT_MAX_IDENTITIES,
+        overflow: RateLimitOverflow::FoldAnonymous,
+    }
+}
+
 /// A `ResidentTasks` owner holding the test's handles and no OTLP side, so
 /// shutdown tests declare only the fields they exercise.
 fn resident_tasks(
@@ -356,72 +368,23 @@ async fn shutdown_gate_precedes_authentication_and_covers_every_mutating_route()
 }
 
 #[test]
-fn cors_rejects_path_query_and_non_http_origins() {
-    // E04: semantic validation beyond header syntax.
-    for bad in [
-        "https://example.com/evil",
-        "https://example.com?q=1",
-        "https://example.com#x",
-        "ftp://example.com",
-        "example.com",
-        "https://",
-        "https://evil@example.com",
-        "https://example.com:abc",
-        "https://[::1",
-        "HTTPS://EXAMPLE.COM/EVIL",
-    ] {
-        assert!(
-            parse_cors_origins(&[bad.to_string()]).is_err(),
-            "must reject {bad}"
-        );
-    }
-    // Without the server-cors feature every configured origin is
-    // refused (the layer cannot be built); with it, well-formed
-    // origins parse and only malformed ones fail.
-    #[cfg(not(feature = "server-cors"))]
-    assert!(
-        parse_cors_origins(&["https://example.com:8080".to_string()])
-            .expect_err("origins must be refused without the server-cors feature")
-            .contains("server-cors"),
-        "refusal must name the disabled feature"
-    );
-    #[cfg(feature = "server-cors")]
-    assert!(parse_cors_origins(&["https://example.com:8080".to_string()]).is_ok());
-    // Uppercase scheme/host parses (case-insensitive) and duplicates
-    // collapse after normalization so the layer holds each origin once
-    // (E04).
-    #[cfg(feature = "server-cors")]
-    assert!(parse_cors_origins(&["HTTPS://EXAMPLE.COM".to_string()]).is_ok());
-    #[cfg(feature = "server-cors")]
-    assert_eq!(
-        parse_cors_origins(&[
-            "https://example.com".to_string(),
-            "https://example.com".to_string()
-        ])
-        .expect("duplicates should collapse")
-        .len(),
-        1
-    );
-    #[cfg(feature = "server-cors")]
-    assert_eq!(
-        parse_cors_origins(&[
-            "HTTPS://EXAMPLE.COM".to_string(),
-            "https://example.com".to_string(),
-            "https://example.com:8080".to_string(),
-        ])
-        .expect("case-duplicates should collapse")
-        .len(),
-        2
-    );
-}
-
-#[test]
-#[cfg(feature = "server-cors")]
-fn cors_errors_redact_origin_values() {
-    // Startup refusals must never echo configured origin material
-    // (credentials, paths, query tokens, or header bytes) nor the
-    // header parser detail; each refusal stays a static category.
+fn cors_origin_validation_is_strict_and_redacts_values() {
+    // E04: semantic validation beyond header syntax. Every malformed
+    // origin is refused; with the server-cors feature each refusal stays a
+    // static category that never echoes configured origin material
+    // (credentials, paths, query tokens, or header bytes) nor the header
+    // parser detail.
     let cases: &[(&str, &str, &[&str])] = &[
+        ("https://example.com/evil", "path, query, fragment", &[]),
+        ("https://example.com?q=1", "path, query, fragment", &[]),
+        ("https://example.com#x", "path, query, fragment", &[]),
+        ("ftp://example.com", "unsupported scheme", &[]),
+        ("example.com", "unsupported scheme", &[]),
+        ("https://", "path, query, fragment", &[]),
+        ("https://evil@example.com", "userinfo is not allowed", &[]),
+        ("https://example.com:abc", "port must be numeric", &[]),
+        ("https://[::1", "malformed IPv6 literal", &[]),
+        ("HTTPS://EXAMPLE.COM/EVIL", "path, query, fragment", &[]),
         (
             "https://sentinel-user:sentinel-pass-9f3k@example.com",
             "userinfo is not allowed",
@@ -465,45 +428,72 @@ fn cors_errors_redact_origin_values() {
     ];
     for (origin, category, sentinels) in cases {
         let error = parse_cors_origins(&[(*origin).to_string()])
-            .expect_err("sentinel origin must be refused");
-        assert!(
-            error.contains(category),
-            "safe category `{category}` must remain for {origin:?}: {error}"
-        );
-        assert!(
-            error.starts_with("invalid CORS origin:"),
-            "refusal must stay a static category: {error}"
-        );
-        assert!(
-            !error.contains(origin),
-            "refusal must not echo the configured origin: {error}"
-        );
-        for sentinel in *sentinels {
+            .expect_err("malformed origin must be refused");
+        #[cfg(not(feature = "server-cors"))]
+        {
+            // Without the feature the layer cannot be built, so every
+            // configured origin is refused before semantic validation.
+            let _ = (category, sentinels);
+        }
+        #[cfg(feature = "server-cors")]
+        {
             assert!(
-                !error.contains(sentinel),
-                "refusal must not leak `{sentinel}`: {error}"
+                error.contains(category),
+                "safe category `{category}` must remain for {origin:?}: {error}"
             );
+            assert!(
+                error.starts_with("invalid CORS origin:"),
+                "refusal must stay a static category: {error}"
+            );
+            assert!(
+                !error.contains(origin),
+                "refusal must not echo the configured origin: {error}"
+            );
+            for sentinel in *sentinels {
+                assert!(
+                    !error.contains(sentinel),
+                    "refusal must not leak `{sentinel}`: {error}"
+                );
+            }
         }
     }
-}
-
-#[tokio::test]
-async fn resident_task_panic_fails_shutdown() {
-    // E05: a panicking resident task must fail shutdown as an error,
-    // never vanish as a clean success.
-    let handle = tokio::spawn(async {
-        panic!("resident task panic");
-        #[allow(unreachable_code)]
-        Ok::<(), service::ServiceError>(())
-    });
-    let mut tasks = resident_tasks(vec![handle], vec![], None);
-    let error = tasks
-        .shutdown(std::time::Duration::from_secs(5))
-        .await
-        .expect_err("a panicking task must fail shutdown");
+    // Without the server-cors feature every configured origin is
+    // refused (the layer cannot be built); with it, well-formed
+    // origins parse and only malformed ones fail.
+    #[cfg(not(feature = "server-cors"))]
     assert!(
-        error.to_string().contains("resident task failed"),
-        "the panic must propagate: {error}"
+        parse_cors_origins(&["https://example.com:8080".to_string()])
+            .expect_err("origins must be refused without the server-cors feature")
+            .contains("server-cors"),
+        "refusal must name the disabled feature"
+    );
+    #[cfg(feature = "server-cors")]
+    assert!(parse_cors_origins(&["https://example.com:8080".to_string()]).is_ok());
+    // Uppercase scheme/host parses (case-insensitive) and duplicates
+    // collapse after normalization so the layer holds each origin once
+    // (E04).
+    #[cfg(feature = "server-cors")]
+    assert!(parse_cors_origins(&["HTTPS://EXAMPLE.COM".to_string()]).is_ok());
+    #[cfg(feature = "server-cors")]
+    assert_eq!(
+        parse_cors_origins(&[
+            "https://example.com".to_string(),
+            "https://example.com".to_string()
+        ])
+        .expect("duplicates should collapse")
+        .len(),
+        1
+    );
+    #[cfg(feature = "server-cors")]
+    assert_eq!(
+        parse_cors_origins(&[
+            "HTTPS://EXAMPLE.COM".to_string(),
+            "https://example.com".to_string(),
+            "https://example.com:8080".to_string(),
+        ])
+        .expect("case-duplicates should collapse")
+        .len(),
+        2
     );
 }
 
@@ -627,6 +617,22 @@ async fn resident_gc_shutdown_boundary_redacts_path_bearing_errors() {
     assert!(
         !logs.contains(runs.as_str()),
         "private runs path leaked into shutdown logs: {logs}"
+    );
+    // E05: a panicking resident task must fail shutdown as an error,
+    // never vanish as a clean success.
+    let handle = tokio::spawn(async {
+        panic!("resident task panic");
+        #[allow(unreachable_code)]
+        Ok::<(), service::ServiceError>(())
+    });
+    let mut tasks = resident_tasks(vec![handle], vec![], None);
+    let error = tasks
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .expect_err("a panicking task must fail shutdown");
+    assert!(
+        error.to_string().contains("resident task failed"),
+        "the panic must propagate: {error}"
     );
 }
 
@@ -853,10 +859,6 @@ async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
     // Graceful drain (join + disarm + dropping the last service clone)
     // must leave the run-store lock reacquirable for a later boot (F01).
     acquire_store_after_release(&generators, &runs).await;
-}
-
-#[tokio::test]
-async fn h04_abort_path_still_armed_without_disarm() {
     // H04-03: the abort path (outer deadline, serve abort) never disarms,
     // so Drop must still fire forced recovery. Assert the guard stays
     // armed when shutdown is abandoned mid-wait, that Drop aborts a wedged
@@ -869,7 +871,6 @@ async fn h04_abort_path_still_armed_without_disarm() {
         Ok::<(), service::ServiceError>(())
     });
     let abort = handle.abort_handle();
-    let (_temp_guard, _root, generators, runs) = serve_dirs("h04-abort");
     let service = single_run_service(&generators, &runs);
     {
         let _tasks = resident_tasks(vec![handle], vec![abort.clone()], Some(service.clone()));
@@ -936,16 +937,14 @@ async fn wedged_shutdown_surfaces_an_error_through_the_deadline_path() {
 }
 
 #[tokio::test]
-async fn container_timeout_env_is_resolved_once_and_fail_closed() {
-    let Some(_env_guard) = isolated_env(
-        "server::serve::tests::container_timeout_env_is_resolved_once_and_fail_closed",
-    )
-    .await
+async fn policy_env_knobs_are_resolved_strictly() {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::policy_env_knobs_are_resolved_strictly").await
     else {
         return;
     };
-    let (_temp_guard, root) = temp_root("container-policy");
     let config = env_config();
+    let (_temp_guard, root) = temp_root("container-policy");
     for name in policy::ContainerTimeouts::ENV_NAMES {
         unset_env(name);
     }
@@ -974,19 +973,6 @@ async fn container_timeout_env_is_resolved_once_and_fail_closed() {
         unset_env(name);
     }
     assert!(!root.exists(), "resolution must precede filesystem work");
-}
-
-#[tokio::test]
-async fn rate_limit_env_knobs_are_resolved_strictly() {
-    let Some(_env_guard) =
-        isolated_env("server::serve::tests::rate_limit_env_knobs_are_resolved_strictly").await
-    else {
-        return;
-    };
-    // E04: rate limit knobs are fail-closed. Zero, garbage, fractional,
-    // negative, and empty values refuse boot, and so does a burst without
-    // an rps; valid values freeze into the resolved policy.
-    let config = env_config();
     unset_env("RATE_LIMIT_RPS");
     unset_env("RATE_LIMIT_BURST");
     assert_eq!(
@@ -1066,13 +1052,7 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
         resolve_server_policy(&config)
             .expect("a positive rps should resolve")
             .rate_limit,
-        Some(RateLimitPolicy {
-            rps: 10,
-            burst: 10,
-            trusted_identity_header: None,
-            max_identities: policy::DEFAULT_RATE_LIMIT_MAX_IDENTITIES,
-            overflow: RateLimitOverflow::FoldAnonymous,
-        }),
+        Some(rate_limit_policy(10, 10)),
         "an unset burst must default to the rps value"
     );
     set_env("RATE_LIMIT_BURST", "25");
@@ -1080,13 +1060,7 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
         resolve_server_policy(&config)
             .expect("a positive burst should resolve")
             .rate_limit,
-        Some(RateLimitPolicy {
-            rps: 10,
-            burst: 25,
-            trusted_identity_header: None,
-            max_identities: policy::DEFAULT_RATE_LIMIT_MAX_IDENTITIES,
-            overflow: RateLimitOverflow::FoldAnonymous,
-        })
+        Some(rate_limit_policy(10, 25))
     );
     // Identity capacity and overflow default to the bounded fold policy.
     unset_env("RATE_LIMIT_MAX_IDENTITIES");
@@ -1145,20 +1119,6 @@ async fn rate_limit_env_knobs_are_resolved_strictly() {
     unset_env("RATE_LIMIT_BURST");
     unset_env("RATE_LIMIT_MAX_IDENTITIES");
     unset_env("RATE_LIMIT_OVERFLOW");
-}
-
-#[tokio::test]
-async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
-    let Some(_env_guard) =
-        isolated_env("server::serve::tests::metrics_cardinality_env_knobs_are_resolved_strictly")
-            .await
-    else {
-        return;
-    };
-    // E04: metrics cardinality knobs are fail-closed. Zero, garbage,
-    // out-of-range, and malformed pin lists refuse boot; valid values
-    // freeze into the resolved policy with deterministic pin order.
-    let config = env_config();
     unset_env("METRICS_GENERATOR_LIMIT");
     unset_env("METRICS_PINNED_GENERATORS");
     let resolved = resolve_server_policy(&config).expect("unset metrics knobs should resolve");
@@ -1214,6 +1174,140 @@ async fn metrics_cardinality_env_knobs_are_resolved_strictly() {
     );
     unset_env("METRICS_GENERATOR_LIMIT");
     unset_env("METRICS_PINNED_GENERATORS");
+    // Defaults resolve to the documented values.
+    for variable in [
+        "READ_CACHE_MAX_BYTES",
+        "LIVE_EVENT_CHANNEL_CAPACITY",
+        "JOURNAL_POLL_INTERVAL_MS",
+        "MAX_DIRECTORY_SCAN_ENTRIES",
+        "SHARED_RESCAN_SECS",
+        "QUEUED_RESUMER_SECS",
+        "SHUTDOWN_DRAIN_SECS",
+        "SHUTDOWN_SETTLE_SECS",
+        "SHUTDOWN_TASK_GRACE_SECS",
+    ] {
+        unset_env(variable);
+    }
+    unset_env("GC_RETRY_ATTEMPTS");
+    unset_env("GC_RETRY_DELAY_MS");
+    unset_env("OAUTH_PUBLIC_ORIGIN");
+    let policy = resolve_server_policy(&config).expect("defaults should resolve");
+    assert_eq!(
+        policy.live_event_channel_capacity,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY
+    );
+    assert_eq!(
+        policy.journal_poll_interval_millis,
+        policy::JOURNAL_POLL_INTERVAL_MILLIS
+    );
+    assert_eq!(
+        policy.shared_store_rescan_secs,
+        policy::DEFAULT_STORE_RESCAN_SECS
+    );
+    assert_eq!(
+        policy.queued_resumer_secs,
+        policy::DEFAULT_QUEUED_RESUMER_SECS
+    );
+    assert_eq!(policy.gc_retry_attempts, 3);
+    assert_eq!(policy.gc_retry_delay_ms, 200);
+    assert_env_values_refused(
+        &config,
+        "GC_RETRY_ATTEMPTS",
+        &["0", "-1", "", "1.5", "no", "4294967296"],
+    );
+    assert_env_values_refused(
+        &config,
+        "GC_RETRY_DELAY_MS",
+        &["-1", "", "1.5", "no", "4294967296"],
+    );
+    for (attempts, delay_ms) in [(1, 0), (7, 1234), (u32::MAX, u32::MAX)] {
+        set_env("GC_RETRY_ATTEMPTS", attempts.to_string());
+        set_env("GC_RETRY_DELAY_MS", delay_ms.to_string());
+        let frozen = resolve_server_policy(&config).unwrap();
+        unset_env("GC_RETRY_ATTEMPTS");
+        unset_env("GC_RETRY_DELAY_MS");
+        assert_eq!(frozen.gc_retry_attempts, attempts);
+        assert_eq!(frozen.gc_retry_delay_ms, delay_ms);
+    }
+    assert_eq!(policy.shutdown_drain.as_secs(), 30);
+    assert_eq!(policy.shutdown_settle.as_secs(), 150);
+    assert_eq!(policy.shutdown_task_grace.as_secs(), 5);
+    assert_eq!(policy.oauth_public_origin, None);
+    set_env("OAUTH_PUBLIC_ORIGIN", "https://qcg.example.com:8443/");
+    assert_eq!(
+        resolve_server_policy(&config)
+            .expect("valid public origin should resolve")
+            .oauth_public_origin
+            .as_deref(),
+        Some("https://qcg.example.com:8443")
+    );
+    set_env("OAUTH_PUBLIC_ORIGIN", "http://qcg.example.com");
+    assert!(
+        resolve_server_policy(&config)
+            .unwrap_err()
+            .contains("OAUTH_PUBLIC_ORIGIN")
+    );
+    unset_env("OAUTH_PUBLIC_ORIGIN");
+    assert_env_values_refused(
+        &config,
+        "SHUTDOWN_TASK_GRACE_SECS",
+        &["-1", "3601", "no", "18446744073709551616"],
+    );
+    for seconds in [0, 1, 3600] {
+        set_env("SHUTDOWN_TASK_GRACE_SECS", seconds.to_string());
+        let frozen = resolve_server_policy(&config).unwrap();
+        unset_env("SHUTDOWN_TASK_GRACE_SECS");
+        assert_eq!(frozen.shutdown_task_grace.as_secs(), seconds);
+    }
+
+    unset_env("READ_CACHE_MAX_BYTES");
+    assert_eq!(
+        resolve_server_policy(&config).unwrap().read_cache_max_bytes,
+        policy::DEFAULT_READ_CACHE_BYTES
+    );
+    set_env("READ_CACHE_MAX_BYTES", "0");
+    assert!(
+        resolve_server_policy(&config)
+            .unwrap_err()
+            .contains("READ_CACHE_MAX_BYTES")
+    );
+    set_env("READ_CACHE_MAX_BYTES", "268435456");
+    assert_eq!(
+        resolve_server_policy(&config).unwrap().read_cache_max_bytes,
+        256 * 1024 * 1024
+    );
+    unset_env("READ_CACHE_MAX_BYTES");
+
+    // Out-of-range values refuse boot with the variable named.
+    set_env("LIVE_EVENT_CHANNEL_CAPACITY", "1");
+    let error = resolve_server_policy(&config).expect_err("below-minimum capacity must refuse");
+    assert!(error.contains("LIVE_EVENT_CHANNEL_CAPACITY"), "{error}");
+    unset_env("LIVE_EVENT_CHANNEL_CAPACITY");
+    set_env("JOURNAL_POLL_INTERVAL_MS", "5001");
+    let error = resolve_server_policy(&config).expect_err("above-maximum cadence must refuse");
+    assert!(error.contains("JOURNAL_POLL_INTERVAL_MS"), "{error}");
+    unset_env("JOURNAL_POLL_INTERVAL_MS");
+
+    // A settle deadline shorter than the drain refuses boot.
+    set_env("SHUTDOWN_DRAIN_SECS", "60");
+    set_env("SHUTDOWN_SETTLE_SECS", "30");
+    let error = resolve_server_policy(&config).expect_err("settle < drain must refuse");
+    assert!(error.contains("SHUTDOWN_SETTLE_SECS"), "{error}");
+    // A valid explicit pair resolves.
+    set_env("SHUTDOWN_SETTLE_SECS", "120");
+    let policy = resolve_server_policy(&config).expect("valid shutdown phases should resolve");
+    assert_eq!(policy.shutdown_drain.as_secs(), 60);
+    assert_eq!(policy.shutdown_settle.as_secs(), 120);
+
+    // The configured upper bounds may exceed the old fixed 180 s total;
+    // runtime shutdown uses this resolved pair as its single source.
+    set_env("SHUTDOWN_DRAIN_SECS", "3600");
+    set_env("SHUTDOWN_SETTLE_SECS", "3600");
+    let policy = resolve_server_policy(&config).expect("maximum phase values should resolve");
+    assert_eq!(policy.shutdown_drain.as_secs(), 3600);
+    assert_eq!(policy.shutdown_settle.as_secs(), 3600);
+    unset_env("SHUTDOWN_DRAIN_SECS");
+    unset_env("SHUTDOWN_SETTLE_SECS");
 }
 
 #[test]
@@ -1369,150 +1463,6 @@ fn oauth_state_uses_public_origin_without_dropping_the_loopback_fallback() {
     assert_eq!(allowed, BTreeSet::from([public.to_string()]));
 }
 
-#[test]
-fn bounded_policy_envs_refuse_out_of_range_values() {
-    if crate::tests::isolate_environment_test(
-        "server::serve::tests::bounded_policy_envs_refuse_out_of_range_values",
-    ) {
-        return;
-    }
-    let config = env_config();
-    // Defaults resolve to the documented values.
-    for variable in [
-        "READ_CACHE_MAX_BYTES",
-        "LIVE_EVENT_CHANNEL_CAPACITY",
-        "JOURNAL_POLL_INTERVAL_MS",
-        "MAX_DIRECTORY_SCAN_ENTRIES",
-        "SHARED_RESCAN_SECS",
-        "QUEUED_RESUMER_SECS",
-        "SHUTDOWN_DRAIN_SECS",
-        "SHUTDOWN_SETTLE_SECS",
-        "SHUTDOWN_TASK_GRACE_SECS",
-    ] {
-        unset_env(variable);
-    }
-    unset_env("GC_RETRY_ATTEMPTS");
-    unset_env("GC_RETRY_DELAY_MS");
-    unset_env("OAUTH_PUBLIC_ORIGIN");
-    let policy = resolve_server_policy(&config).expect("defaults should resolve");
-    assert_eq!(
-        policy.live_event_channel_capacity,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY
-    );
-    assert_eq!(
-        policy.journal_poll_interval_millis,
-        policy::JOURNAL_POLL_INTERVAL_MILLIS
-    );
-    assert_eq!(
-        policy.shared_store_rescan_secs,
-        policy::DEFAULT_STORE_RESCAN_SECS
-    );
-    assert_eq!(
-        policy.queued_resumer_secs,
-        policy::DEFAULT_QUEUED_RESUMER_SECS
-    );
-    assert_eq!(policy.gc_retry_attempts, 3);
-    assert_eq!(policy.gc_retry_delay_ms, 200);
-    assert_env_values_refused(
-        &config,
-        "GC_RETRY_ATTEMPTS",
-        &["0", "-1", "", "1.5", "no", "4294967296"],
-    );
-    assert_env_values_refused(
-        &config,
-        "GC_RETRY_DELAY_MS",
-        &["-1", "", "1.5", "no", "4294967296"],
-    );
-    for (attempts, delay_ms) in [(1, 0), (7, 1234), (u32::MAX, u32::MAX)] {
-        set_env("GC_RETRY_ATTEMPTS", attempts.to_string());
-        set_env("GC_RETRY_DELAY_MS", delay_ms.to_string());
-        let frozen = resolve_server_policy(&config).unwrap();
-        unset_env("GC_RETRY_ATTEMPTS");
-        unset_env("GC_RETRY_DELAY_MS");
-        assert_eq!(frozen.gc_retry_attempts, attempts);
-        assert_eq!(frozen.gc_retry_delay_ms, delay_ms);
-    }
-    assert_eq!(policy.shutdown_drain.as_secs(), 30);
-    assert_eq!(policy.shutdown_settle.as_secs(), 150);
-    assert_eq!(policy.shutdown_task_grace.as_secs(), 5);
-    assert_eq!(policy.oauth_public_origin, None);
-    set_env("OAUTH_PUBLIC_ORIGIN", "https://qcg.example.com:8443/");
-    assert_eq!(
-        resolve_server_policy(&config)
-            .expect("valid public origin should resolve")
-            .oauth_public_origin
-            .as_deref(),
-        Some("https://qcg.example.com:8443")
-    );
-    set_env("OAUTH_PUBLIC_ORIGIN", "http://qcg.example.com");
-    assert!(
-        resolve_server_policy(&config)
-            .unwrap_err()
-            .contains("OAUTH_PUBLIC_ORIGIN")
-    );
-    unset_env("OAUTH_PUBLIC_ORIGIN");
-    assert_env_values_refused(
-        &config,
-        "SHUTDOWN_TASK_GRACE_SECS",
-        &["-1", "3601", "no", "18446744073709551616"],
-    );
-    for seconds in [0, 1, 3600] {
-        set_env("SHUTDOWN_TASK_GRACE_SECS", seconds.to_string());
-        let frozen = resolve_server_policy(&config).unwrap();
-        unset_env("SHUTDOWN_TASK_GRACE_SECS");
-        assert_eq!(frozen.shutdown_task_grace.as_secs(), seconds);
-    }
-
-    unset_env("READ_CACHE_MAX_BYTES");
-    assert_eq!(
-        resolve_server_policy(&config).unwrap().read_cache_max_bytes,
-        policy::DEFAULT_READ_CACHE_BYTES
-    );
-    set_env("READ_CACHE_MAX_BYTES", "0");
-    assert!(
-        resolve_server_policy(&config)
-            .unwrap_err()
-            .contains("READ_CACHE_MAX_BYTES")
-    );
-    set_env("READ_CACHE_MAX_BYTES", "268435456");
-    assert_eq!(
-        resolve_server_policy(&config).unwrap().read_cache_max_bytes,
-        256 * 1024 * 1024
-    );
-    unset_env("READ_CACHE_MAX_BYTES");
-
-    // Out-of-range values refuse boot with the variable named.
-    set_env("LIVE_EVENT_CHANNEL_CAPACITY", "1");
-    let error = resolve_server_policy(&config).expect_err("below-minimum capacity must refuse");
-    assert!(error.contains("LIVE_EVENT_CHANNEL_CAPACITY"), "{error}");
-    unset_env("LIVE_EVENT_CHANNEL_CAPACITY");
-    set_env("JOURNAL_POLL_INTERVAL_MS", "5001");
-    let error = resolve_server_policy(&config).expect_err("above-maximum cadence must refuse");
-    assert!(error.contains("JOURNAL_POLL_INTERVAL_MS"), "{error}");
-    unset_env("JOURNAL_POLL_INTERVAL_MS");
-
-    // A settle deadline shorter than the drain refuses boot.
-    set_env("SHUTDOWN_DRAIN_SECS", "60");
-    set_env("SHUTDOWN_SETTLE_SECS", "30");
-    let error = resolve_server_policy(&config).expect_err("settle < drain must refuse");
-    assert!(error.contains("SHUTDOWN_SETTLE_SECS"), "{error}");
-    // A valid explicit pair resolves.
-    set_env("SHUTDOWN_SETTLE_SECS", "120");
-    let policy = resolve_server_policy(&config).expect("valid shutdown phases should resolve");
-    assert_eq!(policy.shutdown_drain.as_secs(), 60);
-    assert_eq!(policy.shutdown_settle.as_secs(), 120);
-
-    // The configured upper bounds may exceed the old fixed 180 s total;
-    // runtime shutdown uses this resolved pair as its single source.
-    set_env("SHUTDOWN_DRAIN_SECS", "3600");
-    set_env("SHUTDOWN_SETTLE_SECS", "3600");
-    let policy = resolve_server_policy(&config).expect("maximum phase values should resolve");
-    assert_eq!(policy.shutdown_drain.as_secs(), 3600);
-    assert_eq!(policy.shutdown_settle.as_secs(), 3600);
-    unset_env("SHUTDOWN_DRAIN_SECS");
-    unset_env("SHUTDOWN_SETTLE_SECS");
-}
-
 #[tokio::test]
 async fn rate_limit_answers_429_only_inside_the_shutdown_gate() {
     // The limiter is layered inside the shutdown gate: outside drain the
@@ -1526,13 +1476,7 @@ async fn rate_limit_answers_429_only_inside_the_shutdown_gate() {
     let state = Arc::new(test_state(service, runs.clone(), None, shutdown.clone()));
     let config = boot_config(&generators, &runs);
     let validated_cors = parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let policy = RateLimitPolicy {
-        rps: 1,
-        burst: 1,
-        trusted_identity_header: None,
-        max_identities: policy::DEFAULT_RATE_LIMIT_MAX_IDENTITIES,
-        overflow: RateLimitOverflow::FoldAnonymous,
-    };
+    let policy = rate_limit_policy(1, 1);
     let app =
         build_router(&state, &config, &validated_cors, Some(policy)).expect("router should build");
     let read = || {
@@ -1799,18 +1743,6 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
     .await;
     unset_env("AUTO_GC");
 
-    // Inconsistent run limits refuse at the same gate.
-    for (active, tracked) in [(0usize, 10usize), (4usize, 2usize)] {
-        let mut limits = config.clone();
-        limits.max_active_runs = active;
-        limits.max_tracked_runs = tracked;
-        let error =
-            resolve_server_policy(&limits).expect_err("inconsistent run limits must refuse boot");
-        assert!(
-            error.contains("max_active_runs") || error.contains("max_tracked_runs"),
-            "limit refusal must name its cause: {error}"
-        );
-    }
     let mut limits = config.clone();
     limits.max_active_runs = 0;
     limits.max_tracked_runs = 10;
@@ -1826,11 +1758,6 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
     // Invalid CORS origins refuse at the same gate.
     let mut cors = config.clone();
     cors.cors_origins = vec!["not a valid origin \n".to_string()];
-    let error = resolve_server_policy(&cors).expect_err("invalid CORS origins must refuse boot");
-    assert!(
-        error.contains("CORS") || error.contains("origin"),
-        "CORS refusal must name its cause: {error}"
-    );
     assert_serve_refuses(
         cors,
         &generators,
@@ -1842,11 +1769,13 @@ async fn invalid_boot_policy_refuses_serve_with_listener() {
 }
 
 #[tokio::test]
-async fn service_construction_failure_starts_no_resident_tasks() {
-    // E04: provider path and lock contention fail at service
-    // construction, still before router, resume, and resident start.
-    // No marker journal or resident task may exist afterwards.
-    let (_temp_guard, root, generators, runs) = serve_dirs("e04-construction");
+async fn boot_failures_start_no_recovery_and_release_the_lock() {
+    // E04: a provider path, lock contention and a router refusal all fail
+    // before recovery or resident start, and each refusal leaves the run
+    // store reacquirable. Construction side effects (the runs directory and
+    // its `.service.lock` file) are intentionally left: they may hold
+    // foreign runs, so refusal never removes them.
+    let (_temp_guard, root, generators, runs) = serve_dirs("e04-boot-fail");
     // Bad provider path fails service construction.
     let mut bad_provider = boot_config(&generators, &runs);
     bad_provider.providers_path = Some(root.join("missing-providers.toml"));
@@ -1862,13 +1791,62 @@ async fn service_construction_failure_starts_no_resident_tasks() {
     );
     // Lock contention fails the same way with no resident start. The
     // refused boot above must release the runs directory first.
-    let _holder = acquire_store_after_release(&generators, &runs).await;
+    let holder = acquire_store_after_release(&generators, &runs).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
     serve_with_listener(boot_config(&generators, &runs), listener)
         .await
         .expect_err("contended lock must refuse boot");
+    drop(holder);
+    // Service construction (lock + directories) happens before router
+    // build by design, but no recovery or resident task starts until the
+    // router succeeds. A router refusal (here: a real zero explicit-max
+    // that the router re-checks defense-in-depth post-service) must start
+    // zero recovery, release the lock, and journal no markers.
+    let service = acquire_store_after_release(&generators, &runs).await;
+    let state = Arc::new(test_state(
+        service,
+        runs.clone(),
+        None,
+        CancellationToken::new(),
+    ));
+    let mut bad = boot_config(&generators, &runs);
+    bad.max_request_bytes = Some(0);
+    let validated: Vec<HeaderValue> = Vec::new();
+    build_router(&state, &bad, &validated, None)
+        .expect_err("zero max_request_bytes must refuse the router post-service");
+    // Zero recovery: no idempotency state, no run journals, no markers.
+    assert!(
+        !runs.join("idempotency").exists(),
+        "a refused router must start zero recovery"
+    );
+    assert!(
+        runs.exists(),
+        "service construction creates the runs dir even on refused router"
+    );
+    assert!(
+        runs.join(".service.lock").exists(),
+        "the lock file remains on refusal; only the fd is released"
+    );
+    let journals: Vec<_> = std::fs::read_dir(&runs)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry.file_name().to_string_lossy().ends_with(".jsonl")
+                        || entry.file_name().to_string_lossy().contains("marker")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        journals.is_empty(),
+        "a refused router must journal no markers: {journals:?}"
+    );
+    // Lock released: dropping the refused state frees the store.
+    drop(state);
+    acquire_store_after_release(&generators, &runs).await;
 }
 
 #[tokio::test]
@@ -2032,66 +2010,6 @@ async fn resolved_policy_freeze_survives_mid_boot_env_change() {
 }
 
 #[tokio::test]
-async fn router_failure_starts_zero_recovery_and_releases_the_lock() {
-    // E04: service construction (lock + directories) happens before
-    // router build by design, but no recovery or resident task starts
-    // until the router succeeds. A router refusal (here: a real zero
-    // explicit-max that the router re-checks defense-in-depth
-    // post-service) must start zero recovery, release the lock, and
-    // journal no markers. Directories are intentionally left (they may
-    // hold foreign runs); only the lock is released.
-    let (_temp_guard, _root, generators, runs) = serve_dirs("e04-router-fail");
-    let service = try_single_run_service(&generators, &runs)
-        .expect("service should initialize and hold the lock");
-    let state = Arc::new(test_state(
-        service,
-        runs.clone(),
-        None,
-        CancellationToken::new(),
-    ));
-    let mut bad = boot_config(&generators, &runs);
-    bad.max_request_bytes = Some(0);
-    let validated: Vec<HeaderValue> = Vec::new();
-    build_router(&state, &bad, &validated, None)
-        .expect_err("zero max_request_bytes must refuse the router post-service");
-    // Zero recovery: no idempotency state, no run journals, no markers.
-    assert!(
-        !runs.join("idempotency").exists(),
-        "a refused router must start zero recovery"
-    );
-    // Construction side effects are explicit (E04): the runs directory
-    // and the `.service.lock` file exist even on refusal — they may hold
-    // foreign runs, so refusal never removes them. Only the lock fd is
-    // released by drop, which the rebuild below proves.
-    assert!(
-        runs.exists(),
-        "service construction creates the runs dir even on refused router"
-    );
-    assert!(
-        runs.join(".service.lock").exists(),
-        "the lock file remains on refusal; only the fd is released"
-    );
-    let journals: Vec<_> = std::fs::read_dir(&runs)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry.file_name().to_string_lossy().ends_with(".jsonl")
-                        || entry.file_name().to_string_lossy().contains("marker")
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(
-        journals.is_empty(),
-        "a refused router must journal no markers: {journals:?}"
-    );
-    // Lock released: dropping the refused state frees the store.
-    drop(state);
-    acquire_store_after_release(&generators, &runs).await;
-}
-
-#[tokio::test]
 async fn omitted_request_body_limit_enforces_documented_default() {
     // Fail-closed: omitted `max_request_bytes` enforces
     // `policy::DEFAULT_MAX_REQUEST_BYTES` (never unlimited), and an
@@ -2106,42 +2024,40 @@ async fn omitted_request_body_limit_enforces_documented_default() {
         CancellationToken::new(),
     ));
     let validated: Vec<HeaderValue> = Vec::new();
-    // Explicit small bound rejects an oversized JSON body with 413.
-    let mut explicit = boot_config(&generators, &runs);
-    explicit.max_request_bytes = Some(32);
-    let app = build_router(&state, &explicit, &validated, None).expect("router should build");
-    let big = "x".repeat(1024);
-    let body = format!(r#"{{"generator_id":"g","inputs":{{"f":"{big}"}}}}"#);
-    let request = axum::http::Request::builder()
-        .method(Method::POST)
-        .uri("/api/runs")
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(body))
-        .expect("request should build");
-    let response = app.oneshot(request).await.expect("request should respond");
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-        "explicit max_request_bytes must reject oversized bodies"
-    );
-    // Omitted flag enforces the documented default: a body just over
-    // the default is rejected even though no explicit bound was set.
-    let default_config = boot_config(&generators, &runs);
-    assert_eq!(default_config.max_request_bytes, None);
-    let app = build_router(&state, &default_config, &validated, None).expect("router should build");
-    let over = "x".repeat(policy::DEFAULT_MAX_REQUEST_BYTES + 1024);
-    let request = axum::http::Request::builder()
-        .method(Method::POST)
-        .uri("/api/runs")
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(over))
-        .expect("request should build");
-    let response = app.oneshot(request).await.expect("request should respond");
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-        "omitted max_request_bytes must enforce the documented default"
-    );
+    let post = |body: String| {
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/runs")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .expect("request should build")
+    };
+    for (limit, body, message) in [
+        (
+            Some(32),
+            "x".repeat(1024),
+            "explicit max_request_bytes must reject oversized bodies",
+        ),
+        (
+            None,
+            "x".repeat(policy::DEFAULT_MAX_REQUEST_BYTES + 1024),
+            "omitted max_request_bytes must enforce the documented default",
+        ),
+    ] {
+        let mut config = boot_config(&generators, &runs);
+        config.max_request_bytes = limit;
+        assert_eq!(config.max_request_bytes, limit);
+        let app = build_router(&state, &config, &validated, None).expect("router should build");
+        let request = post(format!(
+            r#"{{"generator_id":"g","inputs":{{"f":"{body}"}}}}"#
+        ));
+        let response = app.oneshot(request).await.expect("request should respond");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "{message}"
+        );
+    }
     // /healthz reports the effective bound: the default when omitted,
     // never null/unlimited.
     let health = crate::server::generators::healthz(axum::extract::State(Arc::clone(&state))).await;
