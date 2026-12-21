@@ -703,10 +703,11 @@ async fn a_late_spawn_for_a_nonqueued_run_releases_its_lease_and_store() {
 }
 
 #[tokio::test]
-async fn adopting_an_orphaned_run_restores_its_pending_question() {
-    // E03: a disk adopt must fold the journal so accepted answers and
-    // the pending prompt survive instead of being reset to Queued.
-    let root = temp_run_dir("adopt-pending-question");
+async fn waiting_run_survives_gc_shutdown_restart_and_adoption() {
+    // E05/E03: GC must keep a waiting run, shutdown must leave durable state,
+    // and a fresh process must rebuild, adopt after eviction and continue it.
+    let root = temp_run_dir("waiting-rehydrate");
+    let _guard = TempGuard(root.clone());
     let generator = root.join("generator");
     let runs = root.join("runs");
     write_workspace_generator(
@@ -722,24 +723,61 @@ content = "Continue?"
 options = ["yes"]
 "#,
     );
-    let service = test_service(vec![root], runs.clone());
+    let service = test_service(vec![root.clone()], runs.clone());
     let request = || start("generator");
     let reserved = "generator-adopt-1".to_string();
     let id = service
         .start_run_with_id(request(), Some(reserved.clone()))
         .await
-        .expect("first start should win");
-    let waiting = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
-    let question = waiting.question.expect("run should expose its question");
+        .expect("interactive run should start");
+    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
+    let question = snapshot
+        .question
+        .expect("run should have a pending question");
+    assert!(
+        gc_run_directories(
+            &runs,
+            0,
+            0,
+            true,
+            policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES
+        )
+        .expect("GC should inspect runs")
+        .is_empty(),
+        "GC must not delete a waiting run"
+    );
+    assert!(runs.join(&id).is_dir());
+    service.mark_shutting_down();
+    assert_eq!(
+        service
+            .snapshot(id.clone())
+            .await
+            .expect("settled snapshot")
+            .state,
+        RunStatus::Waiting,
+        "shutdown must not rewrite a still-durable waiting run"
+    );
+    drop(service);
+
+    let restored = test_service(vec![root], runs.clone());
+    let snapshot = restored
+        .snapshot(id.clone())
+        .await
+        .expect("rehydrated snapshot should exist");
+    assert_eq!(snapshot.state, RunStatus::Waiting);
+    assert_eq!(
+        snapshot.question.as_ref().map(|item| &item.id),
+        Some(&question.id)
+    );
     // Waiting is published before the original engine task releases its
     // execution lease. Wait for that release before evicting the record, so
     // adoption starts from a genuinely orphaned run instead of racing the
     // original driver.
     wait_for_run_execution_lease(&runs.join(&id)).await;
-    service.inner.runs.write().await.remove(&id);
+    restored.inner.runs.write().await.remove(&id);
     // A run evicted from memory must still display its durable pending
     // question instead of an empty queued snapshot.
-    let disk_only = service
+    let disk_only = restored
         .snapshot(id.clone())
         .await
         .expect("disk-only snapshot should exist");
@@ -749,14 +787,14 @@ options = ["yes"]
         Some(&question.id),
         "the durable pending question must survive without an in-memory record"
     );
-    let adopted = service
+    let adopted = restored
         .start_run_with_id(request(), Some(reserved))
         .await
         .expect("adoption should succeed");
     assert_eq!(adopted, id);
-    let restored = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
+    let readopted = wait_for_snapshot(&restored, &id, RunStatus::Waiting).await;
     assert_eq!(
-        restored
+        readopted
             .question
             .as_ref()
             .map(|question| question.id.as_str()),
@@ -767,11 +805,11 @@ options = ["yes"]
     // publishing Waiting; wait for that release instead of for a fixed span
     // of time, so the test does not depend on the machine's speed.
     wait_for_run_execution_lease(&runs.join(&id)).await;
-    service
+    restored
         .answer(id.clone(), question.id, answer("yes"))
         .await
         .expect("answer should resume the adopted run");
-    let terminal = wait_for_terminal_snapshot(&service, &id).await;
+    let terminal = wait_for_terminal_snapshot(&restored, &id).await;
     assert_eq!(terminal.state, RunStatus::Succeeded);
 }
 
@@ -880,15 +918,16 @@ options = ["yes"]
 }
 
 #[tokio::test]
-async fn fork_adoption_requires_the_same_source() {
+async fn fork_readmission_converges_on_the_recorded_source() {
     // E03: re-admitting an adopted fork converges on the fork made from
-    // the recorded source; a different source is refused.
+    // the recorded source.
     let runs = temp_run_dir("fork-adopt-source");
-    let generators = fixture_generators();
-    let service = test_service(vec![generators.clone()], runs.clone());
+    let service = test_service(vec![fixture_generators()], runs.clone());
     let source = start_ask_user_and_answer(&service, "brief").await;
-    let terminal = wait_for_terminal_snapshot(&service, &source).await;
-    assert_eq!(terminal.state, RunStatus::Succeeded);
+    assert_eq!(
+        wait_for_terminal_snapshot(&service, &source).await.state,
+        RunStatus::Succeeded
+    );
     let source_dir = service
         .run_dir_for(&source)
         .await
@@ -905,74 +944,6 @@ async fn fork_adoption_requires_the_same_source() {
         .await
         .expect("identical fork should adopt");
     assert_eq!(adopted, fork);
-    // A fork id bound to another source must not be re-adopted.
-    let other = start_ask_user_and_answer(&service, "brief").await;
-    let terminal = wait_for_terminal_snapshot(&service, &other).await;
-    assert_eq!(terminal.state, RunStatus::Succeeded);
-    // The seed identity (contract, inputs, priority, parent) is
-    // asserted directly against a fork journal so no engine timing can
-    // hide a mismatch behind terminal convergence.
-    let contract = contract::Contract::load_with_operational_limits(
-        generators.join("ask-user"),
-        &policy::OperationalLimits::default(),
-    )
-    .expect("contract loads");
-    let fork_dir = runs.join("unit-fork");
-    let fork_meta = crate::summaries::run_meta_dir(&fork_dir);
-    std::fs::create_dir_all(&fork_meta).expect("fork meta");
-    let event = queued_event(
-        "unit-fork",
-        "ask-user@0.1.0",
-        generators.join("ask-user").as_str(),
-        &contract.sha256,
-        Some(&source),
-    );
-    write_fixture_journal(&fork_meta, &format!("{event}\n"));
-    let empty = BTreeMap::new();
-    // Single-read proof: materialize one snapshot, then seed purely
-    // from it (no second journal read).
-    let snapshot = adopt_snapshot(&fork_dir);
-    let seed =
-        |inputs: &BTreeMap<String, Value>, sha: &str, priority: i32, parent: Option<&str>| {
-            seed_snapshot(&snapshot, inputs, sha, priority, parent, &empty)
-        };
-    assert!(
-        seed(&empty, &contract.sha256, 0, Some(&source))
-            .expect("matching identity should seed")
-            .is_some(),
-        "seed should exist"
-    );
-    for (label, inputs, sha, priority, parent) in [
-        ("contract", &empty, "other-sha", 0, Some(source.as_str())),
-        (
-            "inputs",
-            &BTreeMap::from([("extra".to_string(), json!(1))]),
-            contract.sha256.as_str(),
-            0,
-            Some(source.as_str()),
-        ),
-        (
-            "priority",
-            &empty,
-            contract.sha256.as_str(),
-            1,
-            Some(source.as_str()),
-        ),
-        (
-            "parent",
-            &empty,
-            contract.sha256.as_str(),
-            0,
-            Some(other.as_str()),
-        ),
-    ] {
-        let error = seed(inputs, sha, priority, parent)
-            .expect_err(&format!("a {label} mismatch must conflict"));
-        assert!(
-            matches!(error, ApiError::Conflict { .. }),
-            "a {label} mismatch must be a conflict: {error}"
-        );
-    }
     drop(service);
 }
 
@@ -1078,16 +1049,19 @@ fn adoption_seed_enforces_identity_and_keeps_accepted_answers() {
         &runs.join("g-fork-1"),
         &[event(1, "source", json!({"stale": "answer"})), fork_event],
     );
-    seed_snapshot(
-        &snapshot,
-        &empty,
-        &crate::DIRECT_FIXTURE.sha256,
-        0,
-        Some("source"),
-        &empty,
-    )
-    .expect("seeding with the fork's own values should succeed")
-    .expect("the run is not terminal");
+    assert!(
+        seed_snapshot(
+            &snapshot,
+            &empty,
+            &crate::DIRECT_FIXTURE.sha256,
+            0,
+            Some("source"),
+            &empty,
+        )
+        .expect("seeding with the fork's own values should succeed")
+        .is_some(),
+        "the fork's own identity should seed"
+    );
     let foreign = BTreeMap::from([("foreign".to_string(), json!("answer"))]);
     let error = seed_snapshot(
         &snapshot,
@@ -1102,6 +1076,41 @@ fn adoption_seed_enforces_identity_and_keeps_accepted_answers() {
         error.to_string().contains("different answers"),
         "the refusal must name the mismatch: {error}"
     );
+
+    // Contract, inputs, priority and parent are identity too: each mismatch
+    // must be refused while the matching identity above seeds.
+    let extra_inputs = BTreeMap::from([("extra".to_string(), json!(1))]);
+    for (label, inputs, sha, priority, parent) in [
+        ("contract", &empty, "other-sha", 0, Some("source")),
+        (
+            "inputs",
+            &extra_inputs,
+            crate::DIRECT_FIXTURE.sha256.as_str(),
+            0,
+            Some("source"),
+        ),
+        (
+            "priority",
+            &empty,
+            crate::DIRECT_FIXTURE.sha256.as_str(),
+            1,
+            Some("source"),
+        ),
+        (
+            "parent",
+            &empty,
+            crate::DIRECT_FIXTURE.sha256.as_str(),
+            0,
+            Some("other-source"),
+        ),
+    ] {
+        let error = seed_snapshot(&snapshot, inputs, sha, priority, parent, &empty)
+            .expect_err(&format!("a {label} mismatch must conflict"));
+        assert!(
+            matches!(error, ApiError::Conflict { .. }),
+            "a {label} mismatch must be a conflict: {error}"
+        );
+    }
 
     // Single-read proof: the run directory is removed after adoption, so
     // any second journal read would fail. Seed, fork inputs and fold all
@@ -1285,17 +1294,27 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
 }
 
 #[test]
-fn checkpoint_fork_does_not_restore_a_file_removed_after_its_success_pin() {
+fn checkpoint_fork_projects_latest_file_pins_without_carrying_prompts() {
     use sha2::{Digest as _, Sha256};
 
+    let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let stage = |root: &Utf8Path, blobs: &[&[u8]], events: &[Value]| {
+        let source_dir = root.join("source");
+        let source_meta = run_meta_dir(&source_dir);
+        std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source metadata");
+        for blob in blobs {
+            std::fs::write(source_meta.join("checkpoint-blobs").join(sha(blob)), blob)
+                .expect("checkpoint blob");
+        }
+        write_history(&source_meta, events);
+        (source_dir, source_meta)
+    };
+
+    // A later removal supersedes an earlier success pin.
     let root = temp_run_dir("fork-remove-after-pin");
     let _guard = TempGuard(root.clone());
-    let source_dir = root.join("source");
-    let source_meta = run_meta_dir(&source_dir);
-    std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source metadata");
     let bytes = b"previously pinned bytes";
-    let digest = hex::encode(Sha256::digest(bytes));
-    std::fs::write(source_meta.join("checkpoint-blobs").join(&digest), bytes).expect("pinned blob");
+    let digest = sha(bytes);
     let events = [
         json!({
             "t":"run_queued", "ts":"2026-01-01T00:00:00Z", "seq":1,
@@ -1318,11 +1337,9 @@ fn checkpoint_fork_does_not_restore_a_file_removed_after_its_success_pin() {
             "node":"agent", "removed_files":["out.txt"], "written_files":[]
         }),
     ];
-    write_history(&source_meta, &events);
-
+    let (source_dir, _) = stage(&root, &[bytes.as_slice()], &events);
     let fork_dir = root.join("fork");
     prepare_fork_checkpoint(&source_dir, "source", &fork_dir, "fork", 3);
-
     assert!(
         !run_workspace_dir(&fork_dir).join("out.txt").exists(),
         "the later removal must supersede the earlier success pin"
@@ -1331,27 +1348,14 @@ fn checkpoint_fork_does_not_restore_a_file_removed_after_its_success_pin() {
         .expect("forked journal should fold");
     assert!(state.removed_files.contains("out.txt"));
     assert!(!state.latest_file_pins.contains_key("out.txt"));
-}
 
-#[test]
-fn confirmation_file_revision_is_restored_in_fork_without_pending_prompt() {
-    use sha2::{Digest as _, Sha256};
-
+    // Confirmation and question file revisions are restored, but the pending
+    // prompt they belonged to does not cross the fork.
     let runs = temp_run_dir("fork-confirmation-file-pin");
-    let source_dir = runs.join("source");
-    let source_meta = run_meta_dir(&source_dir);
-    std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source meta");
     let bytes = b"written before confirmation";
-    let digest = hex::encode(Sha256::digest(bytes));
-    std::fs::write(source_meta.join("checkpoint-blobs").join(&digest), bytes)
-        .expect("confirmation blob");
+    let digest = sha(bytes);
     let asked = b"written before the question";
-    let asked_digest = hex::encode(Sha256::digest(asked));
-    std::fs::write(
-        source_meta.join("checkpoint-blobs").join(&asked_digest),
-        asked,
-    )
-    .expect("question blob");
+    let asked_digest = sha(asked);
     let events = [
         queued_event(
             "source",
@@ -1387,8 +1391,7 @@ fn confirmation_file_revision_is_restored_in_fork_without_pending_prompt() {
             "files": [{"path": "artifact.txt", "sha256": digest}]
         }),
     ];
-    write_history(&source_meta, &events);
-
+    let (source_dir, _) = stage(&runs, &[bytes.as_slice(), asked.as_slice()], &events);
     let fork_id = "fork-confirmation";
     let fork_dir = runs.join(fork_id);
     prepare_fork_checkpoint(&source_dir, "source", &fork_dir, fork_id, 3);
@@ -2103,67 +2106,6 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
     );
 }
 
-#[tokio::test]
-async fn waiting_run_survives_gc_and_rehydrates_after_restart() {
-    // E05: GC must keep a waiting run, and shutdown must leave durable
-    // state that a fresh process on the same runs directory can rebuild
-    // and continue.
-    let root = temp_run_dir("waiting-rehydrate");
-    let _guard = TempGuard(root.clone());
-    let generators = fixture_generators();
-    let runs = root.join("runs");
-    let service = test_service(vec![generators.clone()], runs.clone());
-    let id = service
-        .start_run(start("ask-user"))
-        .await
-        .expect("interactive run should start");
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
-    let question = snapshot
-        .question
-        .expect("run should have a pending question");
-    assert!(
-        gc_run_directories(
-            &runs,
-            0,
-            0,
-            true,
-            policy::DEFAULT_MAX_DIRECTORY_SCAN_ENTRIES
-        )
-        .expect("GC should inspect runs")
-        .is_empty(),
-        "GC must not delete a waiting run"
-    );
-    assert!(runs.join(&id).is_dir());
-    service.mark_shutting_down();
-    assert_eq!(
-        service
-            .snapshot(id.clone())
-            .await
-            .expect("settled snapshot")
-            .state,
-        RunStatus::Waiting,
-        "shutdown must not rewrite a still-durable waiting run"
-    );
-    drop(service);
-
-    let restored = test_service(vec![generators], runs);
-    let snapshot = restored
-        .snapshot(id.clone())
-        .await
-        .expect("rehydrated snapshot should exist");
-    assert_eq!(snapshot.state, RunStatus::Waiting);
-    assert_eq!(
-        snapshot.question.as_ref().map(|item| &item.id),
-        Some(&question.id)
-    );
-    restored
-        .answer(id.clone(), question.id, answer("brief"))
-        .await
-        .expect("rehydrated run should accept its answer");
-    let snapshot = wait_for_terminal_snapshot(&restored, &id).await;
-    assert_eq!(snapshot.state, RunStatus::Succeeded);
-}
-
 fn fork_service(generators: Utf8PathBuf, runs: Utf8PathBuf, mode: RunStoreMode) -> LocalService {
     LocalService::with_generator_roots_policy_and_store_mode(
         vec![generators],
@@ -2205,7 +2147,7 @@ fn latest_event_seq(run_dir: &Utf8Path, kind: &str) -> u64 {
 }
 
 #[tokio::test]
-async fn shared_fork_resolves_source_eligibility_from_durable_state() {
+async fn shared_fork_uses_durable_source_state_and_converges_prepared_adoption() {
     let root = temp_run_dir("fork-shared-source-authority");
     let _guard = TempGuard(root.clone());
     let generators = fixture_generators();
@@ -2245,8 +2187,19 @@ async fn shared_fork_resolves_source_eligibility_from_durable_state() {
     );
     drop(held_source_lease);
 
-    // The owner durably settles the source while the peer's cache stays
-    // stale at Running.
+    // Prepare a child at the waiting checkpoint, then settle the source in its
+    // owner while the peer's cache stays stale at Running.
+    let fork_id = "ask-user-fork-adopt-after-source-settles";
+    let request = fork_at(latest_event_seq(&source_dir, "run_waiting"));
+    assert_eq!(
+        peer.fork_run_with_id(&source, request.clone(), Some(fork_id.into()))
+            .await
+            .expect("initial fork should prepare"),
+        fork_id
+    );
+    wait_for_snapshot(&peer, fork_id, RunStatus::Waiting).await;
+    let child_dir = peer.run_dir_for(fork_id).await.expect("fork directory");
+    wait_for_run_execution_lease(&child_dir).await;
     peer.inner
         .runs
         .write()
@@ -2261,7 +2214,7 @@ async fn shared_fork_resolves_source_eligibility_from_durable_state() {
             answer("brief"),
         )
         .await
-        .expect("owner should accept answer");
+        .expect("source answer should be accepted");
     assert_eq!(
         wait_for_terminal_snapshot(&owner, &source).await.state,
         RunStatus::Succeeded
@@ -2271,6 +2224,25 @@ async fn shared_fork_resolves_source_eligibility_from_durable_state() {
         RunStatus::Running,
         "peer cache must remain stale after owner settlement"
     );
+    // Remove the peer's child record to force durable child adoption. The
+    // source lease is deliberately busy: this retry must not revalidate the
+    // source after the checkpoint was already copied and journaled.
+    peer.inner.runs.write().await.remove(fork_id);
+    let held_source_lease = crate::run_dirs::try_lock_run_execution(&source_dir)
+        .expect("source lease should be readable")
+        .expect("terminal source lease should be held by the test");
+    assert_eq!(
+        peer.fork_run_with_id(&source, request, Some(fork_id.into()))
+            .await
+            .expect("prepared child adoption must converge independently of source state"),
+        fork_id
+    );
+    assert!(
+        crate::run_dirs::try_lock_run_execution(&source_dir)
+            .expect("source lease probe should work")
+            .is_none()
+    );
+    drop(held_source_lease);
 
     let checkpoint = latest_event_seq(&source_dir, "step_finished");
     let held_source_lease = crate::run_dirs::try_lock_run_execution(&source_dir)
@@ -2336,68 +2308,6 @@ async fn shared_fork_resolves_source_eligibility_from_durable_state() {
         "corrupt source journal must propagate as an API error: {error}"
     );
     assert!(!runs.join(corrupt_child).exists());
-}
-
-#[tokio::test]
-async fn shared_fork_adoption_converges_after_source_settles() {
-    let root = temp_run_dir("fork-shared-adopt-after-source-settles");
-    let _guard = TempGuard(root.clone());
-    let generators = fixture_generators();
-    let runs = root.join("runs");
-    let (owner, source, waiting, source_dir) =
-        waiting_shared_source(generators.clone(), runs.clone()).await;
-    let peer = fork_service(generators, runs.clone(), RunStoreMode::SharedFilesystem);
-    let fork_id = "ask-user-fork-adopt-after-source-settles";
-    let request = fork_at(latest_event_seq(&source_dir, "run_waiting"));
-    assert_eq!(
-        peer.fork_run_with_id(&source, request.clone(), Some(fork_id.into()))
-            .await
-            .expect("initial fork should prepare"),
-        fork_id
-    );
-    wait_for_snapshot(&peer, fork_id, RunStatus::Waiting).await;
-    let child_dir = peer.run_dir_for(fork_id).await.expect("fork directory");
-    wait_for_run_execution_lease(&child_dir).await;
-
-    // Make the peer's source cache stale and settle the source in its owner.
-    peer.inner
-        .runs
-        .write()
-        .await
-        .get_mut(&source)
-        .expect("peer should track source")
-        .state = RunStatus::Running;
-    owner
-        .answer(
-            source.clone(),
-            waiting.question.expect("source question").id,
-            answer("brief"),
-        )
-        .await
-        .expect("source answer should be accepted");
-    assert_eq!(
-        wait_for_terminal_snapshot(&owner, &source).await.state,
-        RunStatus::Succeeded
-    );
-    // Remove the peer's child record to force durable child adoption. The
-    // source lease is deliberately busy: this retry must not revalidate the
-    // source after the checkpoint was already copied and journaled.
-    peer.inner.runs.write().await.remove(fork_id);
-    let held_source_lease = crate::run_dirs::try_lock_run_execution(&source_dir)
-        .expect("source lease should be readable")
-        .expect("terminal source lease should be held by the test");
-    assert_eq!(
-        peer.fork_run_with_id(&source, request, Some(fork_id.into()))
-            .await
-            .expect("prepared child adoption must converge independently of source state"),
-        fork_id
-    );
-    assert!(
-        crate::run_dirs::try_lock_run_execution(&source_dir)
-            .expect("source lease probe should work")
-            .is_none()
-    );
-    drop(held_source_lease);
 }
 
 #[tokio::test]
