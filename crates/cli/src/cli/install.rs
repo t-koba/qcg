@@ -71,7 +71,8 @@ pub(crate) fn reap_install_tmps_before(
                 continue;
             }
         };
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             // Non-UTF8 names never match a sweep prefix via lossy conversion (E14).
             continue;
         };
@@ -80,16 +81,11 @@ pub(crate) fn reap_install_tmps_before(
         }
         // `parent` is UTF-8 and `name` came from `to_str`, so the joined path
         // is UTF-8 by construction.
-        let path = parent.join(name.as_str());
-        // `file_type` never follows a link; an unreadable entry is reported
-        // instead of being silently kept.
-        if let Err(error) = entry.file_type() {
-            failures.push(format!("failed to inspect `{name}`: {error}"));
-            continue;
-        }
+        let path = parent.join(name);
         // Symlinks are never followed: `symlink_metadata` reads the link
         // itself, never its target, so the age gate cannot inspect outside
-        // the install tree. An entry whose age cannot be read is kept
+        // the install tree. An entry that cannot be inspected is reported,
+        // never silently kept; an entry whose age cannot be read is kept
         // (unreadable age never proves staleness). The age gate applies to
         // every entry including same-process ones: the pid only proves which
         // process created an entry, never that it is dead, so a concurrent
@@ -97,11 +93,14 @@ pub(crate) fn reap_install_tmps_before(
         // sibling's sweep. `remove_owned_path` below likewise never follows
         // links: it unlinks a symlink itself and removes directories with
         // `remove_dir_all`.
-        let old_enough = std::fs::symlink_metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .map(|mtime| mtime <= cutoff)
-            .unwrap_or(false);
-        if !old_enough {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                failures.push(format!("failed to inspect `{name}`: {error}"));
+                continue;
+            }
+        };
+        if !metadata.modified().is_ok_and(|mtime| mtime <= cutoff) {
             continue;
         }
         if let Err(error) = remove_owned_path(&path) {
@@ -128,9 +127,10 @@ pub(crate) fn reap_stale_install_tmps(
     // young; saturating to "now" fails the sweep closed (removes nothing)
     // instead of wiping live staging. Fresh entries always survive,
     // including same-process ones: only age proves staleness.
-    let cutoff = std::time::SystemTime::now()
+    let now = std::time::SystemTime::now();
+    let cutoff = now
         .checked_sub(std::time::Duration::from_secs(3600))
-        .unwrap_or_else(std::time::SystemTime::now);
+        .unwrap_or(now);
     reap_install_tmps_before(generators_dir, ".install-temp-", cutoff)?;
     reap_install_backup_siblings(generators_dir, cutoff, operational_limits)?;
     if let Ok(parent) = Utf8PathBuf::from_path_buf(std::env::temp_dir()) {
@@ -260,12 +260,11 @@ pub(crate) async fn install(
     // pre-commit instead of leaving a committed parent behind with a rerun
     // demand. A direct install is not exempt from the closure invariant.
     let parent_id = staged.contract.manifest.generator.id.clone();
-    let mut visiting = BTreeSet::new();
-    let mut selected = Selected::new();
-    visiting.insert((
+    let mut visiting = BTreeSet::from([(
         parent_id.clone(),
         staged.contract.manifest.generator.version.clone(),
-    ));
+    )]);
+    let mut selected = Selected::new();
     let staged_closure = stage_closure_for_manifest(
         config,
         &staged.contract.manifest,
