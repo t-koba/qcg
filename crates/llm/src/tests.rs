@@ -68,6 +68,85 @@ async fn incomplete_terminal(terminal: Value) -> ChatResponse {
         .expect("incomplete is a terminal response")
 }
 
+/// Drives one complete Anthropic SSE turn for `content` through a fresh
+/// HTTP stream accumulator and returns the finished response.
+async fn anthropic_stream_turn(
+    content: Value,
+    stop_reason: &str,
+    usage: Value,
+    output_tokens: u64,
+) -> Result<ChatResponse, LlmError> {
+    let (events, _receiver) = mpsc::channel(16);
+    let mut accumulator = stream_accumulator(ApiFlavor::AnthropicMessages);
+    accumulator
+        .ingest(
+            json!({ "type": "message_start", "message": { "usage": usage } }),
+            &events,
+        )
+        .await
+        .expect("message start should ingest");
+    for (index, block) in content
+        .as_array()
+        .expect("content is an array")
+        .iter()
+        .enumerate()
+    {
+        let mut start = block.clone();
+        if block["type"] == "tool_use" {
+            start["input"] = json!({});
+        } else if block["type"] == "text" {
+            start["text"] = json!("");
+        }
+        accumulator
+            .ingest(
+                json!({ "type": "content_block_start", "index": index, "content_block": start }),
+                &events,
+            )
+            .await
+            .expect("block start should ingest");
+        let delta = match block["type"].as_str() {
+            Some("text") => Some(json!({
+                "type": "content_block_delta", "index": index,
+                "delta": { "type": "text_delta", "text": block["text"] }
+            })),
+            Some("tool_use") => Some(json!({
+                "type": "content_block_delta", "index": index,
+                "delta": { "type": "input_json_delta", "partial_json": block["input"].to_string() }
+            })),
+            _ => None,
+        };
+        if let Some(delta) = delta {
+            accumulator
+                .ingest(delta, &events)
+                .await
+                .expect("block delta should ingest");
+        }
+        accumulator
+            .ingest(
+                json!({ "type": "content_block_stop", "index": index }),
+                &events,
+            )
+            .await
+            .expect("block stop should ingest");
+    }
+    accumulator
+        .ingest(
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason },
+                "usage": { "output_tokens": output_tokens }
+            }),
+            &events,
+        )
+        .await
+        .expect("message delta should ingest");
+    accumulator
+        .ingest(json!({ "type": "message_stop" }), &events)
+        .await
+        .expect("message stop should ingest");
+    accumulator.finish()
+}
+
 /// Captured HTTP request: the header block as text plus the raw body.
 type CapturedRequest = Arc<std::sync::Mutex<Option<(String, Vec<u8>)>>>;
 
@@ -266,7 +345,7 @@ fn tool_call_responses_parse_across_providers() {
 }
 
 #[test]
-fn tool_continuations_keep_provider_call_ids() {
+fn continuations_keep_provider_call_ids_and_reasoning_state() {
     let call = ChatToolCall {
         id: "call_1".into(),
         name: "fetch".into(),
@@ -290,10 +369,9 @@ fn tool_continuations_keep_provider_call_ids() {
     let anthropic = anthropic_messages(&request);
     assert_eq!(anthropic[0]["content"][0]["id"], "call_1");
     assert_eq!(anthropic[1]["content"][0]["tool_use_id"], "call_1");
-}
 
-#[test]
-fn responses_continuation_preserves_reasoning_state() {
+    // A Responses continuation also replays the provider's reasoning state in
+    // order, ahead of the tool result.
     let mut request = sample_request();
     request.system = None;
     request.messages = vec![
@@ -724,7 +802,8 @@ fn provider_payloads_map_explicit_invocation_policy() {
 }
 
 #[tokio::test]
-async fn chat_stream_accumulates_text_and_classifies_refusal() {
+async fn chat_stream_accumulates_text_and_validates_usage() {
+    // Text deltas accumulate and are published in order.
     let (events, mut receiver) = mpsc::channel(4);
     let mut accumulator = ChatCompletionAccumulator::default();
     accumulator
@@ -790,30 +869,6 @@ async fn chat_stream_accumulates_text_and_classifies_refusal() {
     assert_eq!(streamed.usage.output, direct.usage.output);
     assert!(matches!(&streamed.content[0], ChatContent::Text(text) if text == "Cannot comply"));
 
-    // Plain text with finish stop stays EndTurn: the flag must not leak.
-    let (events, _receiver) = mpsc::channel(4);
-    let mut accumulator = ChatCompletionAccumulator::default();
-    accumulator
-        .ingest(
-            &json!({
-                "choices": [{"delta": {"content": "hello"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 2, "completion_tokens": 1}
-            }),
-            &events,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        accumulator
-            .finish()
-            .expect("clean stream should finish")
-            .stop,
-        StopReason::EndTurn
-    );
-}
-
-#[tokio::test]
-async fn chat_stream_rejects_malformed_usage_with_direct_parity() {
     // Malformed required counts must fail on both paths instead of the
     // stream journaling fabricated zeros.
     for usage in [
@@ -846,11 +901,13 @@ async fn chat_stream_rejects_malformed_usage_with_direct_parity() {
             .unwrap();
         let error = accumulator
             .finish()
-            .expect_err("stream must reject malformed usage {usage}");
+            .expect_err("stream must reject malformed usage");
         assert!(error.to_string().contains("usage"), "{error}");
     }
-    // Valid zero counts stay accepted on both paths: required means
-    // present integers, not nonzero.
+
+    // Valid counts, explicit zeros included, stay accepted on both paths:
+    // required means present integers, not nonzero. A plain stop stays
+    // EndTurn, so the refusal flag never leaks.
     let direct = parse_chat_completions_response(json!({
         "choices": [{
             "message": { "content": "hello" },
@@ -875,6 +932,7 @@ async fn chat_stream_rejects_malformed_usage_with_direct_parity() {
     let streamed = accumulator
         .finish()
         .expect("stream must accept explicit zeros");
+    assert_eq!(streamed.stop, StopReason::EndTurn);
     assert_eq!(streamed.usage.input, 0);
     assert_eq!(streamed.usage.output, 0);
 }
@@ -1110,13 +1168,14 @@ fn anthropic_payload_forces_response_tool_choice() {
 
 #[tokio::test]
 async fn anthropic_schema_tool_is_text_on_both_paths() {
+    let content = json!([{
+        "type": "tool_use",
+        "id": "toolu_schema",
+        "name": "response",
+        "input": { "title": "structured" }
+    }]);
     let direct = parse_anthropic_response(json!({
-        "content": [{
-            "type": "tool_use",
-            "id": "toolu_schema",
-            "name": "response",
-            "input": { "title": "structured" }
-        }],
+        "content": content.clone(),
         "stop_reason": "tool_use",
         "usage": { "input_tokens": 8, "output_tokens": 3 }
     }))
@@ -1126,42 +1185,9 @@ async fn anthropic_schema_tool_is_text_on_both_paths() {
     );
     assert_eq!(direct.stop, StopReason::EndTurn);
 
-    let (events, _receiver) = mpsc::channel(4);
-    let mut accumulator = AnthropicAccumulator::default();
-    for event in [
-        json!({
-            "type": "message_start",
-            "message": { "usage": { "input_tokens": 8 } }
-        }),
-        json!({
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {
-                "type": "tool_use",
-                "id": "toolu_schema",
-                "name": "response"
-            }
-        }),
-        json!({
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "input_json_delta",
-                "partial_json": "{\"title\":\"structured\"}"
-            }
-        }),
-        json!({
-            "type": "message_delta",
-            "delta": { "stop_reason": "tool_use" },
-            "usage": { "output_tokens": 3 }
-        }),
-    ] {
-        accumulator
-            .ingest(&event, &events)
-            .await
-            .expect("stream event should parse");
-    }
-    let streamed = accumulator.finish().expect("stream should finish");
+    let streamed = anthropic_stream_turn(content, "tool_use", json!({ "input_tokens": 8 }), 3)
+        .await
+        .expect("stream should finish");
     assert_eq!(streamed.stop, StopReason::EndTurn);
     assert!(
         matches!(&streamed.content[0], ChatContent::Text(text) if text == "{\"title\":\"structured\"}")
@@ -1169,38 +1195,92 @@ async fn anthropic_schema_tool_is_text_on_both_paths() {
 }
 
 #[tokio::test]
-async fn responses_stream_terminal_handling_matches_direct_parsing() {
-    for (reason, expected) in [
-        ("max_output_tokens", StopReason::MaxTokens),
-        ("content_filter", StopReason::Refusal),
-    ] {
-        let terminal = json!({
+async fn responses_terminal_handling_matches_direct_parsing() {
+    let text_output = json!([{
+        "type": "message",
+        "content": [{ "type": "output_text", "text": "partial" }]
+    }]);
+    let incomplete = |reason: &str, output: Value| {
+        json!({
             "status": "incomplete",
             "incomplete_details": { "reason": reason },
-            "output": [{
-                "type": "message",
-                "content": [{ "type": "output_text", "text": "partial" }]
-            }],
+            "output": output,
             "usage": { "input_tokens": 10, "output_tokens": 5 }
-        });
+        })
+    };
+    // Reasoning consumed the budget before any text or call was produced,
+    // while input and reasoning costs were still incurred.
+    let mut reasoning_terminal = incomplete(
+        "max_output_tokens",
+        json!([{ "type": "reasoning", "encrypted_content": "opaque" }]),
+    );
+    reasoning_terminal["usage"]["output_tokens_details"] = json!({ "reasoning_tokens": 5 });
+    let mut empty_terminal = incomplete("max_output_tokens", json!([]));
+    empty_terminal["usage"]["output_tokens_details"] = json!({ "reasoning_tokens": 5 });
+    // Documented incomplete terminals: the stream keeps every fact the direct
+    // parser reports, including reasoning-only exhaustion with no content.
+    for (terminal, expected, usage, content_empty) in [
+        (
+            incomplete("max_output_tokens", text_output.clone()),
+            StopReason::MaxTokens,
+            (10, 5, 0),
+            false,
+        ),
+        (
+            incomplete("content_filter", text_output.clone()),
+            StopReason::Refusal,
+            (10, 5, 0),
+            false,
+        ),
+        (reasoning_terminal, StopReason::MaxTokens, (10, 5, 5), true),
+        (empty_terminal, StopReason::MaxTokens, (10, 5, 5), true),
+    ] {
         let direct = parse_responses_response(terminal.clone(), false, WebSearchBilling::Unknown)
             .expect("direct incomplete should parse");
         assert_eq!(direct.stop, expected);
+        assert_eq!(direct.content.is_empty(), content_empty);
+        assert_eq!(
+            (
+                direct.usage.input,
+                direct.usage.output,
+                direct.usage.reasoning
+            ),
+            usage
+        );
         let streamed = incomplete_terminal(terminal).await;
         assert_eq!(streamed.stop, direct.stop);
-        assert_eq!(streamed.usage.input, 10);
-        assert_eq!(streamed.usage.output, 5);
+        assert_eq!(
+            (
+                streamed.usage.input,
+                streamed.usage.output,
+                streamed.usage.reasoning
+            ),
+            usage
+        );
+        assert_eq!(streamed.content.is_empty(), content_empty);
         assert_eq!(streamed.content.len(), direct.content.len());
+    }
+    // The allowance is narrow: contentless completed and unknown statuses
+    // stay rejected even with usage present.
+    for terminal in [
+        json!({
+            "status": "completed",
+            "output": [],
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }),
+        incomplete("max_messages", json!([])),
+    ] {
+        assert!(
+            parse_responses_response(terminal, false, WebSearchBilling::Unknown).is_err(),
+            "contentless responses outside max_output_tokens exhaustion must fail"
+        );
     }
 
     let terminal = |reason: &str| {
         json!({
             "status": "incomplete",
             "incomplete_details": { "reason": reason },
-            "output": [{
-                "type": "message",
-                "content": [{ "type": "output_text", "text": "partial" }]
-            }],
+            "output": text_output.clone(),
             "usage": { "input_tokens": 1, "output_tokens": 1 }
         })
     };
@@ -1245,79 +1325,6 @@ async fn responses_stream_terminal_handling_matches_direct_parsing() {
         .finish()
         .expect_err("missing terminal must fail");
     assert!(error.to_string().contains("terminal response"), "{error}");
-}
-
-#[tokio::test]
-async fn reasoning_only_incomplete_preserves_usage_on_both_paths() {
-    // Documented terminal with no visible output: reasoning consumed the
-    // budget before any text or call was produced, while input and
-    // reasoning costs were still incurred.
-    for output in [
-        json!([{ "type": "reasoning", "encrypted_content": "opaque" }]),
-        json!([]),
-    ] {
-        let response = parse_responses_response(
-            json!({
-                "status": "incomplete",
-                "incomplete_details": { "reason": "max_output_tokens" },
-                "output": output,
-                "usage": {
-                    "input_tokens": 10,
-                    "output_tokens": 5,
-                    "output_tokens_details": { "reasoning_tokens": 5 }
-                }
-            }),
-            false,
-            WebSearchBilling::Unknown,
-        )
-        .expect("reasoning-only exhaustion should parse");
-        assert!(response.content.is_empty());
-        assert_eq!(response.stop, StopReason::MaxTokens);
-        assert_eq!(response.usage.input, 10);
-        assert_eq!(response.usage.output, 5);
-        assert_eq!(response.usage.reasoning, 5);
-    }
-    // The allowance is narrow: contentless completed and unknown statuses
-    // stay rejected even with usage present.
-    for terminal in [
-        json!({
-            "status": "completed",
-            "output": [],
-            "usage": { "input_tokens": 10, "output_tokens": 5 }
-        }),
-        json!({
-            "status": "incomplete",
-            "incomplete_details": { "reason": "max_messages" },
-            "output": [],
-            "usage": { "input_tokens": 10, "output_tokens": 5 }
-        }),
-    ] {
-        assert!(
-            parse_responses_response(terminal, false, WebSearchBilling::Unknown).is_err(),
-            "contentless responses outside max_output_tokens exhaustion must fail"
-        );
-    }
-
-    // The stream path preserves the same facts as the direct parser.
-    let terminal = json!({
-        "status": "incomplete",
-        "incomplete_details": { "reason": "max_output_tokens" },
-        "output": [{ "type": "reasoning", "encrypted_content": "opaque" }],
-        "usage": {
-            "input_tokens": 10,
-            "output_tokens": 5,
-            "output_tokens_details": { "reasoning_tokens": 5 }
-        }
-    });
-    let direct = parse_responses_response(terminal.clone(), false, WebSearchBilling::Unknown)
-        .expect("direct reasoning-only exhaustion should parse");
-    let streamed = incomplete_terminal(terminal).await;
-    assert!(streamed.content.is_empty());
-    assert_eq!(streamed.stop, StopReason::MaxTokens);
-    assert_eq!(streamed.stop, direct.stop);
-    assert_eq!(streamed.usage.input, 10);
-    assert_eq!(streamed.usage.output, 5);
-    assert_eq!(streamed.usage.reasoning, 5);
 }
 
 #[test]
@@ -1539,7 +1546,7 @@ fn credentialed_http_requires_https_except_for_loopback() {
 }
 
 #[tokio::test]
-async fn http_errors_neither_follow_redirects_nor_return_upstream_bodies() {
+async fn http_errors_never_expose_endpoint_or_upstream_bodies() {
     for (status, body, headers) in [
         (
             302,
@@ -1550,16 +1557,41 @@ async fn http_errors_neither_follow_redirects_nor_return_upstream_bodies() {
     ] {
         let (base_url, server) = spawn_http_response(status, body.into(), headers.into());
         let provider = http_provider("status", &base_url);
-        let request = transport_request();
 
         let error = provider
-            .complete(request)
+            .complete(transport_request())
             .await
             .expect_err("error responses must fail");
         assert_eq!(error.kind, LlmErrorKind::HttpStatus(status));
         assert!(!error.message.contains(body));
         server.join().expect("test server should stop");
     }
+
+    // An oversized body is refused before JSON parsing, naming the limit.
+    let body = r#"{"oversized":"sensitive upstream body"}"#;
+    let (base_url, server) = spawn_http_response(200, body.into(), "".into());
+    let mut spec = spec_with_base_url("bounded", &base_url);
+    spec.response_body_limit_bytes = Some(8);
+    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+
+    let error = provider
+        .complete(transport_request())
+        .await
+        .expect_err("an oversized response must fail closed");
+    assert_eq!(error.kind, LlmErrorKind::InvalidResponse);
+    assert!(error.message.contains("response_body_limit_bytes"));
+    assert!(!error.message.contains("sensitive upstream body"));
+    server.join().expect("test server should stop");
+
+    // Transport errors never carry the endpoint URL.
+    let provider = http_provider("network", "http://127.0.0.1:9/llm-network-test");
+    let error = provider
+        .complete(transport_request())
+        .await
+        .expect_err("closed endpoint should fail");
+    assert_eq!(error.kind, LlmErrorKind::Network);
+    assert!(!error.message.contains("127.0.0.1"));
+    assert!(!error.message.contains("llm-network-test"));
 }
 
 #[tokio::test]
@@ -1591,39 +1623,6 @@ async fn reflected_credential_is_never_returned() {
     server.join().expect("test server should stop");
 }
 
-#[tokio::test]
-async fn oversized_response_body_is_rejected_before_json_parsing() {
-    let body = r#"{"oversized":"sensitive upstream body"}"#.to_string();
-    let (base_url, server) = spawn_http_response(200, body, "".into());
-    let mut spec = spec_with_base_url("bounded", &base_url);
-    spec.response_body_limit_bytes = Some(8);
-    let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-    let request = transport_request();
-
-    let error = provider
-        .complete(request)
-        .await
-        .expect_err("an oversized response must fail closed");
-    assert_eq!(error.kind, LlmErrorKind::InvalidResponse);
-    assert!(error.message.contains("response_body_limit_bytes"));
-    assert!(!error.message.contains("sensitive upstream body"));
-    server.join().expect("test server should stop");
-}
-
-#[tokio::test]
-async fn reqwest_errors_do_not_expose_endpoint_url() {
-    let provider = http_provider("network", "http://127.0.0.1:9/llm-network-test");
-    let request = transport_request();
-
-    let error = provider
-        .complete(request)
-        .await
-        .expect_err("closed endpoint should fail");
-    assert_eq!(error.kind, LlmErrorKind::Network);
-    assert!(!error.message.contains("127.0.0.1"));
-    assert!(!error.message.contains("llm-network-test"));
-}
-
 #[test]
 fn unresolved_base_url_placeholder_is_a_configuration_error() {
     let mut spec = spec_with_base_url(
@@ -1643,7 +1642,7 @@ fn unresolved_base_url_placeholder_is_a_configuration_error() {
 }
 
 #[test]
-fn providers_file_rejects_unknown_keys_and_duplicates() {
+fn providers_file_rejects_invalid_rows_and_duplicates() {
     let parsed = ProvidersFile::parse(&format!(
         "{}{}",
         registry_row("a", "chat_completions", ""),
@@ -1669,54 +1668,9 @@ api = "chat_completions"
     );
     assert!(parsed.is_err());
     assert!(parsed.unwrap_err().contains("base_url"));
-}
 
-#[test]
-fn provider_models_declare_per_model_capabilities_and_pricing() {
-    let file = ProvidersFile::parse(&registry_row("openai", "chat_completions", "chat_token_limit_field = \"max_completion_tokens\"\ncapabilities = { tool_use = true, reasoning_effort = [\"low\", \"high\"] }\n\
-             \n\
-             [[provider.models]]\n\
-             id = \"gpt-5\"\n\
-             label = \"GPT-5\"\n\
-             reasoning_effort = [\"none\", \"high\"]\n\
-             input_cost_per_million_usd = 1.25\n\
-             output_cost_per_million_usd = 10.0\n\
-             context_tokens = 400000\n\
-             max_output_tokens = 128000\n\
-             \n\
-             [[provider.models]]\n\
-             id = \"gpt-5-mini\"\n\
-             enabled = false\n"))
-        .expect("model declarations must validate");
-    let provider = &file.provider[0];
-    let capabilities = provider.capabilities_for_model("gpt-5");
-    assert_eq!(
-        capabilities.reasoning_effort,
-        vec![ReasoningEffort::None, ReasoningEffort::High]
-    );
-    assert!(capabilities.tool_use);
-    let pricing = provider.pricing_for_model("gpt-5").expect("pricing");
-    assert_eq!(pricing.input_cost_per_million_usd, Some(1.25));
-    assert_eq!(pricing.output_cost_per_million_usd, Some(10.0));
-    assert!(
-        !provider
-            .model("gpt-5-mini")
-            .expect("declared model")
-            .is_enabled()
-    );
-    // Generic rows keep provider capabilities for undeclared models.
-    assert_eq!(
-        provider
-            .capabilities_for_model("undeclared")
-            .reasoning_effort,
-        vec![ReasoningEffort::Low, ReasoningEffort::High]
-    );
-    assert!(provider.pricing_for_model("undeclared").is_none());
-}
-
-#[test]
-fn provider_models_reject_invalid_declarations() {
     for (id, api, extra, expected) in [
+        // Per-model declarations are validated like row capabilities.
         (
             "openai",
             "chat_completions",
@@ -1741,16 +1695,7 @@ fn provider_models_reject_invalid_declarations() {
             "\n[[provider.models]]\nid = \"reasoner\"\nreasoning_effort = [\"high\"]\n",
             "max_completion_tokens",
         ),
-    ] {
-        let error = ProvidersFile::parse(&registry_row(id, api, extra))
-            .expect_err("invalid model must be rejected");
-        assert!(error.contains(expected), "{error}");
-    }
-}
-
-#[test]
-fn providers_file_rejects_invalid_capability_and_transport_combinations() {
-    for (id, api, extra, expected) in [
+        // Capabilities and transport options must match their API flavor.
         (
             "typo",
             "chat_completions",
@@ -1813,9 +1758,52 @@ fn providers_file_rejects_invalid_capability_and_transport_combinations() {
         ),
     ] {
         let error = ProvidersFile::parse(&registry_row(id, api, extra))
-            .expect_err("invalid provider combinations must fail validation");
+            .expect_err("invalid provider row must be rejected");
         assert!(error.contains(expected), "{error}");
     }
+}
+
+#[test]
+fn provider_models_declare_per_model_capabilities_and_pricing() {
+    let file = ProvidersFile::parse(&registry_row("openai", "chat_completions", "chat_token_limit_field = \"max_completion_tokens\"\ncapabilities = { tool_use = true, reasoning_effort = [\"low\", \"high\"] }\n\
+             \n\
+             [[provider.models]]\n\
+             id = \"gpt-5\"\n\
+             label = \"GPT-5\"\n\
+             reasoning_effort = [\"none\", \"high\"]\n\
+             input_cost_per_million_usd = 1.25\n\
+             output_cost_per_million_usd = 10.0\n\
+             context_tokens = 400000\n\
+             max_output_tokens = 128000\n\
+             \n\
+             [[provider.models]]\n\
+             id = \"gpt-5-mini\"\n\
+             enabled = false\n"))
+        .expect("model declarations must validate");
+    let provider = &file.provider[0];
+    let capabilities = provider.capabilities_for_model("gpt-5");
+    assert_eq!(
+        capabilities.reasoning_effort,
+        vec![ReasoningEffort::None, ReasoningEffort::High]
+    );
+    assert!(capabilities.tool_use);
+    let pricing = provider.pricing_for_model("gpt-5").expect("pricing");
+    assert_eq!(pricing.input_cost_per_million_usd, Some(1.25));
+    assert_eq!(pricing.output_cost_per_million_usd, Some(10.0));
+    assert!(
+        !provider
+            .model("gpt-5-mini")
+            .expect("declared model")
+            .is_enabled()
+    );
+    // Generic rows keep provider capabilities for undeclared models.
+    assert_eq!(
+        provider
+            .capabilities_for_model("undeclared")
+            .reasoning_effort,
+        vec![ReasoningEffort::Low, ReasoningEffort::High]
+    );
+    assert!(provider.pricing_for_model("undeclared").is_none());
 }
 
 #[test]
@@ -1851,7 +1839,7 @@ const INVALID_ANTHROPIC_DATES: &[&str] = &[
 ];
 
 #[test]
-fn anthropic_api_version_is_required_validated_and_resolved() {
+fn anthropic_version_fields_are_required_validated_and_anthropic_only() {
     let error = ProvidersFile::parse(&anthropic_row("anthropic-missing", ""))
         .expect_err("version is required");
     assert!(error.contains("must set `api_version`"), "{error}");
@@ -1877,40 +1865,71 @@ fn anthropic_api_version_is_required_validated_and_resolved() {
         "{error}"
     );
 
-    for version in INVALID_ANTHROPIC_DATES {
-        let extra = format!("api_version = \"{version}\"\n");
+    let error = ProvidersFile::parse(&registry_row(
+        "chat-rule",
+        "chat_completions",
+        "sampling_removed_api_version = \"2026-10-21\"\n",
+    ))
+    .expect_err("date-keyed rule is anthropic-only");
+    assert!(
+        error.contains("may only set `sampling_removed_api_version` for anthropic_messages"),
+        "{error}"
+    );
+
+    // Both version fields share the strict date validation; the sampling rule
+    // needs a valid api_version beside it.
+    for (field, version) in INVALID_ANTHROPIC_DATES.iter().flat_map(|version| {
+        [
+            ("api_version", *version),
+            ("sampling_removed_api_version", *version),
+        ]
+    }) {
+        let extra = if field == "api_version" {
+            format!("{field} = \"{version}\"\n")
+        } else {
+            format!("api_version = '2023-06-01'\n{field} = \"{version}\"\n")
+        };
         let error = ProvidersFile::parse(&anthropic_row("anthropic-bad", &extra))
-            .expect_err("malformed api_version must fail");
+            .expect_err("malformed version must fail");
         assert!(
-            error.contains(&format!("declares an invalid `api_version` `{version}`")),
+            error.contains(&format!("declares an invalid `{field}` `{version}`")),
             "{error}"
         );
+    }
+
+    for extra in [
+        "sampling_removed_api_versions = \"2026-10-21\"\n",
+        "anthropic_sampling_cutover = \"2026-10-21\"\n",
+    ] {
+        let error = ProvidersFile::parse(&anthropic_row("anthropic-unknown-rule", extra))
+            .expect_err("unknown row keys must fail");
+        assert!(error.contains("unknown field"), "{error}");
     }
 }
 
 #[test]
 fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
+    let row = |cutoff: &str, api_version: &str, capabilities: &str| {
+        format!(
+            "sampling_removed_api_version = \"{cutoff}\"\napi_version = \"{api_version}\"\ncapabilities = {{ {capabilities} }}\n"
+        )
+    };
     // At or after the row's cutoff, sampling capabilities are refused.
-    for (extra, cutoff) in [
+    for (cutoff, api_version, capabilities) in [
+        ("2026-10-21", "2026-10-21", "temperature = true"),
+        ("2026-10-21", "2026-10-21", "top_p = true"),
         (
-            "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = true }\n",
             "2026-10-21",
+            "2027-01-01",
+            "temperature = true, top_p = true",
         ),
-        (
-            "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { top_p = true }\n",
-            "2026-10-21",
-        ),
-        (
-            "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2027-01-01\"\ncapabilities = { temperature = true, top_p = true }\n",
-            "2026-10-21",
-        ),
-        (
-            "sampling_removed_api_version = \"2025-01-01\"\napi_version = \"2025-06-01\"\ncapabilities = { temperature = true }\n",
-            "2025-01-01",
-        ),
+        ("2025-01-01", "2025-06-01", "temperature = true"),
     ] {
-        let error = ProvidersFile::parse(&anthropic_row("anthropic-new", extra))
-            .expect_err("sampling capabilities must fail on removed versions");
+        let error = ProvidersFile::parse(&anthropic_row(
+            "anthropic-new",
+            &row(cutoff, api_version, capabilities),
+        ))
+        .expect_err("sampling capabilities must fail on removed versions");
         assert!(error.contains("provider `anthropic-new`"), "{error}");
         assert!(
             error.contains(&format!(
@@ -1921,14 +1940,28 @@ fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
         assert!(error.contains("set both capabilities false"), "{error}");
     }
     // The same row with both sampling flags false loads.
-    let file = ProvidersFile::parse(&anthropic_row("anthropic-new", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\ncapabilities = { temperature = false, top_p = false }\n"))
+    let file = ProvidersFile::parse(&anthropic_row(
+        "anthropic-new",
+        &row(
+            "2026-10-21",
+            "2026-10-21",
+            "temperature = false, top_p = false",
+        ),
+    ))
     .expect("disabled sampling must load on removed versions");
     assert_eq!(
         file.provider[0].anthropic_api_version().unwrap(),
         "2026-10-21"
     );
     // Versions before the changeover keep the current capability rules.
-    ProvidersFile::parse(&anthropic_row("anthropic-old", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-20\"\ncapabilities = { temperature = true, top_p = true }\n"))
+    ProvidersFile::parse(&anthropic_row(
+        "anthropic-old",
+        &row(
+            "2026-10-21",
+            "2026-10-20",
+            "temperature = true, top_p = true",
+        ),
+    ))
     .expect("sampling stays valid before the changeover");
     // A new-version row cannot smuggle sampling through a model override.
     let error = ProvidersFile::parse(&anthropic_row("anthropic-model", "sampling_removed_api_version = \"2026-10-21\"\napi_version = \"2026-10-21\"\n\n[[provider.models]]\nid = \"model\"\ncapabilities = { temperature = true }\n"))
@@ -1980,42 +2013,6 @@ fn anthropic_sampling_cutoff_is_row_configured_and_rejects_sampling() {
             .effective_capabilities(&spec.capabilities);
         assert!(capabilities.temperature);
         assert!(capabilities.top_p);
-    }
-}
-
-#[test]
-fn anthropic_sampling_removal_version_rejects_invalid_rows() {
-    let error = ProvidersFile::parse(&registry_row(
-        "chat-rule",
-        "chat_completions",
-        "sampling_removed_api_version = \"2026-10-21\"\n",
-    ))
-    .expect_err("date-keyed rule is anthropic-only");
-    assert!(
-        error.contains("may only set `sampling_removed_api_version` for anthropic_messages"),
-        "{error}"
-    );
-
-    for version in INVALID_ANTHROPIC_DATES {
-        let extra =
-            format!("api_version = '2023-06-01'\nsampling_removed_api_version = \"{version}\"\n");
-        let error = ProvidersFile::parse(&anthropic_row("anthropic-bad-rule", &extra))
-            .expect_err("malformed row rule must fail");
-        assert!(
-            error.contains(&format!(
-                "declares an invalid `sampling_removed_api_version` `{version}`"
-            )),
-            "{error}"
-        );
-    }
-
-    for extra in [
-        "sampling_removed_api_versions = \"2026-10-21\"\n",
-        "anthropic_sampling_cutover = \"2026-10-21\"\n",
-    ] {
-        let error = ProvidersFile::parse(&anthropic_row("anthropic-unknown-rule", extra))
-            .expect_err("unknown row keys must fail");
-        assert!(error.contains("unknown field"), "{error}");
     }
 }
 
@@ -2237,7 +2234,7 @@ fn shipped_public_profiles_come_from_registry_configuration() {
 }
 
 #[test]
-fn public_profiles_can_be_disabled_and_tuned_without_code_changes() {
+fn public_profile_table_tunes_disables_and_refuses_invalid_entries() {
     let disabled = LlmRouter::parse_text("[public_mcp_server]\nenabled = false\n")
         .expect("disabling the whole public table must be valid");
     assert!(disabled.mcp.server_ids().is_empty());
@@ -2256,10 +2253,7 @@ fn public_profiles_can_be_disabled_and_tuned_without_code_changes() {
     assert_eq!(profile.timeout_seconds(), 45);
     assert_eq!(profile.allowed_hosts(), ["mcp.exa.ai"]);
     assert_eq!(profile.auth_name(), "none");
-}
 
-#[test]
-fn public_profile_table_refuses_unknown_duplicate_and_reserved_ids() {
     for (text, expected) in [
         (
             "[public_mcp_server.exa-public]\nunknown_field = 1\n",
@@ -2306,7 +2300,7 @@ fn public_profile_table_refuses_unknown_duplicate_and_reserved_ids() {
 }
 
 #[test]
-fn workspace_registry_enables_local_endpoints_by_default() {
+fn workspace_registry_is_valid_and_enables_local_endpoints_by_default() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let path = Utf8PathBuf::from(manifest_dir).join("../../providers.toml");
     if !path.is_file() {
@@ -2328,6 +2322,26 @@ fn workspace_registry_enables_local_endpoints_by_default() {
         );
     }
     assert!(router.default_model().is_none());
+
+    // Every commented catalog row enables into valid TOML.
+    let text = std::fs::read_to_string(&path).expect("providers.toml should be readable");
+    let enabled = uncomment_provider_blocks(&text);
+    let router = LlmRouter::parse_text(&enabled)
+        .expect("uncommenting every catalog row must yield a valid registry");
+    // Spot-check that representative commented rows register once
+    // enabled and stay present as templates.
+    for id in ["anthropic", "openai", "gemini", "fake"] {
+        assert!(
+            router.capabilities_for(id).is_some(),
+            "{id} should register once its row is enabled"
+        );
+    }
+    for id in ["anthropic", "openai", "gemini"] {
+        assert!(
+            text.contains(&format!("# id = \"{id}\"")),
+            "{id} must remain present as an enable-able template"
+        );
+    }
 }
 
 /// Strips `# ` from commented `[[provider]]` blocks so the shipped
@@ -2357,30 +2371,6 @@ fn uncomment_provider_blocks(text: &str) -> String {
         out.push('\n');
     }
     out
-}
-
-#[test]
-fn workspace_commented_rows_enable_into_valid_toml() {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let path = Utf8PathBuf::from(manifest_dir).join("../../providers.toml");
-    let text = std::fs::read_to_string(&path).expect("providers.toml should be readable");
-    let enabled = uncomment_provider_blocks(&text);
-    let router = LlmRouter::parse_text(&enabled)
-        .expect("uncommenting every catalog row must yield a valid registry");
-    // Spot-check that representative commented rows register once
-    // enabled and stay present as templates.
-    for id in ["anthropic", "openai", "gemini", "fake"] {
-        assert!(
-            router.capabilities_for(id).is_some(),
-            "{id} should register once its row is enabled"
-        );
-    }
-    for id in ["anthropic", "openai", "gemini"] {
-        assert!(
-            text.contains(&format!("# id = \"{id}\"")),
-            "{id} must remain present as an enable-able template"
-        );
-    }
 }
 
 #[test]
@@ -2756,64 +2746,12 @@ async fn anthropic_context_exhaustion_messages_and_sse_retain_equivalent_partial
         let usage = json!({"input_tokens":10,"cache_read_input_tokens":4,
             "cache_creation_input_tokens":2,"output_tokens":3});
         let direct = parse_anthropic_response(json!({
-            "content":content, "stop_reason":"model_context_window_exceeded", "usage":usage
+            "content":content.clone(), "stop_reason":"model_context_window_exceeded", "usage":usage.clone()
         }))
         .unwrap();
-        let mut accumulator = stream_accumulator(ApiFlavor::AnthropicMessages);
-        let (events, _receiver) = mpsc::channel(16);
-        accumulator
-            .ingest(
-                json!({"type":"message_start","message":{"usage":usage}}),
-                &events,
-            )
+        let streamed = anthropic_stream_turn(content, "model_context_window_exceeded", usage, 3)
             .await
             .unwrap();
-        for (index, block) in content.as_array().unwrap().iter().enumerate() {
-            let mut start = block.clone();
-            if block["type"] == "tool_use" {
-                start["input"] = json!({});
-            } else if block["type"] == "text" {
-                start["text"] = json!("");
-            }
-            accumulator
-                .ingest(
-                    json!({"type":"content_block_start","index":index,"content_block":start}),
-                    &events,
-                )
-                .await
-                .unwrap();
-            if block["type"] == "text" {
-                accumulator
-                    .ingest(
-                        json!({"type":"content_block_delta","index":index,
-                    "delta":{"type":"text_delta","text":block["text"]}}),
-                        &events,
-                    )
-                    .await
-                    .unwrap();
-            }
-            if block["type"] == "tool_use" {
-                accumulator
-                    .ingest(
-                        json!({"type":"content_block_delta","index":index,
-                    "delta":{"type":"input_json_delta","partial_json":block["input"].to_string()}}),
-                        &events,
-                    )
-                    .await
-                    .unwrap();
-            }
-            accumulator
-                .ingest(json!({"type":"content_block_stop","index":index}), &events)
-                .await
-                .unwrap();
-        }
-        accumulator.ingest(json!({"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},
-            "usage":{"output_tokens":3}}), &events).await.unwrap();
-        accumulator
-            .ingest(json!({"type":"message_stop"}), &events)
-            .await
-            .unwrap();
-        let streamed = accumulator.finish().unwrap();
         assert_eq!(direct.stop, StopReason::ModelContextWindowExceeded);
         assert_eq!(direct.stop, streamed.stop);
         assert_eq!(direct.content.len(), streamed.content.len());
