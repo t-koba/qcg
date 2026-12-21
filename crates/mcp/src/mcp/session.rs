@@ -1623,53 +1623,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_tools_rejects_duplicate_names_on_one_page() {
+    async fn list_tools_rejects_duplicate_names_within_and_across_pages() {
         let duplicate = list_tool_value("private-tool-canary", "first schema");
-        let (session, server, list_calls) = connect_http_test_session(
-            "list-duplicate-same-page",
-            3,
-            None,
-            vec![json!({"tools": [duplicate.clone(), duplicate]})],
-        )
-        .await;
+        let repeated = vec![json!({"tools": [duplicate.clone(), duplicate.clone()]})];
+        let conflicting = list_tool_value("private-tool-canary", "conflicting schema");
+        let across_pages = vec![
+            json!({"tools": [duplicate], "nextCursor": "next-page"}),
+            json!({"tools": [conflicting]}),
+        ];
+        for (id, pages, expected_list_calls) in [
+            ("list-duplicate-same-page", repeated, 1),
+            ("list-duplicate-cross-page", across_pages, 2),
+        ] {
+            let (session, server, list_calls) = connect_http_test_session(id, 3, None, pages).await;
 
-        let error = session.list_tools().await.unwrap_err();
-        assert!(matches!(
-            error,
-            McpError::Transport(message)
-                if message.contains("duplicate tools/list name")
-                    && !message.contains("private-tool-canary")
-        ));
-        assert_eq!(list_calls.load(Ordering::Relaxed), 1);
-        session.close().await.unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn list_tools_rejects_duplicate_names_across_pages() {
-        let first = list_tool_value("private-tool-canary", "first schema");
-        let second = list_tool_value("private-tool-canary", "conflicting schema");
-        let (session, server, list_calls) = connect_http_test_session(
-            "list-duplicate-cross-page",
-            3,
-            None,
-            vec![
-                json!({"tools": [first], "nextCursor": "next-page"}),
-                json!({"tools": [second]}),
-            ],
-        )
-        .await;
-
-        let error = session.list_tools().await.unwrap_err();
-        assert!(matches!(
-            error,
-            McpError::Transport(message)
-                if message.contains("duplicate tools/list name")
-                    && !message.contains("private-tool-canary")
-        ));
-        assert_eq!(list_calls.load(Ordering::Relaxed), 2);
-        session.close().await.unwrap();
-        server.abort();
+            let error = session.list_tools().await.unwrap_err();
+            assert!(matches!(
+                error,
+                McpError::Transport(message)
+                    if message.contains("duplicate tools/list name")
+                        && !message.contains("private-tool-canary")
+            ));
+            assert_eq!(list_calls.load(Ordering::Relaxed), expected_list_calls);
+            session.close().await.unwrap();
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -2118,71 +2096,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attempt_drop_during_post_call_credentials_cancels_unreturned_task() {
-        let (mut session, peer) = connect_task_stdio(
-            stdio_task_profile(),
-            StdioTaskBehavior::StaysWorking {
-                acknowledge_cancel: true,
-            },
-        )
-        .await;
-        let lookups = Arc::new(AtomicUsize::new(0));
-        session.credential_guard = CredentialGuard::DelayForTest {
-            delay: Duration::from_millis(20),
-            lookups: lookups.clone(),
-        };
-        let attempt = CancellationToken::new();
-        let result = tokio::select! {
-            biased;
-            _ = attempt.cancelled() => Err(McpError::Canceled),
-            result = async {
-                let mut call = std::pin::pin!(session.call_tool_in_attempt(
-                    "task", json!({}), McpCallInput::default(), &attempt, || false,
-                ));
-                std::future::poll_fn(|cx| {
-                    let result = call.as_mut().poll(cx);
-                    // Stop on the poll that first suspends on the second lookup:
-                    // CreateTaskResult has arrived, but TaskStarted has not returned.
-                    if result.is_pending() && lookups.load(Ordering::Relaxed) == 2 {
-                        attempt.cancel();
+    async fn attempt_ending_before_return_cancels_the_unreturned_task() {
+        enum Ending {
+            PostCallCredentials,
+            Handoff,
+        }
+        for ending in [Ending::PostCallCredentials, Ending::Handoff] {
+            let (mut session, peer) = connect_task_stdio(
+                stdio_task_profile(),
+                StdioTaskBehavior::StaysWorking {
+                    acknowledge_cancel: true,
+                },
+            )
+            .await;
+            let attempt = CancellationToken::new();
+            let result: Result<(), McpError> = match ending {
+                Ending::PostCallCredentials => {
+                    let lookups = Arc::new(AtomicUsize::new(0));
+                    session.credential_guard = CredentialGuard::DelayForTest {
+                        delay: Duration::from_millis(20),
+                        lookups: lookups.clone(),
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = attempt.cancelled() => Err(McpError::Canceled),
+                        result = async {
+                            let mut call = std::pin::pin!(session.call_tool_in_attempt(
+                                "task",
+                                json!({}),
+                                McpCallInput::default(),
+                                &attempt,
+                                || false,
+                            ));
+                            std::future::poll_fn(|cx| {
+                                let result = call.as_mut().poll(cx);
+                                // Stop on the poll that first suspends on the second lookup:
+                                // CreateTaskResult has arrived, but TaskStarted has not returned.
+                                if result.is_pending() && lookups.load(Ordering::Relaxed) == 2 {
+                                    attempt.cancel();
+                                }
+                                result
+                            })
+                            .await
+                        } => result.map(|_| ()),
                     }
-                    result
-                })
-                .await
-            } => result,
-        };
-        assert!(matches!(result, Err(McpError::Canceled)), "{result:?}");
-        session.credential_guard = CredentialGuard::None;
-        session.close().await.unwrap();
-        let (methods, _) = peer.await.unwrap();
-        assert_eq!(methods, ["initialize", "tools/call", "tasks/cancel"]);
-    }
-
-    #[tokio::test]
-    async fn attempt_cancellation_at_handoff_cancels_new_task() {
-        let (session, peer) = connect_task_stdio(
-            stdio_task_profile(),
-            StdioTaskBehavior::StaysWorking {
-                acknowledge_cancel: true,
-            },
-        )
-        .await;
-        let attempt = CancellationToken::new();
-        let outcome = session
-            .call_tool_in_attempt("task", json!({}), McpCallInput::default(), &attempt, || {
-                false
-            })
-            .await
-            .unwrap();
-        assert!(matches!(outcome, McpCallOutcome::TaskStarted(_)));
-
-        // Stop after the call has returned the handle, before persistence.
-        attempt.cancel();
-        let result = session.check_attempt_handoff(&attempt, Some(&outcome));
-        assert!(matches!(result, Err(McpError::Canceled)), "{result:?}");
-        session.close().await.unwrap();
-        let (methods, _) = peer.await.unwrap();
-        assert_eq!(methods, ["initialize", "tools/call", "tasks/cancel"]);
+                }
+                Ending::Handoff => {
+                    let outcome = session
+                        .call_tool_in_attempt(
+                            "task",
+                            json!({}),
+                            McpCallInput::default(),
+                            &attempt,
+                            || false,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(matches!(outcome, McpCallOutcome::TaskStarted(_)));
+                    // Stop after the call has returned the handle, before persistence.
+                    attempt.cancel();
+                    session.check_attempt_handoff(&attempt, Some(&outcome))
+                }
+            };
+            assert!(matches!(result, Err(McpError::Canceled)), "{result:?}");
+            session.credential_guard = CredentialGuard::None;
+            session.close().await.unwrap();
+            let (methods, _) = peer.await.unwrap();
+            assert_eq!(methods, ["initialize", "tools/call", "tasks/cancel"]);
+        }
     }
 
     #[tokio::test]
