@@ -104,7 +104,7 @@ enum GuardVerdict {
     /// Return the cached result without executing.
     Resend { result: Value },
     /// Fail with this reason.
-    Refuse { reason: String },
+    Refuse { reason: &'static str },
 }
 
 /// Pure decision over one durable operation record. `digest` is the current
@@ -120,7 +120,7 @@ fn decide_operation_guard(
     };
     if record.digest != digest {
         return GuardVerdict::Refuse {
-            reason: "admitted for different content; a changed-content resend is refused".into(),
+            reason: "admitted for different content; a changed-content resend is refused",
         };
     }
     match record.status {
@@ -129,8 +129,7 @@ fn decide_operation_guard(
         OperationStatus::Started | OperationStatus::FailedIndeterminate => match on_indeterminate {
             RetryOnIndeterminate::Repeat => GuardVerdict::Repeat,
             RetryOnIndeterminate::Fail => GuardVerdict::Refuse {
-                reason: "has an indeterminate result after interruption; refusing automatic replay"
-                    .into(),
+                reason: "has an indeterminate result after interruption; refusing automatic replay",
             },
         },
         OperationStatus::Succeeded => match &record.result {
@@ -143,14 +142,14 @@ fn decide_operation_guard(
             // routes to explicit manual recovery instead. Only the
             // dir-backed guard resolves `result_ref` into a resend (E07).
             None => GuardVerdict::Refuse {
-                reason: "already finished without a cached result; manual recovery required".into(),
+                reason: "already finished without a cached result; manual recovery required",
             },
         },
         // Proven nothing was applied: retry under the same id so the
         // remote still deduplicates if the proof was wrong.
         OperationStatus::FailedClean => GuardVerdict::Start,
         OperationStatus::FailedNoReplay => GuardVerdict::Refuse {
-            reason: "failed and cannot be repeated under the same invocation".into(),
+            reason: "failed and cannot be repeated under the same invocation",
         },
     }
 }
@@ -398,16 +397,13 @@ pub fn http_details_with_url(
     salt: &str,
     url: &str,
 ) -> Option<Value> {
-    if matches!(method, "GET" | "HEAD") {
+    // `http_operation_details` is the one owner of the safe-method rule:
+    // it returns `None` exactly for GET/HEAD, which bind through the
+    // safe-read details instead.
+    let Some(mut details) = http_operation_details(method, headers, body, sensitive, salt) else {
         return safe_http_details(method, headers, salt, url);
-    }
-    let mut details = http_operation_details(method, headers, body, sensitive, salt)?;
-    if let Some(object) = details.as_object_mut() {
-        object.insert(
-            "url_sha256".into(),
-            Value::String(canonical_url_digest(salt, url)),
-        );
-    }
+    };
+    details["url_sha256"] = Value::String(canonical_url_digest(salt, url));
     Some(details)
 }
 
@@ -479,10 +475,6 @@ fn record_event(
 /// instead of being trusted back into a continuation.
 const PENDING_PAYLOAD_MAX_BYTES: usize = policy::TOOL_EVENT_VALUE_LIMIT_BYTES + 4096;
 
-// Resolved ceiling for one spilled operation result: the sidecar indexes
-// into the same run state, so write and read share the resolver below,
-// which inherits the resolved state ceiling (`runtime.state_limit_bytes`,
-// defaulting exactly like `JournalLimits::from`).
 impl RunContext {
     /// A stopped attempt may still be retried. Only a terminal stop should
     /// abandon an in-flight remote task whose handle was persisted for retry.
@@ -508,6 +500,13 @@ impl RunContext {
             .unwrap_or(policy::DEFAULT_MAX_STATE_BYTES)
     }
 
+    /// Directory of spilled operation-result sidecars, beside the journal.
+    /// One owner for the location so the write and the resend read cannot
+    /// diverge.
+    fn operation_result_sidecar_dir(&self) -> camino::Utf8PathBuf {
+        self.metadata.join("operation-results")
+    }
+
     pub(crate) fn run_checkpoint(&self) -> Result<(), EngineError> {
         // Run scope: no single node is responsible, so an expiry here is
         // reported as the limit expiring before the next step could start
@@ -515,11 +514,12 @@ impl RunContext {
         let elapsed = self
             .elapsed_deadline
             .zip(elapsed_limit_secs(&self.contract));
-        match checkpoint_scope(&self.cancellation, elapsed, CheckpointScope::Run) {
-            Err(StepError::Cancelled) => Err(EngineError::Canceled),
-            Err(error) => Err(EngineError::Step(error)),
-            Ok(()) => Ok(()),
-        }
+        checkpoint_scope(&self.cancellation, elapsed, CheckpointScope::Run).map_err(|error| {
+            match error {
+                StepError::Cancelled => EngineError::Canceled,
+                error => EngineError::Step(error),
+            }
+        })
     }
 
     /// Canonical digest binding the approval to the exact operation content.
@@ -725,7 +725,7 @@ impl RunContext {
                 operation_id: operation_id.clone(),
                 result,
             }),
-            GuardVerdict::Refuse { reason } => Err(refuse(&reason)),
+            GuardVerdict::Refuse { reason } => Err(refuse(reason)),
         }
     }
 
@@ -832,7 +832,7 @@ impl RunContext {
         // (it is a hash, verified on load before use). Salted names would
         // defeat dedup while adding no secrecy (E07/E09).
         let name = format!("{}.json", hex::encode(Sha256::digest(&bytes)));
-        let dir = self.metadata.join("operation-results");
+        let dir = self.operation_result_sidecar_dir();
         std::fs::create_dir_all(dir.as_std_path()).map_err(|error| {
             fail(format!(
                 "operation `{operation_id}` large result sidecar dir cannot be created: {error}"
@@ -874,12 +874,15 @@ impl RunContext {
             node: node.id.clone(),
             message,
         };
-        if name.contains('/') || name.contains('\\') || !name.ends_with(".json") {
+        let Some(expected) = name
+            .strip_suffix(".json")
+            .filter(|stem| !stem.contains('/') && !stem.contains('\\'))
+        else {
             return Err(fail(format!(
                 "operation `{operation_id}` names an unsafe spilled result `{name}`; refusing resend"
             )));
-        }
-        let path = self.metadata.join("operation-results").join(name);
+        };
+        let path = self.operation_result_sidecar_dir().join(name);
         // The same ceiling the write enforces, so a swapped oversized file
         // fails as tampering instead of allocating.
         let sidecar_max_bytes = self.operation_result_sidecar_max_bytes();
@@ -889,7 +892,6 @@ impl RunContext {
                 "operation `{operation_id}` spilled result `{name}` is unavailable: {error}; manual recovery required"
             ))
         })?;
-        let expected = name.trim_end_matches(".json");
         if hex::encode(Sha256::digest(&bytes)) != expected {
             return Err(fail(format!(
                 "operation `{operation_id}` spilled result `{name}` failed integrity check; refusing resend"
@@ -972,13 +974,26 @@ impl RunContext {
             }
         };
         let policy = &self.contract.manifest.permissions.side_effects;
+        // One owner for the side_effect event shape: every decision carries
+        // the same binding fields, and the dry-run flag and operation digest
+        // are added only where they apply.
+        let decision_event = |decision: &str, policy_label: &str| {
+            json!({
+                "node": node.id,
+                "kind": kind,
+                "target": target,
+                "decision": decision,
+                "policy": policy_label,
+                "details": details,
+            })
+        };
         match policy {
             SideEffects::None => {
                 record_event(
                     journal,
                     node,
                     "side_effect",
-                    json!({ "node": node.id, "kind": kind, "target": target, "decision": "denied", "policy": "none", "details": details }),
+                    decision_event("denied", "none"),
                 )?;
                 Err(StepError::failed(
                     &node.id,
@@ -992,21 +1007,19 @@ impl RunContext {
                     journal,
                     node,
                     "side_effect",
-                    json!({ "node": node.id, "kind": kind, "target": target, "decision": "allowed", "policy": "allowed", "details": details }),
+                    decision_event("allowed", "allowed"),
                 )?;
                 Ok(None)
             }
             SideEffects::Confirm | SideEffects::DryRunFirst => {
+                let policy_label = format!("{policy:?}");
                 // Explicit absence handling: no confirmation record means
                 // not approved (false), never an error. Approval is an
                 // explicit durable accept; absence cannot read as approval.
                 if self.confirmations.get(&id).copied().unwrap_or(false) {
-                    record_event(
-                        journal,
-                        node,
-                        "side_effect",
-                        json!({ "node": node.id, "kind": kind, "target": target, "decision": "approved_by_user", "policy": format!("{policy:?}"), "details": details, "operation_digest": digest }),
-                    )?;
+                    let mut payload = decision_event("approved_by_user", &policy_label);
+                    payload["operation_digest"] = Value::String(digest.clone());
+                    record_event(journal, node, "side_effect", payload)?;
                     return Ok(None);
                 }
                 let dry_run = matches!(policy, SideEffects::DryRunFirst);
@@ -1022,12 +1035,10 @@ impl RunContext {
                         json!({ "node": node.id, "kind": kind, "target": target, "details": details.as_ref(), "operation_digest": digest }),
                     )?;
                 }
-                record_event(
-                    journal,
-                    node,
-                    "side_effect",
-                    json!({ "node": node.id, "kind": kind, "target": target, "decision": "confirmation_required", "policy": format!("{policy:?}"), "dry_run": dry_run, "details": details.as_ref(), "operation_digest": digest }),
-                )?;
+                let mut payload = decision_event("confirmation_required", &policy_label);
+                payload["dry_run"] = Value::Bool(dry_run);
+                payload["operation_digest"] = Value::String(digest.clone());
+                record_event(journal, node, "side_effect", payload)?;
                 Ok(Some(ConfirmSpec {
                     id,
                     title: format!("Confirm side effect `{kind}` for node `{}`", node.id),
