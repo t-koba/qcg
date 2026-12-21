@@ -291,6 +291,28 @@ fn created_error_location(response: axum::response::Response, expected: StatusCo
     location
 }
 
+/// Attempts a created-response failure `attempts` times and yields the
+/// created run's Location, asserting every attempt reports the same one.
+macro_rules! stable_created_error {
+    ($attempts:expr, $expected:expr, $call:expr, |$error:ident| $check:block) => {{
+        let mut first = String::new();
+        for _ in 0..$attempts {
+            let $error = ($call).await.expect_err("created response must fail");
+            $check
+            let location = created_error_location(
+                axum::response::IntoResponse::into_response($error),
+                $expected,
+            );
+            if first.is_empty() {
+                first = location;
+            } else {
+                assert_eq!(location, first, "a replay must keep the created Location");
+            }
+        }
+        first
+    }};
+}
+
 #[tokio::test]
 async fn start_rejects_missing_malformed_and_mismatched_identity_before_reservation() {
     let workspace = workspace_root();
@@ -395,10 +417,10 @@ pub(crate) fn single_run_service(
 }
 
 #[tokio::test]
-async fn snapshot_etag_reflects_queue_position_changes() {
-    // E16: this run's seq/state do not change when a run ahead of it
-    // settles, but its queue_position does; the validator is the exact
-    // body digest, so the client receives the updated body.
+async fn snapshot_and_artifact_etags_track_the_served_body() {
+    // E16: the validator is the exact body digest, so a body change without a
+    // journal move (queue position, live metrics, artifact manifest) must
+    // return the updated body, while an unchanged body reuses the 304.
 
     let root = temp_root("etag-queue");
     let generators = root.join("generators");
@@ -452,9 +474,8 @@ content = "done""#,
         .start_run(start("slow"))
         .await
         .expect("slow run should start");
-    // A queued front run ahead of the target: with one slot held by the
-    // 30 s slow run, both front and target stay queued, so the target
-    // stably observes position 2 until the front settles (E16).
+    // With the single slot held by the slow run, a front run and the target
+    // both stay queued, so the target stably observes position 2.
     let front = state
         .service
         .start_run(start("fast"))
@@ -465,8 +486,6 @@ content = "done""#,
         .start_run(start("fast"))
         .await
         .expect("target run should start");
-    // Wait until the slow run holds the single slot: from then on the
-    // queued order is deterministically front(1), target(2).
     wait_for_snapshot(
         &state.service,
         &slow,
@@ -481,16 +500,12 @@ content = "done""#,
         |snapshot| snapshot.queue_position == Some(2),
     )
     .await;
-    // Capture the etag and body atomically from one response: the
-    // front run still holds position 1 ahead, so position 2 is stable
-    // here (E16).
-    let (status, etag, body) =
-        conditional_json(app.clone(), format!("/api/runs/{target}"), None).await;
+    let uri = format!("/api/runs/{target}");
+    let (status, etag, body) = conditional_json(app.clone(), uri.clone(), None).await;
     assert_eq!(status, StatusCode::OK);
     let etag = etag.expect("etag should be present");
-    let body = body.expect("snapshot should be JSON");
     assert_eq!(
-        body["queue_position"],
+        body.expect("snapshot should be JSON")["queue_position"],
         json!(2),
         "HTTP body must carry the observed queue position"
     );
@@ -509,62 +524,48 @@ content = "done""#,
     )
     .await;
     let (status, updated_etag, body) =
-        conditional_json(app.clone(), format!("/api/runs/{target}"), Some(&etag)).await;
+        conditional_json(app.clone(), uri.clone(), Some(&etag)).await;
     assert_eq!(
         status,
         StatusCode::OK,
         "a changed queue position must return the updated body, not 304"
     );
     let updated_etag = updated_etag.expect("updated etag should be present");
-    let body = body.expect("snapshot should be JSON");
-    assert_eq!(body["queue_position"], json!(1));
+    assert_eq!(
+        body.expect("snapshot should be JSON")["queue_position"],
+        json!(1)
+    );
     assert_ne!(
         updated_etag, etag,
         "the updated body must carry a new validator"
     );
-    // An unchanged (terminal) snapshot still uses 304. Let the target
-    // run after the blocker is canceled so its terminal metrics are
-    // stable.
+    // An unchanged (terminal) snapshot still uses 304.
     let _ = state.service.cancel(slow).await;
     wait_for_terminal(&state.service, &target).await;
-    let (status, terminal_etag, _) =
-        conditional_json(app.clone(), format!("/api/runs/{target}"), None).await;
+    let (status, terminal_etag, _) = conditional_json(app.clone(), uri.clone(), None).await;
     assert_eq!(status, StatusCode::OK);
     let terminal_etag = terminal_etag.expect("terminal etag should be present");
-    let (status, _, _) = conditional_json(
-        app.clone(),
-        format!("/api/runs/{target}"),
-        Some(&terminal_etag),
-    )
-    .await;
+    let (status, _, _) = conditional_json(app.clone(), uri.clone(), Some(&terminal_etag)).await;
     assert_eq!(
         status,
         StatusCode::NOT_MODIFIED,
         "an unchanged snapshot must reuse the conditional response"
     );
-    // `If-None-Match: *` matches the existing snapshot, while an unknown
-    // validator falls through to the full body (documented in the
-    // http-server guide alongside the snapshot validator).
-    let (status, _, _) =
-        conditional_json(app.clone(), format!("/api/runs/{target}"), Some("*")).await;
+    // `If-None-Match: *` matches the existing snapshot; an unknown validator
+    // falls through to the full body.
+    let (status, _, _) = conditional_json(app.clone(), uri.clone(), Some("*")).await;
     assert_eq!(
         status,
         StatusCode::NOT_MODIFIED,
         "a star validator must match any existing snapshot"
     );
-    let (status, _, _) = conditional_json(
-        app.clone(),
-        format!("/api/runs/{target}"),
-        Some("W/\"deadbeef\""),
-    )
-    .await;
+    let (status, _, _) = conditional_json(app.clone(), uri.clone(), Some("W/\"deadbeef\"")).await;
     assert_eq!(
         status,
         StatusCode::OK,
         "an unknown validator must return the full body"
     );
-    // The artifacts endpoint uses the same exact-body validator: a
-    // repeated conditional request is a 304, not a stale artifact list.
+    // The artifacts endpoint uses the same exact-body validator.
     let artifacts_uri = format!("/api/runs/{target}/artifacts");
     let (status, artifacts_etag, _) =
         conditional_json(app.clone(), artifacts_uri.clone(), None).await;
@@ -576,43 +577,26 @@ content = "done""#,
         StatusCode::NOT_MODIFIED,
         "an unchanged artifact body must reuse the conditional response"
     );
-    // Cancel any remaining runs so the test releases its store lock.
     let _ = state.service.cancel(target).await;
     let _ = std::fs::remove_dir_all(&root);
-}
 
-#[tokio::test]
-async fn snapshot_etag_tracks_live_metrics_across_seq() {
-    // E16: live metrics advance without a journal move, so an unchanged
-    // validator must never serve them as 304: the client always gets a
-    // fresh body.
-
-    let (state, app, root, id) = slow_run_app("etag-live", "metrics test").await;
+    // Live metrics advance without a journal move, so an unchanged validator
+    // must never serve them as 304. Durations quantize to seconds for stable
+    // ETags, so sleep past a second boundary to observe fresh metrics.
+    let (state, app, root, id) = slow_run_app("etag-body", "etag body test").await;
     let uri = format!("/api/runs/{id}");
     let (status, etag, _) = conditional_json(app.clone(), uri.clone(), None).await;
     assert_eq!(status, StatusCode::OK);
     let etag = etag.expect("etag should be present");
-    // Let live metrics advance while the journal stays put. Durations
-    // quantize to seconds for stable ETags (E16), so sleep past a
-    // second boundary to observe fresh metrics.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let (status, _, _) = conditional_json(app, uri, Some(&etag)).await;
+    let (status, _, _) = conditional_json(app.clone(), uri, Some(&etag)).await;
     assert_eq!(
         status,
         StatusCode::OK,
         "advanced live metrics must return a fresh body, not 304"
     );
-    let _ = state.service.cancel(id).await;
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn artifacts_etag_changes_without_a_sequence_move() {
-    // E16: the artifact manifest can change while the journal stays
-    // put; the validator must follow the body and return 200 rather
-    // than a stale 304.
-
-    let (state, app, root, id) = slow_run_app("etag-artifacts", "artifacts test").await;
+    // The artifact manifest can also change while the journal stays put; the
+    // validator must follow the body rather than answer a stale 304.
     let manifest = |label: &str| {
         serde_json::json!({
             "artifacts": [{
@@ -1111,63 +1095,6 @@ impl Drop for IdempotencyTempGuard {
 }
 
 #[tokio::test]
-async fn idempotent_conflict_starts_no_second_run() {
-    // E02: reusing a key with different content must conflict before
-    // any second execution starts — through the memory path and,
-    // after clearing memory, through the durable path.
-    let workspace = workspace_root();
-    let runs = temp_root("idempotency-conflict");
-    let _temp_guard = IdempotencyTempGuard(runs.clone());
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
-    let headers = keyed_start_headers(&state.service, "conflict-run").await;
-    start_run(
-        State(Arc::clone(&state)),
-        headers.clone(),
-        Json(hello_template_run("test")),
-    )
-    .await
-    .expect("first request should start");
-    assert_eq!(
-        state
-            .service
-            .list_run_items()
-            .await
-            .expect("listable")
-            .len(),
-        1
-    );
-    for (label, clear_memory) in [("memory", false), ("durable", true)] {
-        if clear_memory {
-            // Simulate a restart for the durable path: same runs dir,
-            // empty in-memory map.
-            state.idempotency.lock().await.clear();
-        }
-        let error = start_run(
-            State(Arc::clone(&state)),
-            headers.clone(),
-            Json(hello_template_run("someone-else")),
-        )
-        .await
-        .expect_err(&format!("{label} path must conflict on different content"));
-        assert_eq!(
-            error.problem.status,
-            StatusCode::CONFLICT.as_u16(),
-            "{label} path must report 409"
-        );
-        assert_eq!(
-            state
-                .service
-                .list_run_items()
-                .await
-                .expect("listable")
-                .len(),
-            1,
-            "{label} path must not have started a second run"
-        );
-    }
-}
-
-#[tokio::test]
 async fn idempotent_start_replays_after_package_changes_or_disappears() {
     let workspace = workspace_root();
     for restart in [false, true] {
@@ -1256,6 +1183,27 @@ async fn idempotent_start_replays_after_package_changes_or_disappears() {
                     .expect("list runs")
                     .len(),
                 1
+            );
+            // With the in-memory map cleared the durable claim alone must
+            // still conflict on different content instead of starting a run.
+            state.idempotency.lock().await.clear();
+            let error = start_run(
+                State(Arc::clone(&state)),
+                headers.clone(),
+                Json(hello_template_run("someone-else")),
+            )
+            .await
+            .expect_err("durable path must conflict on different content");
+            assert_eq!(error.problem.status, StatusCode::CONFLICT.as_u16());
+            assert_eq!(
+                state
+                    .service
+                    .list_run_items()
+                    .await
+                    .expect("listable")
+                    .len(),
+                1,
+                "durable conflict must not have started a second run"
             );
         }
     }
@@ -1416,6 +1364,44 @@ async fn idempotent_start_reuses_run_after_restart() {
         .get(header::LOCATION)
         .expect("start should carry a location")
         .clone();
+    // E03: losing the durable Ready record must not orphan a second run; the
+    // retry with the same key and digest adopts the original run.
+    {
+        let idempotency_dir = runs.join("idempotency");
+        if idempotency_dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&idempotency_dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".json") && !name.ends_with(".pending.json") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        state.idempotency.lock().await.clear();
+    }
+    let adopted = start_run(
+        State(Arc::clone(&state)),
+        headers.clone(),
+        Json(request.clone()),
+    )
+    .await
+    .expect("retry after Ready loss must reuse the run");
+    assert_eq!(
+        adopted.headers().get(header::LOCATION),
+        Some(&first_location),
+        "same key after Ready loss must return the same run"
+    );
+    assert_eq!(
+        state
+            .service
+            .list_run_items()
+            .await
+            .expect("runs should be listable")
+            .len(),
+        1,
+        "retry must not create a duplicate run"
+    );
     drop(state);
     // Simulate a process restart: empty in-memory map, same runs dir.
     // The first service releases its directory lock once background
@@ -1709,36 +1695,6 @@ async fn idempotent_fork_reuses_run_and_conflicts_on_digest() {
 /// A refusal is a fixed redacted category, never the source id or a path
 /// built from it, even when the caller supplies a path-shaped source id.
 #[tokio::test]
-async fn continue_run_refuses_unknown_source_without_leaking_paths() {
-    let workspace = workspace_root();
-    let runs = temp_root("continue-refusal");
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
-    let source = format!("{}/missing-source", runs);
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        IDEMPOTENCY_HEADER,
-        HeaderValue::from_static("continue-unknown"),
-    );
-    let error = crate::continue_run(State(Arc::clone(&state)), headers, Path(source))
-        .await
-        .expect_err("unknown source must be refused");
-    assert_eq!(error.problem.status, StatusCode::CONFLICT.as_u16());
-    assert_eq!(
-        error.problem.detail,
-        service::ContinuationRefusal::Source.reason()
-    );
-    assert!(
-        !error.problem.detail.contains(runs.as_str()),
-        "refusal must not disclose a runs path"
-    );
-    assert!(
-        !error.problem.detail.contains("missing-source"),
-        "refusal must not disclose the source id"
-    );
-    let _ = std::fs::remove_dir_all(&runs);
-}
-
-#[tokio::test]
 #[cfg(unix)]
 async fn http_continuation_creates_a_child_from_a_failed_default_policy_run() {
     let runs = temp_root("continue-http");
@@ -1804,6 +1760,33 @@ enabled = false
     )
     .expect("generator manifest");
     let state = fixture_state(&generators, &runs);
+    // An unknown source is refused with a fixed redacted category, never the
+    // source id or a path built from it, even when the id is path-shaped.
+    let mut refusal_headers = HeaderMap::new();
+    refusal_headers.insert(
+        IDEMPOTENCY_HEADER,
+        HeaderValue::from_static("continue-unknown"),
+    );
+    let refusal = crate::continue_run(
+        State(Arc::clone(&state)),
+        refusal_headers,
+        Path(format!("{}/missing-source", runs)),
+    )
+    .await
+    .expect_err("unknown source must be refused");
+    assert_eq!(refusal.problem.status, StatusCode::CONFLICT.as_u16());
+    assert_eq!(
+        refusal.problem.detail,
+        service::ContinuationRefusal::Source.reason()
+    );
+    assert!(
+        !refusal.problem.detail.contains(runs.as_str()),
+        "refusal must not disclose a runs path"
+    );
+    assert!(
+        !refusal.problem.detail.contains("missing-source"),
+        "refusal must not disclose the source id"
+    );
     let source_id = state
         .service
         .start_run(StartRun {
@@ -1990,64 +1973,6 @@ async fn wait_for_question(service: &LocalService, run_id: &str) -> String {
     .id
 }
 
-#[tokio::test]
-async fn ready_persist_failure_then_retry_reuses_the_original_run() {
-    // E03: a Ready persist failure after execution must not orphan into a
-    // second run: the retry with the same key and digest adopts the
-    // original run instead of starting another execution. Full chain
-    // through the real idempotency handler and real service (no mocks).
-    let workspace = workspace_root();
-    let runs = temp_root("ready-fail");
-    let _temp_guard = IdempotencyTempGuard(runs.clone());
-    let state = fixture_state(&workspace.join("fixtures/generators"), &runs);
-    let request = hello_template_run("ready");
-    let headers = keyed_start_headers(&state.service, "ready-fail-run").await;
-    let first = start_run(
-        State(Arc::clone(&state)),
-        headers.clone(),
-        Json(request.clone()),
-    )
-    .await
-    .expect("first request should start");
-    let first_location = first
-        .headers()
-        .get(header::LOCATION)
-        .expect("start should carry a location")
-        .clone();
-    {
-        let idempotency_dir = runs.join("idempotency");
-        if idempotency_dir.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&idempotency_dir)
-        {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".json") && !name.ends_with(".pending.json") {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-        state.idempotency.lock().await.clear();
-    }
-    let retry = start_run(State(Arc::clone(&state)), headers, Json(request))
-        .await
-        .expect("retry after Ready loss must reuse the run");
-    assert_eq!(
-        retry.headers().get(header::LOCATION),
-        Some(&first_location),
-        "same key after Ready loss must return the same run"
-    );
-    assert_eq!(
-        state
-            .service
-            .list_run_items()
-            .await
-            .expect("runs should be listable")
-            .len(),
-        1,
-        "retry must not create a duplicate run"
-    );
-}
-
 /// Process environment behavior runs alone so parallel server tests cannot
 /// observe an invalid transient deployment policy. OTLP log assertions also
 /// need a private process: tracing-core's single-dispatch fast path caches
@@ -2099,44 +2024,6 @@ fn invalidation_http_app(
     // Build only the router; ResidentTasks and retention GC are not started.
     let app = test_router(&state, &config);
     (state, app)
-}
-
-#[tokio::test]
-async fn invalidation_http_reports_busy_maintenance_as_retryable_conflict() {
-    use tower::ServiceExt as _;
-
-    let root = temp_root("invalidation-http-busy");
-    let runs = root.join("runs");
-    std::fs::create_dir_all(&runs).unwrap();
-    let (state, app) = invalidation_http_app(&root, &runs, None);
-    let maintenance = service::try_lock_store_maintenance(&runs)
-        .unwrap()
-        .expect("test fixture should acquire the maintenance lock");
-    let response = app
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .method("POST")
-                .uri("/api/runs/missing/invalidation")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    r#"{"reason":"bad","actor_label":"reviewer"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body = axum::body::to_bytes(response.into_body(), 32768)
-        .await
-        .unwrap();
-    let problem: api::ProblemDetails = serde_json::from_slice(&body).unwrap();
-    assert_eq!(problem.detail, "run store maintenance is busy; retry");
-    drop(maintenance);
-    state.service.shutdown_active_runs().await.unwrap();
-    drop(app);
-    drop(state);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -2212,6 +2099,33 @@ async fn invalidation_http_has_delete_auth_parity_and_immutable_json_record() {
                     String::from_utf8_lossy(&body)
                 );
             }
+        }
+        if !authenticated {
+            // Busy store maintenance is a retryable conflict, not a 404.
+            let maintenance = service::try_lock_store_maintenance(&runs)
+                .unwrap()
+                .expect("test fixture should acquire the maintenance lock");
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/runs/missing/invalidation")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"reason":"bad","actor_label":"reviewer"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = axum::body::to_bytes(response.into_body(), 32768)
+                .await
+                .unwrap();
+            let problem: api::ProblemDetails = serde_json::from_slice(&body).unwrap();
+            assert_eq!(problem.detail, "run store maintenance is busy; retry");
+            drop(maintenance);
         }
         let mut first = None;
         for reason in ["wrong output", "wrong output", "different"] {
@@ -2289,102 +2203,91 @@ async fn invalidation_http_has_delete_auth_parity_and_immutable_json_record() {
 }
 
 #[tokio::test]
-async fn created_snapshot_byte_errors_keep_location_for_start_and_fork() {
-    use axum::response::IntoResponse;
+async fn created_snapshot_errors_keep_location_for_start_and_fork() {
     let workspace = workspace_root();
     let runs = temp_root("created-location");
     let service =
         crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None).unwrap();
-    let mut state = test_state(
-        service,
+
+    // A one-byte snapshot cap fails every created response while the run is
+    // still admitted: the error keeps the created run's Location, and a keyed
+    // retry observes the same one.
+    let mut byte_limited = test_state(
+        service.clone(),
         runs.clone(),
         None,
         tokio_util::sync::CancellationToken::new(),
     );
-    state.artifact_limits.max_bytes = Some(1);
-    let state = Arc::new(state);
+    byte_limited.artifact_limits.max_bytes = Some(1);
+    let byte_limited = Arc::new(byte_limited);
     let request = hello_template_run("test");
     let mut headers = HeaderMap::new();
-    add_package_identity_header(&mut headers, &state.service, "hello-template").await;
+    add_package_identity_header(&mut headers, &byte_limited.service, "hello-template").await;
     let mut locations = Vec::new();
     for keyed in [false, true] {
         let mut h = headers.clone();
         if keyed {
             h.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("byte-start"));
         }
-        let mut first_location = String::new();
-        for _ in 0..if keyed { 2 } else { 1 } {
-            let err = start_run(State(state.clone()), h.clone(), Json(request.clone()))
-                .await
-                .expect_err("snapshot byte cap");
-            assert_eq!(err.problem.status, 413);
-            assert_eq!(err.problem.code, "payload_too_large");
-            let location =
-                created_error_location(err.into_response(), StatusCode::PAYLOAD_TOO_LARGE);
-            if first_location.is_empty() {
-                first_location = location;
-            } else {
-                assert_eq!(location, first_location);
+        locations.push(stable_created_error!(
+            if keyed { 2 } else { 1 },
+            StatusCode::PAYLOAD_TOO_LARGE,
+            start_run(
+                State(byte_limited.clone()),
+                h.clone(),
+                Json(request.clone()),
+            ),
+            |error| {
+                assert_eq!(error.problem.code, "payload_too_large");
             }
-        }
-        locations.push(first_location);
+        ));
     }
-    assert_eq!(state.service.list_run_items().await.unwrap().len(), 2);
+    assert_eq!(
+        byte_limited.service.list_run_items().await.unwrap().len(),
+        2
+    );
     let source = locations[0].strip_prefix("/api/runs/").unwrap().to_string();
-    wait_for_terminal(&state.service, &source).await;
+    wait_for_terminal(&byte_limited.service, &source).await;
     for keyed in [false, true] {
         let mut h = HeaderMap::new();
         if keyed {
             h.insert(IDEMPOTENCY_HEADER, HeaderValue::from_static("byte-fork"));
         }
-        let mut first_location = String::new();
-        for _ in 0..if keyed { 2 } else { 1 } {
-            let err = fork_run(
-                State(state.clone()),
+        locations.push(stable_created_error!(
+            if keyed { 2 } else { 1 },
+            StatusCode::PAYLOAD_TOO_LARGE,
+            fork_run(
+                State(byte_limited.clone()),
                 h.clone(),
                 Path(source.clone()),
                 Json(ForkRun {
                     at_seq: 1,
                     ..Default::default()
                 }),
-            )
-            .await
-            .expect_err("fork snapshot byte cap");
-            assert_eq!(err.problem.status, 413);
-            assert_eq!(err.problem.code, "payload_too_large");
-            let location =
-                created_error_location(err.into_response(), StatusCode::PAYLOAD_TOO_LARGE);
-            if first_location.is_empty() {
-                first_location = location;
-            } else {
-                assert_eq!(location, first_location);
+            ),
+            |error| {
+                assert_eq!(error.problem.code, "payload_too_large");
             }
-        }
-        locations.push(first_location);
+        ));
     }
-    assert_eq!(state.service.list_run_items().await.unwrap().len(), 4);
+    assert_eq!(
+        byte_limited.service.list_run_items().await.unwrap().len(),
+        4
+    );
     for location in &locations {
         let id = location.strip_prefix("/api/runs/").unwrap();
-        wait_for_terminal(&state.service, id).await;
+        wait_for_terminal(&byte_limited.service, id).await;
     }
-    let _ = std::fs::remove_dir_all(&runs);
-}
 
-#[tokio::test]
-async fn created_snapshot_entry_errors_keep_location_on_start_and_fork_replay() {
-    use axum::response::IntoResponse;
-    let workspace = workspace_root();
-    let runs = temp_root("created-entries");
-    let service =
-        crate::test_service(workspace.join("fixtures/generators"), runs.clone(), None).unwrap();
-    let state = test_state(
+    // A zero-entry cap rejects the settled, cached manifests on replay: the
+    // error still carries the original Location, and two replays agree. A
+    // fresh state also exercises the durable Ready replay path.
+    let state = Arc::new(test_state(
         service,
         runs.clone(),
         None,
         tokio_util::sync::CancellationToken::new(),
-    );
-    let state = Arc::new(state);
-    let request = hello_template_run("test");
+    ));
     let start_headers = keyed_start_headers(&state.service, "entry-start").await;
     let start = start_run(
         State(state.clone()),
@@ -2427,8 +2330,6 @@ async fn created_snapshot_entry_errors_keep_location_on_start_and_fork_replay() 
         .unwrap()
         .to_string();
     wait_for_terminal(&state.service, &fork_id).await;
-    // A zero-entry test override makes both settled, cached manifests overflow.
-    // A fresh state also exercises the durable Ready replay path.
     let mut limited = test_state(
         state.service.clone(),
         runs.clone(),
@@ -2436,34 +2337,39 @@ async fn created_snapshot_entry_errors_keep_location_on_start_and_fork_replay() 
         tokio_util::sync::CancellationToken::new(),
     );
     limited.artifact_limits.max_entries = Some(0);
-    let state = Arc::new(limited);
+    let limited = Arc::new(limited);
     for _ in 0..2 {
-        let start_error = start_run(
-            State(state.clone()),
-            start_headers.clone(),
-            Json(request.clone()),
-        )
-        .await
-        .expect_err("entry cap on start replay");
-        let fork_error = fork_run(
-            State(state.clone()),
-            fork_headers.clone(),
-            Path(source.clone()),
-            Json(fork_body.clone()),
-        )
-        .await
-        .expect_err("entry cap on fork replay");
-        for (error, location) in [(start_error, &start_location), (fork_error, &fork_location)] {
-            assert_eq!(error.problem.status, 422);
-            assert_eq!(error.problem.code, "validation_failed");
-            assert_eq!(error.problem.errors[0].field, "artifacts");
-            assert_eq!(
-                created_error_location(error.into_response(), StatusCode::UNPROCESSABLE_ENTITY),
-                location.as_str()
-            );
-        }
+        let start_error = stable_created_error!(
+            1,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            start_run(
+                State(limited.clone()),
+                start_headers.clone(),
+                Json(request.clone()),
+            ),
+            |error| {
+                assert_eq!(error.problem.code, "validation_failed");
+                assert_eq!(error.problem.errors[0].field, "artifacts");
+            }
+        );
+        let fork_error = stable_created_error!(
+            1,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            fork_run(
+                State(limited.clone()),
+                fork_headers.clone(),
+                Path(source.clone()),
+                Json(fork_body.clone()),
+            ),
+            |error| {
+                assert_eq!(error.problem.code, "validation_failed");
+                assert_eq!(error.problem.errors[0].field, "artifacts");
+            }
+        );
+        assert_eq!(start_error, start_location);
+        assert_eq!(fork_error, fork_location);
     }
-    assert_eq!(state.service.list_run_items().await.unwrap().len(), 2);
+    assert_eq!(state.service.list_run_items().await.unwrap().len(), 6);
     let _ = std::fs::remove_dir_all(&runs);
 }
 
