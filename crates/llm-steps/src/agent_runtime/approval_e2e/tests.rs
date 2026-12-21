@@ -773,14 +773,17 @@ fn authorization_events(harness: &ApprovalHarness) -> Vec<Value> {
     journal_events(harness, "mcp_authorization_required")
 }
 
+/// The one declared MCP tool, shared by the node parameters and the
+/// declarations prepared against the same mock server.
+fn tools_json() -> Value {
+    json!([{
+        "kind": "mcp", "name": "remote", "server": "mock", "tool": "echo",
+        "side_effects": true, "max_calls": 10
+    }])
+}
+
 fn tools() -> Vec<ToolDecl> {
-    vec![
-        serde_json::from_value(json!({
-            "kind": "mcp", "name": "remote", "server": "mock", "tool": "echo",
-            "side_effects": true, "max_calls": 10
-        }))
-        .unwrap(),
-    ]
+    serde_json::from_value(tools_json()).unwrap()
 }
 
 /// Build one run's durable context over the harness directories.
@@ -1008,85 +1011,10 @@ fn node() -> NodeDef {
     let mut node = ApprovalHarness::node();
     node.params = serde_json::from_value(json!({
         "prompt": "prompt.md", "max_iterations": 1,
-        "max_tokens_total": 1000, "tools": [{
-            "kind": "mcp", "name": "remote", "server": "mock", "tool": "echo",
-            "side_effects": true, "max_calls": 10
-        }]
+        "max_tokens_total": 1000, "tools": tools_json()
     }))
     .unwrap();
     node
-}
-
-#[tokio::test]
-async fn agent_authorization_policy_reenters_on_wait_and_refuses_degrade_with_a_pending_call() {
-    for action in ["wait", "degrade"] {
-        let harness = ApprovalHarness::setup("mcp-auth-policy");
-        let runtime = Arc::new(authorization_runtime());
-        let operation_id = engine::operation_id_for(&harness.run_id, "agent", "call-1");
-        let mut node = node();
-        node.params
-            .insert("on_authorization_required".into(), action.into());
-        if action == "degrade" {
-            let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
-            let mut ctx = context(&run, &journal, &mut vars, &runtime);
-            record_agent_checkpoint(
-                &ctx,
-                &node,
-                0,
-                "before_side_effect",
-                &checkpoint(original(false)),
-                &tools(),
-            )
-            .unwrap();
-            let result = agent_step(&runtime).execute(&mut ctx, &node).await;
-            assert!(matches!(
-                result,
-                Err(StepError::Refused { message, .. })
-                    if message.contains("pending MCP call")
-            ));
-            let events = authorization_events(&harness);
-            assert_eq!(events.len(), 1);
-            assert_eq!(events[0]["action"], "degrade");
-            assert_eq!(events[0]["source"], "node_parameter");
-        } else {
-            let initial_run = run(&harness, BTreeMap::new());
-            let initial_journal = journal(&harness);
-            let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-            let mut ctx = context(&initial_run, &initial_journal, &mut vars, &runtime);
-            let result = agent_step(&runtime).execute(&mut ctx, &node).await.unwrap();
-            let StepOutcome::NeedsUser { question, .. } = result else {
-                panic!("expected an authorization prerequisite form")
-            };
-            assert!(question.fields.is_empty());
-
-            let resumed_run = run(&harness, BTreeMap::from([(question.id.clone(), json!({}))]));
-            let resumed_journal = journal(&harness);
-            let mut resumed_vars = contract::ValueBag::with_inputs(BTreeMap::new());
-            let mut resumed_ctx =
-                context(&resumed_run, &resumed_journal, &mut resumed_vars, &runtime);
-            let resumed = agent_step(&runtime)
-                .execute(&mut resumed_ctx, &node)
-                .await
-                .unwrap();
-            let StepOutcome::NeedsUser {
-                question: resumed_question,
-                ..
-            } = resumed
-            else {
-                panic!("an empty answer must not authorize MCP discovery")
-            };
-            assert!(resumed_question.fields.is_empty());
-            assert_ne!(question.id, resumed_question.id);
-            let events = authorization_events(&harness);
-            assert_eq!(events.len(), 2);
-            assert!(
-                events.iter().all(|event| {
-                    event["action"] == "wait" && event["source"] == "node_parameter"
-                })
-            );
-        }
-        assert_eq!(harness.operation_started_count(&operation_id), 0);
-    }
 }
 
 #[tokio::test]
@@ -1480,7 +1408,82 @@ async fn pending_mcp_approval_is_bound_to_the_model_offer() {
 
 #[tokio::test]
 async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_once() {
-    // The same receiver serves every unverifiable payload. None may reach it,
+    for redacted in [true, false] {
+        let harness = ApprovalHarness::setup(if redacted {
+            "mcp-redacted-resume"
+        } else {
+            "mcp-original-resume"
+        });
+        let mock = MockMcp::start().await;
+        let node = node();
+        let tools = tools();
+        let call = original(true);
+        let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
+        let question_id = {
+            let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
+            let ctx = context(&run, &journal, &mut vars, &mock.runtime);
+            let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
+            let outcome = execute_offered(&ctx, &node, &mcp, &call).await.unwrap();
+            let AgentToolOutcome::NeedsUser(form) = outcome else {
+                panic!("mock must actually suspend")
+            };
+            assert_eq!(journal.state().mcp_pending.len(), 1);
+            let mut stored = checkpoint(call.clone());
+            stored.pending_side_effect = None;
+            stored.pending_mcp_call = Some(McpSuspendedCall {
+                name: call.name.clone(),
+                id: call.id.clone(),
+                args: call.args.clone(),
+                question_id: form.id.clone(),
+                builtin: false,
+                content_hash: String::new(),
+            });
+            record_agent_checkpoint(&ctx, &node, 0, "waiting_for_user", &stored, &tools).unwrap();
+            form.id
+        };
+        let run = run(
+            &harness,
+            BTreeMap::from([(question_id, json!({"response_0": {"name": "Ada"}}))]),
+        );
+        let journal = journal(&harness);
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
+        if redacted {
+            // Full agent checkpoint recovery, including saved-question binding checks.
+            let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
+            assert!(
+                matches!(result, Err(StepError::Refused { ref message, .. }) if message.contains("placeholders")),
+                "unexpected error: {:?}",
+                result.err()
+            );
+            assert_eq!(mock.hits(), vec![call.args]);
+        } else {
+            let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
+            let outcome = execute_mcp_tool(
+                &ctx,
+                &node,
+                &mcp,
+                &call.name,
+                call.args.clone(),
+                &call.id,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, AgentToolOutcome::OperationResult { .. }));
+            assert_eq!(mock.hits(), vec![call.args.clone(), call.args]);
+            assert!(journal.state().mcp_pending.is_empty());
+        }
+        assert_eq!(
+            harness.operation_started_count(&operation_id),
+            1,
+            "continuations must not re-guard"
+        );
+        assert!(!harness.journal_text().contains("original-test-value"));
+    }
+
+    // The fresh recovery path reaches the same verdict: the same receiver
+    // serves every unverifiable payload. None may reach it,
     // and re-checkpointing must not store placeholders as the original bytes.
     let mock = MockMcp::start().await;
     for damage in ["missing", "corrupt", "mismatched"] {
@@ -1644,86 +1647,6 @@ async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_o
 }
 
 #[tokio::test]
-async fn actual_mcp_continuation_refuses_redacted_resume_but_accepts_original_bytes() {
-    for redacted in [true, false] {
-        let harness = ApprovalHarness::setup(if redacted {
-            "mcp-redacted-resume"
-        } else {
-            "mcp-original-resume"
-        });
-        let mock = MockMcp::start().await;
-        let node = node();
-        let tools = tools();
-        let call = original(true);
-        let operation_id = engine::operation_id_for(&harness.run_id, &node.id, &call.id);
-        let question_id = {
-            let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
-            let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-            let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
-            let outcome = execute_offered(&ctx, &node, &mcp, &call).await.unwrap();
-            let AgentToolOutcome::NeedsUser(form) = outcome else {
-                panic!("mock must actually suspend")
-            };
-            assert_eq!(journal.state().mcp_pending.len(), 1);
-            let mut stored = checkpoint(call.clone());
-            stored.pending_side_effect = None;
-            stored.pending_mcp_call = Some(McpSuspendedCall {
-                name: call.name.clone(),
-                id: call.id.clone(),
-                args: call.args.clone(),
-                question_id: form.id.clone(),
-                builtin: false,
-                content_hash: String::new(),
-            });
-            record_agent_checkpoint(&ctx, &node, 0, "waiting_for_user", &stored, &tools).unwrap();
-            form.id
-        };
-        let run = run(
-            &harness,
-            BTreeMap::from([(question_id, json!({"response_0": {"name": "Ada"}}))]),
-        );
-        let journal = journal(&harness);
-        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-        let mut ctx = context(&run, &journal, &mut vars, &mock.runtime);
-        if redacted {
-            // Full agent checkpoint recovery, including saved-question binding checks.
-            let result = agent_step(&mock.runtime).execute(&mut ctx, &node).await;
-            assert!(
-                matches!(result, Err(StepError::Refused { ref message, .. }) if message.contains("placeholders")),
-                "unexpected error: {:?}",
-                result.err()
-            );
-            assert_eq!(mock.hits(), vec![call.args]);
-        } else {
-            let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
-            let outcome = execute_mcp_tool(
-                &ctx,
-                &node,
-                &mcp,
-                &call.name,
-                call.args.clone(),
-                &call.id,
-                None,
-            )
-            .await
-            .unwrap();
-            assert!(matches!(outcome, AgentToolOutcome::OperationResult { .. }));
-            assert_eq!(mock.hits(), vec![call.args.clone(), call.args]);
-            assert!(journal.state().mcp_pending.is_empty());
-        }
-        assert_eq!(
-            harness.operation_started_count(&operation_id),
-            1,
-            "continuations must not re-guard"
-        );
-        assert!(!harness.journal_text().contains("original-test-value"));
-    }
-}
-
-// Drive real model turns and the final-response validation branch, not just
-// a constructed StepError. Both one-turn and multi-turn boundaries must keep
-// the last validation fact alongside the exhausted allowance and checkpoint.
-#[tokio::test]
 async fn http_tool_scope_errors_do_not_echo_untrusted_values() {
     let harness = ApprovalHarness::setup("http-scope-error");
     let run = run(&harness, BTreeMap::new());
@@ -1809,8 +1732,11 @@ async fn http_tool_scope_errors_do_not_echo_untrusted_values() {
     );
 }
 
+// Drive real model turns and the final-response validation branch, not just
+// a constructed StepError. Both one-turn and multi-turn boundaries must keep
+// the last validation fact alongside the exhausted allowance and checkpoint.
 #[tokio::test]
-async fn final_validation_at_the_iteration_boundary_keeps_both_facts() {
+async fn iteration_exhaustion_reports_validation_and_spent_checkpoint_facts() {
     for max_turns in [1, 3] {
         let harness = ApprovalHarness::setup(&format!("iteration-validation-{max_turns}"));
         let run = run(&harness, BTreeMap::new());
@@ -1892,6 +1818,66 @@ async fn final_validation_at_the_iteration_boundary_keeps_both_facts() {
         assert_eq!(failures.len() as u64, max_turns);
         assert_eq!(failures.last().unwrap()["message"], *validation);
     }
+
+    // A checkpoint that already spent its allowance reports the spent
+    // iterations without another model or tool call.
+    let harness = ApprovalHarness::setup("iterations-already-spent");
+    let run = run(&harness, BTreeMap::new());
+    let journal = journal(&harness);
+    let runtime = Arc::new(test_runtime());
+    let mut node = ApprovalHarness::node();
+    node.params = serde_json::from_value(json!({
+        "prompt": "prompt.md", "max_iterations": 3, "max_tokens_total": 1000
+    }))
+    .unwrap();
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let mut ctx = context(&run, &journal, &mut vars, &runtime);
+    let mut stored = checkpoint(original(false));
+    stored.pending_side_effect = None;
+    stored.next_turn = 4;
+    stored.tokens_total = 42;
+    record_agent_checkpoint(&ctx, &node, 3, "after_tool_calls", &stored, &[]).unwrap();
+    let error = LlmAgentStep { runtime }
+        .execute(&mut ctx, &node)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StepError::AgentIterationsExhausted {
+                resource: "iterations",
+                used: 4,
+                allowed: 3,
+                validation: None,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        agent_failure_code(&error),
+        AgentFailureCode::IterationBudgetExceeded
+    );
+    let saved: AgentCheckpoint =
+        serde_json::from_value(journal.state().checkpoints[&NodePath::root(&node.id)].clone())
+            .unwrap();
+    assert_eq!(saved.next_turn, 4);
+    assert_eq!(saved.tokens_total, 42);
+    let events = audit_events(&harness);
+    assert_eq!(events.len(), 1, "no new model or tool call: {events:?}");
+    let event = &events[0];
+    assert_eq!(event["t"], "agent_failed");
+    assert_eq!(event["agent"], node.id);
+    assert_eq!(event["code"], "iteration_budget_exceeded");
+    assert_eq!(event["action"], "fail");
+    assert!(!event.as_object().unwrap().contains_key("tool_call_id"));
+    assert_eq!(
+        event["resource_exhaustion"],
+        json!({
+            "resource": "iterations", "used": 4, "allowed": 3
+        })
+    );
+    api::RunEvent::from_flat(event).expect("top-level event decodes");
 }
 
 #[tokio::test]
@@ -2015,67 +2001,6 @@ async fn specialist_exhaustion_keeps_typed_facts_through_failure_policy() {
             }
         }
     }
-}
-
-#[tokio::test]
-async fn an_already_exhausted_checkpoint_reports_spent_iterations_without_reexecution() {
-    let harness = ApprovalHarness::setup("iterations-already-spent");
-    let run = run(&harness, BTreeMap::new());
-    let journal = journal(&harness);
-    let runtime = Arc::new(test_runtime());
-    let mut node = ApprovalHarness::node();
-    node.params = serde_json::from_value(json!({
-        "prompt": "prompt.md", "max_iterations": 3, "max_tokens_total": 1000
-    }))
-    .unwrap();
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let mut ctx = context(&run, &journal, &mut vars, &runtime);
-    let mut stored = checkpoint(original(false));
-    stored.pending_side_effect = None;
-    stored.next_turn = 4;
-    stored.tokens_total = 42;
-    record_agent_checkpoint(&ctx, &node, 3, "after_tool_calls", &stored, &[]).unwrap();
-    let error = LlmAgentStep { runtime }
-        .execute(&mut ctx, &node)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            StepError::AgentIterationsExhausted {
-                resource: "iterations",
-                used: 4,
-                allowed: 3,
-                validation: None,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(
-        agent_failure_code(&error),
-        AgentFailureCode::IterationBudgetExceeded
-    );
-    let saved: AgentCheckpoint =
-        serde_json::from_value(journal.state().checkpoints[&NodePath::root(&node.id)].clone())
-            .unwrap();
-    assert_eq!(saved.next_turn, 4);
-    assert_eq!(saved.tokens_total, 42);
-    let events = audit_events(&harness);
-    assert_eq!(events.len(), 1, "no new model or tool call: {events:?}");
-    let event = &events[0];
-    assert_eq!(event["t"], "agent_failed");
-    assert_eq!(event["agent"], node.id);
-    assert_eq!(event["code"], "iteration_budget_exceeded");
-    assert_eq!(event["action"], "fail");
-    assert!(!event.as_object().unwrap().contains_key("tool_call_id"));
-    assert_eq!(
-        event["resource_exhaustion"],
-        json!({
-            "resource": "iterations", "used": 4, "allowed": 3
-        })
-    );
-    api::RunEvent::from_flat(event).expect("top-level event decodes");
 }
 
 #[tokio::test]
@@ -2317,69 +2242,7 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
-async fn actual_agent_mcp_url_requires_a_journaled_user_answer() {
-    let harness = ApprovalHarness::setup("mcp-url-consent");
-    let mock = MockMcp::start().await;
-    let node = node();
-    let tools = tools();
-    let call = llm::ChatToolCall {
-        args: json!({"ask_external": true}),
-        ..original(false)
-    };
-    let vals = json!({"response_0":"decline"});
-    let question = {
-        let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
-        let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-        let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
-        let outcome = execute_offered(&ctx, &node, &mcp, &call).await.unwrap();
-        let AgentToolOutcome::NeedsUser(question) = outcome else {
-            panic!("must wait for consent")
-        };
-        assert_eq!(
-            question.mcp_urls.as_ref().unwrap()[0].url,
-            "https://example.test/external?token=synthetic-agent-url"
-        );
-        assert_eq!(
-            crate::tool_events::question_event_result(&question).unwrap(),
-            json!({"question_id":question.id})
-        );
-        journal_waiting(&journal, &node, &question);
-        let journal_text = harness.journal_text();
-        for token in [
-            "synthetic-agent-url",
-            "synthetic-opaque-agent-state",
-            "Sign in on the external site",
-        ] {
-            assert!(!journal_text.contains(token));
-        }
-        assert!(harness.root.join("meta/mcp-url/pending.json").exists());
-        question
-    };
-    let run = run(
-        &harness,
-        BTreeMap::from([(question.id.clone(), vals.clone())]),
-    );
-    let journal = journal(&harness);
-    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
-    let ctx = context(&run, &journal, &mut vars, &mock.runtime);
-    let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
-    let error = execute_offered(&ctx, &node, &mcp, &call)
-        .await
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("requires an explicit answer"));
-    assert_eq!(mock.hits().len(), 1);
-    journal_answered(&journal, &question, &vals);
-    assert!(matches!(
-        execute_offered(&ctx, &node, &mcp, &call).await.unwrap(),
-        AgentToolOutcome::OperationResult { .. }
-    ));
-    assert_eq!(mock.hits().len(), 2);
-    assert!(!harness.root.join("meta/mcp-url/pending.json").exists());
-}
-
-#[tokio::test]
-async fn actual_agent_mcp_url_errors_stay_private_and_settle() {
+async fn actual_agent_mcp_url_consent_and_errors_stay_private_and_settle() {
     for unsafe_url in [false, true] {
         let harness = ApprovalHarness::setup(if unsafe_url {
             "mcp-url-rejected"
@@ -2466,7 +2329,69 @@ async fn actual_agent_mcp_url_errors_stay_private_and_settle() {
             }
         }
     }
+
+    // Consent over the same URL elicitation path: an accepted answer
+    // continues the call and clears the private pending file.
+    let harness = ApprovalHarness::setup("mcp-url-consent");
+    let mock = MockMcp::start().await;
+    let node = node();
+    let tools = tools();
+    let call = llm::ChatToolCall {
+        args: json!({"ask_external": true}),
+        ..original(false)
+    };
+    let vals = json!({"response_0":"decline"});
+    let question = {
+        let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
+        let ctx = context(&run, &journal, &mut vars, &mock.runtime);
+        let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
+        let outcome = execute_offered(&ctx, &node, &mcp, &call).await.unwrap();
+        let AgentToolOutcome::NeedsUser(question) = outcome else {
+            panic!("must wait for consent")
+        };
+        assert_eq!(
+            question.mcp_urls.as_ref().unwrap()[0].url,
+            "https://example.test/external?token=synthetic-agent-url"
+        );
+        assert_eq!(
+            crate::tool_events::question_event_result(&question).unwrap(),
+            json!({"question_id":question.id})
+        );
+        journal_waiting(&journal, &node, &question);
+        let journal_text = harness.journal_text();
+        for token in [
+            "synthetic-agent-url",
+            "synthetic-opaque-agent-state",
+            "Sign in on the external site",
+        ] {
+            assert!(!journal_text.contains(token));
+        }
+        assert!(harness.root.join("meta/mcp-url/pending.json").exists());
+        question
+    };
+    let run = run(
+        &harness,
+        BTreeMap::from([(question.id.clone(), vals.clone())]),
+    );
+    let journal = journal(&harness);
+    let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+    let ctx = context(&run, &journal, &mut vars, &mock.runtime);
+    let mcp = prepare_mcp(&ctx, &node, &mock.runtime, &tools).await;
+    let error = execute_offered(&ctx, &node, &mcp, &call)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("requires an explicit answer"));
+    assert_eq!(mock.hits().len(), 1);
+    journal_answered(&journal, &question, &vals);
+    assert!(matches!(
+        execute_offered(&ctx, &node, &mcp, &call).await.unwrap(),
+        AgentToolOutcome::OperationResult { .. }
+    ));
+    assert_eq!(mock.hits().len(), 2);
+    assert!(!harness.root.join("meta/mcp-url/pending.json").exists());
 }
+
 #[tokio::test]
 async fn actual_agent_mcp_url_retry_and_following_form_keep_results_private_after_restart() {
     for (expected_echo, invalid, succeeds) in [
@@ -3196,7 +3121,7 @@ fn assert_no_agent_oauth_disclosure(message: &str, debug: &str) {
 }
 
 #[tokio::test]
-async fn agent_discovery_authorization_flows_through_policy_and_sanitizes_oauth_failures() {
+async fn agent_discovery_authorization_policy_reenters_and_sanitizes_oauth_failures() {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Expected {
         Fail,
@@ -3373,5 +3298,76 @@ async fn agent_discovery_authorization_flows_through_policy_and_sanitizes_oauth_
             }
             assert_no_agent_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
         }
+    }
+
+    // The same policy re-enters after an empty answer and refuses to
+    // degrade while a checkpointed MCP call is pending.
+    for action in ["wait", "degrade"] {
+        let harness = ApprovalHarness::setup("mcp-auth-policy");
+        let runtime = Arc::new(authorization_runtime());
+        let operation_id = engine::operation_id_for(&harness.run_id, "agent", "call-1");
+        let mut node = node();
+        node.params
+            .insert("on_authorization_required".into(), action.into());
+        if action == "degrade" {
+            let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
+            let mut ctx = context(&run, &journal, &mut vars, &runtime);
+            record_agent_checkpoint(
+                &ctx,
+                &node,
+                0,
+                "before_side_effect",
+                &checkpoint(original(false)),
+                &tools(),
+            )
+            .unwrap();
+            let result = agent_step(&runtime).execute(&mut ctx, &node).await;
+            assert!(matches!(
+                result,
+                Err(StepError::Refused { message, .. })
+                    if message.contains("pending MCP call")
+            ));
+            let events = authorization_events(&harness);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["action"], "degrade");
+            assert_eq!(events[0]["source"], "node_parameter");
+        } else {
+            let initial_run = run(&harness, BTreeMap::new());
+            let initial_journal = journal(&harness);
+            let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+            let mut ctx = context(&initial_run, &initial_journal, &mut vars, &runtime);
+            let result = agent_step(&runtime).execute(&mut ctx, &node).await.unwrap();
+            let StepOutcome::NeedsUser { question, .. } = result else {
+                panic!("expected an authorization prerequisite form")
+            };
+            assert!(question.fields.is_empty());
+
+            let resumed_run = run(&harness, BTreeMap::from([(question.id.clone(), json!({}))]));
+            let resumed_journal = journal(&harness);
+            let mut resumed_vars = contract::ValueBag::with_inputs(BTreeMap::new());
+            let mut resumed_ctx =
+                context(&resumed_run, &resumed_journal, &mut resumed_vars, &runtime);
+            let resumed = agent_step(&runtime)
+                .execute(&mut resumed_ctx, &node)
+                .await
+                .unwrap();
+            let StepOutcome::NeedsUser {
+                question: resumed_question,
+                ..
+            } = resumed
+            else {
+                panic!("an empty answer must not authorize MCP discovery")
+            };
+            assert!(resumed_question.fields.is_empty());
+            assert_ne!(question.id, resumed_question.id);
+            let events = authorization_events(&harness);
+            assert_eq!(events.len(), 2);
+            assert!(
+                events.iter().all(|event| {
+                    event["action"] == "wait" && event["source"] == "node_parameter"
+                })
+            );
+        }
+        assert_eq!(harness.operation_started_count(&operation_id), 0);
     }
 }
