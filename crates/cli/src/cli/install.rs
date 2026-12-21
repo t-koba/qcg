@@ -78,57 +78,42 @@ pub(crate) fn reap_install_tmps_before(
         if !name.starts_with(prefix) || name.starts_with(".install-backup-") {
             continue;
         }
-        // Symlinks are never followed. Planted links under our temp prefixes
-        // are reaped via `symlink_metadata` + `remove_file` (which unlinks
-        // the link itself, never the target), so no permanent planted-link
-        // residue remains (E14). `remove_owned_path` below uses
-        // `symlink_metadata` (never follows) and removes files (including
-        // symlinks) via `remove_file` or directories via `remove_dir_all`,
-        // so unlinking a symlink is safe.
-        let kind = match entry.file_type() {
-            Ok(kind) => kind,
-            Err(error) => {
-                failures.push(format!("failed to inspect `{name}`: {error}"));
-                continue;
-            }
-        };
-        // For symlinks, use symlink_metadata (never follows) for the age
-        // gate: `entry.metadata()` would follow the link and could inspect
-        // outside the install tree. A symlink whose own metadata cannot be
-        // read fails closed (kept: unreadable age never proves staleness).
-        // The age gate applies to every entry including same-process ones:
-        // the pid only proves which process created an entry, never that it
-        // is dead, so a concurrent install in this process must not lose
-        // its live staging to a sibling's sweep.
-        let is_symlink = kind.is_symlink();
-        // Never follow symlinks for the age gate: use the link's own
-        // metadata, not the target's.
-        let old_enough = (if is_symlink {
-            std::fs::symlink_metadata(entry.path())
-        } else {
-            entry.metadata()
-        })
-        .and_then(|metadata| metadata.modified())
-        .map(|mtime| mtime <= cutoff)
-        .unwrap_or(false);
+        // `parent` is UTF-8 and `name` came from `to_str`, so the joined path
+        // is UTF-8 by construction.
+        let path = parent.join(name.as_str());
+        // `file_type` never follows a link; an unreadable entry is reported
+        // instead of being silently kept.
+        if let Err(error) = entry.file_type() {
+            failures.push(format!("failed to inspect `{name}`: {error}"));
+            continue;
+        }
+        // Symlinks are never followed: `symlink_metadata` reads the link
+        // itself, never its target, so the age gate cannot inspect outside
+        // the install tree. An entry whose age cannot be read is kept
+        // (unreadable age never proves staleness). The age gate applies to
+        // every entry including same-process ones: the pid only proves which
+        // process created an entry, never that it is dead, so a concurrent
+        // install in this process must not lose its live staging to a
+        // sibling's sweep. `remove_owned_path` below likewise never follows
+        // links: it unlinks a symlink itself and removes directories with
+        // `remove_dir_all`.
+        let old_enough = std::fs::symlink_metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .map(|mtime| mtime <= cutoff)
+            .unwrap_or(false);
         if !old_enough {
             continue;
         }
-        let path = Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| {
-            anyhow::anyhow!("stale install path is not valid UTF-8: {}", path.display())
-        })?;
         if let Err(error) = remove_owned_path(&path) {
             failures.push(format!("failed to remove stale install `{path}`: {error}"));
         }
     }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "failed to reap stale installs in `{parent}`: {}",
-            failures.join("; ")
-        ))
-    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "failed to reap stale installs in `{parent}`: {}",
+        failures.join("; ")
+    );
+    Ok(())
 }
 
 pub(crate) fn reap_stale_install_tmps(
@@ -145,13 +130,13 @@ pub(crate) fn reap_stale_install_tmps(
     // including same-process ones: only age proves staleness.
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(3600))
-        .unwrap_or(std::time::SystemTime::now());
+        .unwrap_or_else(std::time::SystemTime::now);
     reap_install_tmps_before(generators_dir, ".install-temp-", cutoff)?;
     reap_install_backup_siblings(generators_dir, cutoff, operational_limits)?;
     if let Ok(parent) = Utf8PathBuf::from_path_buf(std::env::temp_dir()) {
-        reap_install_tmps_before(&parent, ".install-stage-", cutoff)?;
-        reap_install_tmps_before(&parent, ".install-archive-", cutoff)?;
-        reap_install_tmps_before(&parent, ".install-private-", cutoff)?;
+        for prefix in [".install-stage-", ".install-archive-", ".install-private-"] {
+            reap_install_tmps_before(&parent, prefix, cutoff)?;
+        }
     }
     Ok(())
 }
@@ -164,12 +149,13 @@ fn recover_generators_backups(
     let ids = install_commit::backup_records(generators_dir)?
         .into_iter()
         .map(|record| record.id)
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
+    let limits = service::PackageLimits::from_operational(operational_limits);
     for id in ids {
         install_commit::with_backup_maintenance_lock(generators_dir, &id, || {
             install_commit::recover_interrupted_backup(
                 &generators_dir.join(&id),
-                &service::PackageLimits::from_operational(operational_limits),
+                &limits,
                 operational_limits,
             )
         })?;
@@ -184,15 +170,16 @@ fn reap_install_backup_siblings(
     cutoff: std::time::SystemTime,
     operational_limits: &policy::OperationalLimits,
 ) -> Result<()> {
+    let limits = service::PackageLimits::from_operational(operational_limits);
     let mut failures = Vec::new();
     for record in install_commit::backup_records(generators_dir)? {
         let result =
             install_commit::with_backup_maintenance_lock(generators_dir, &record.id, || {
                 let target = generators_dir.join(&record.id);
                 match std::fs::symlink_metadata(&target) {
+                    Ok(_) => {}
                     Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
                     Err(error) => return Err(error.into()),
-                    Ok(_) => {}
                 }
                 if !install_commit::backup_freshness(&record).is_some_and(|mtime| mtime <= cutoff) {
                     return Ok(());
@@ -200,16 +187,12 @@ fn reap_install_backup_siblings(
                 install_commit::verify_backup_identity(
                     &target,
                     &record.id,
-                    &service::PackageLimits::from_operational(operational_limits),
+                    &limits,
                     operational_limits,
                 )
                 .context("recovery cleanup pending; current target is not verified")?;
                 install_commit::fsync_parent_dir(&target)?;
-                install_commit::remove_backup_record(
-                    &record,
-                    &service::PackageLimits::from_operational(operational_limits),
-                    operational_limits,
-                )
+                install_commit::remove_backup_record(&record, &limits, operational_limits)
             });
         if let Err(error) = result {
             failures.push(format!("{}: {error:#}", record.sidecar));
@@ -233,19 +216,19 @@ pub(crate) async fn install(
     limits: &service::PackageLimits,
 ) -> Result<String> {
     reap_stale_install_tmps(generators_dir, &runtime.operational_limits)?;
+    let config = InstallConfig {
+        runtime,
+        generators_dir,
+        yes,
+        force,
+        limits,
+    };
     if let Some((id, requirement)) = crate::registry::split_id_source(source)
         && !path_exists(Utf8Path::new(source))?
     {
         let requirement = semver::VersionReq::parse(&requirement)
             .with_context(|| format!("version requirement `{requirement}` is invalid"))?;
         ensure_safe_install_id(&id)?;
-        let config = InstallConfig {
-            runtime,
-            generators_dir,
-            yes,
-            force,
-            limits,
-        };
         return install_registry_package(
             config,
             &id,
@@ -276,13 +259,6 @@ pub(crate) async fn install(
     // is resolved and staged before any commit. A failed dependency refuses
     // pre-commit instead of leaving a committed parent behind with a rerun
     // demand. A direct install is not exempt from the closure invariant.
-    let config = InstallConfig {
-        runtime,
-        generators_dir,
-        yes,
-        force,
-        limits,
-    };
     let parent_id = staged.contract.manifest.generator.id.clone();
     let mut visiting = BTreeSet::new();
     let mut selected = Selected::new();
@@ -290,26 +266,24 @@ pub(crate) async fn install(
         parent_id.clone(),
         staged.contract.manifest.generator.version.clone(),
     ));
-    let staged_closure = match stage_closure_for_manifest(
+    let staged_closure = stage_closure_for_manifest(
         config,
         &staged.contract.manifest,
         &mut visiting,
         &mut selected,
     )
     .await
-    {
-        Ok(staged) => staged,
-        Err(error) => {
-            if is_cycle_error(&error) {
-                return Err(anyhow::anyhow!(
-                    "generator `{parent_id}` dependency cycle: {error}; refusing to commit parent, fix the cycle and retry"
-                ));
-            }
-            return Err(anyhow::anyhow!(
+    .map_err(|error| {
+        if is_cycle_error(&error) {
+            anyhow::anyhow!(
+                "generator `{parent_id}` dependency cycle: {error}; refusing to commit parent, fix the cycle and retry"
+            )
+        } else {
+            anyhow::anyhow!(
                 "dependency closure cannot be satisfied for generator `{parent_id}`: {error}; refusing to commit parent"
-            ));
+            )
         }
-    };
+    })?;
     let mut stages = staged_closure;
     stages.push(staged);
     finish_closure(config, stages, &selected)
