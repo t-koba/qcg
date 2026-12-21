@@ -1108,6 +1108,34 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn question_event(seq: u64, node: Option<&str>, id: &str, title: &str) -> Value {
+        let mut event = json!({
+            "t": "run_waiting",
+            "seq": seq,
+            "question": {"id": id, "title": title, "fields": []},
+        });
+        if let Some(node) = node {
+            event["node"] = json!(node);
+        }
+        event
+    }
+
+    fn confirm_event(seq: u64, node: Option<&str>, id: &str) -> Value {
+        let mut event = json!({
+            "t": "confirm_request",
+            "seq": seq,
+            "confirm": {
+                "id": id, "title": "go", "kind": "k", "target": "t", "dry_run": false,
+                "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "scope": "invocation",
+            },
+        });
+        if let Some(node) = node {
+            event["node"] = json!(node);
+        }
+        event
+    }
+
     /// State-free diagnostics; fold tests ensure API internal-event registration.
     const STATE_FREE_JOURNAL_EVENT_KINDS: &[&str] = &[
         "audit_degraded",
@@ -1196,79 +1224,72 @@ mod tests {
     }
 
     #[test]
-    fn mcp_url_pending_event_restores_a_safe_question_before_later_suspend_events() {
+    fn mcp_pending_events_project_only_safe_private_interactions() {
+        // A private URL reference projects a safe prompt that survives a crash
+        // before run_waiting; its explicit answer is journaled by question id.
         let id = "mcp-url:restart";
-        let mut state = RunState::default();
-        state
-            .apply(&json!({
-                "t": "mcp_input_pending",
-                "seq": 1,
-                "node": "call",
-                "pending_key": "mcp:call:continuation",
-                "question_id": id,
-                "url_consent": true,
-                "operation_id": "mcp:call:operation",
-                crate::mcp_url_pending::PIN: "0".repeat(64),
-            }))
-            .expect("private URL reference should project a safe prompt");
-
-        let Some(Interaction::Question { question }) = state.settled_pending() else {
+        let mut url = RunState::default();
+        url.apply(&json!({
+            "t": "mcp_input_pending",
+            "seq": 1,
+            "node": "call",
+            "pending_key": "mcp:call:continuation",
+            "question_id": id,
+            "url_consent": true,
+            "operation_id": "mcp:call:operation",
+            crate::mcp_url_pending::PIN: "0".repeat(64),
+        }))
+        .expect("private URL reference should project a safe prompt");
+        let Some(Interaction::Question { question }) = url.settled_pending() else {
             panic!("pending URL request must survive a crash before run_waiting");
         };
         assert_eq!(question.id, id);
         assert_eq!(question.title, "Private MCP URL interaction");
         assert!(question.mcp_urls.as_ref().is_some_and(Vec::is_empty));
-        assert_eq!(state.pending_interactions.len(), 1);
-        let serialized = serde_json::to_string(&state).unwrap();
+        assert_eq!(url.pending_interactions.len(), 1);
+        let serialized = serde_json::to_string(&url).unwrap();
         assert!(!serialized.contains("https://"));
-
-        state
-            .apply(&json!({
-                "t": "user_answered",
-                "seq": 2,
-                "question_id": id,
-                "values": {"response_0": "decline"},
-            }))
-            .expect("explicit answer should be journaled");
+        url.apply(&json!({
+            "t": "user_answered",
+            "seq": 2,
+            "question_id": id,
+            "values": {"response_0": "decline"},
+        }))
+        .expect("explicit answer should be journaled");
         assert_eq!(
-            state.mcp_url_answers.get(id),
+            url.mcp_url_answers.get(id),
             Some(&json!({"response_0": "decline"}))
         );
-        assert!(state.settled_pending().is_none());
-    }
+        assert!(url.settled_pending().is_none());
 
-    #[test]
-    fn mcp_form_pending_event_restores_only_a_private_question_placeholder() {
+        // A private form projects only its placeholder, never server-supplied
+        // prompt or schema.
         let id = "mcp-input:node:mcp:server/tool:private-digest";
-        let mut state = RunState::default();
-        state
-            .apply(&json!({
-                "t": "mcp_input_pending",
-                "seq": 1,
-                "node": "node",
-                "pending_key": "mcp:node:continuation",
-                "question_id": id,
-                "url_consent": false,
-                crate::mcp_url_pending::PIN: "1".repeat(64),
-            }))
-            .expect("private form should project only its placeholder");
-        let Some(Interaction::Question { question }) = state.settled_pending() else {
+        let mut form = RunState::default();
+        form.apply(&json!({
+            "t": "mcp_input_pending",
+            "seq": 1,
+            "node": "node",
+            "pending_key": "mcp:node:continuation",
+            "question_id": id,
+            "url_consent": false,
+            crate::mcp_url_pending::PIN: "1".repeat(64),
+        }))
+        .expect("private form should project only its placeholder");
+        let Some(Interaction::Question { question }) = form.settled_pending() else {
             panic!("pending MCP form must survive a crash before run_waiting");
         };
         assert_eq!(question.id, id);
         assert_eq!(question.title, "Private MCP input interaction");
         assert!(question.fields.is_empty());
         assert!(question.mcp_urls.is_none());
-        assert!(crate::is_private_mcp_question(&state, id));
-        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(crate::is_private_mcp_question(&form, id));
+        let serialized = serde_json::to_string(&form).unwrap();
         assert!(!serialized.contains("server-supplied prompt"));
         assert!(!serialized.contains("server-supplied schema"));
-    }
 
-    #[test]
-    fn mcp_url_pending_event_without_private_reference_fails_closed() {
-        let mut state = RunState::default();
-        let error = state
+        // Without the private reference the pending event fails closed.
+        let error = RunState::default()
             .apply(&json!({
                 "t": "mcp_input_pending",
                 "seq": 1,
@@ -1370,13 +1391,12 @@ mod tests {
     }
 
     #[test]
-    fn latest_pin_follows_journal_order_not_name_order() {
-        // E06: `z_first` writes v1 and `a_second` overwrites with v2 for the
-        // same path. Dictionary order would put `a_second` first, but the
-        // journal order (z then a) must win so resume projects v2.
-        let mut state = RunState::default();
+    fn workspace_file_pins_are_latest_and_historical() {
+        // E06: journal order, not node-name order, decides the latest pin,
+        // and every revision stays verifiable as a blob.
+        let mut ordered = RunState::default();
         for (seq, node, digest) in [(1, "z_first", "v1"), (2, "a_second", "v2")] {
-            state
+            ordered
                 .apply(&json!({
                     "t": "step_finished",
                     "seq": seq,
@@ -1387,21 +1407,20 @@ mod tests {
                 .expect("step finish should fold");
         }
         assert_eq!(
-            state.latest_file_pins.get("out.txt").map(String::as_str),
+            ordered.latest_file_pins.get("out.txt").map(String::as_str),
             Some("v2"),
             "the later journal entry must win regardless of node name order"
         );
         assert!(
-            state
+            ordered
                 .historical_file_pins
                 .get("out.txt")
                 .is_some_and(|revisions| revisions.contains("v1") && revisions.contains("v2")),
             "both revisions must remain verifiable as blobs"
         );
-    }
 
-    #[test]
-    fn suspended_step_files_are_historical_and_latest_workspace_pins() {
+        // A suspended attempt is the workspace's latest revision but is not
+        // a finished execution or a success/failure.
         for (seq, status, digest) in [
             (1, "needs_user", "question-revision"),
             (2, "needs_confirm", "confirm-revision"),
@@ -1429,47 +1448,13 @@ mod tests {
             assert_eq!(state.budget.steps_failed, 0);
             assert!(!state.node_executions.contains_key("suspended"));
         }
-    }
 
-    #[test]
-    fn confirmation_file_pins_fold_into_workspace_and_history() {
-        let mut state = RunState::default();
-        state
-            .apply(&json!({
-                "t": "confirm_request",
-                "seq": 7,
-                "node": "publish",
-                "confirm": {
-                    "id": "c1",
-                    "title": "publish",
-                    "kind": "publish",
-                    "target": "artifact",
-                    "dry_run": false,
-                    "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "scope": "invocation"
-                },
-                "files": [{"path": "artifact.txt", "sha256": "before-confirmation"}]
-            }))
-            .expect("confirmation and file pins should fold");
-        assert_eq!(state.pending_seq, Some(7));
-        assert_eq!(
-            state
-                .latest_file_pins
-                .get("artifact.txt")
-                .map(String::as_str),
-            Some("before-confirmation")
-        );
-        assert!(state.historical_file_pins["artifact.txt"].contains("before-confirmation"));
-    }
-
-    #[test]
-    fn failed_files_are_retained_as_historical_blobs() {
         // E06: failed revisions must verify as blobs instead of orphaning.
-        let mut state = RunState::default();
-        state
-            .apply(&serde_json::json!({
+        let mut failed = RunState::default();
+        failed
+            .apply(&json!({
                 "t": "step_finished",
-                "seq": 1u64,
+                "seq": 1,
                 "node": "n",
                 "status": "failed",
                 "reason": {"code": "execution_failed", "message": "x"},
@@ -1477,16 +1462,33 @@ mod tests {
             }))
             .expect("failed event must fold");
         assert!(
-            state
+            failed
                 .historical_file_pins
                 .get("out.txt")
-                .is_some_and(|s| s.contains("deadbeef")),
+                .is_some_and(|revisions| revisions.contains("deadbeef")),
             "failed_files must join historical pins"
         );
+
+        // Confirmation file pins fold through the same workspace/history path.
+        let mut confirmed = RunState::default();
+        let mut event = confirm_event(7, Some("publish"), "c1");
+        event["files"] = json!([{"path": "artifact.txt", "sha256": "before-confirmation"}]);
+        confirmed
+            .apply(&event)
+            .expect("confirmation and file pins should fold");
+        assert_eq!(confirmed.pending_seq, Some(7));
+        assert_eq!(
+            confirmed
+                .latest_file_pins
+                .get("artifact.txt")
+                .map(String::as_str),
+            Some("before-confirmation")
+        );
+        assert!(confirmed.historical_file_pins["artifact.txt"].contains("before-confirmation"));
     }
 
     #[test]
-    fn operation_attempts_count_guards_per_id() {
+    fn operation_records_track_attempts_and_indeterminate_status() {
         let mut state = RunState::default();
         state
             .apply(&operation_event(1, "operation_started", "op-a", None))
@@ -1502,6 +1504,15 @@ mod tests {
                 Some("error"),
             ))
             .expect("finish should fold");
+        // An unknown finish status must never read as safely retryable:
+        // unknown effects fold to indeterminate.
+        assert!(matches!(
+            state
+                .operation_records
+                .get("op-a")
+                .map(|record| record.status),
+            Some(OperationStatus::FailedIndeterminate)
+        ));
         state
             .apply(&operation_event(4, "operation_started", "op-a", None))
             .expect("retry guard should fold");
@@ -1514,6 +1525,28 @@ mod tests {
                 .map(|record| record.status),
             Some(OperationStatus::Started)
         ));
+
+        // A large success result folds its `result_ref` sidecar name instead
+        // of inline bytes; the dir-backed guard resolves it later.
+        state
+            .apply(&operation_event(5, "operation_started", "op-big", None))
+            .expect("spilled guard should fold");
+        state
+            .apply(&json!({
+                "t": "operation_finished",
+                "seq": 6,
+                "operation_id": "op-big",
+                "status": "success",
+                "result_ref": "abc123.json",
+            }))
+            .expect("spilled finish should fold");
+        let record = state
+            .operation_records
+            .get("op-big")
+            .expect("record should exist");
+        assert!(matches!(record.status, OperationStatus::Succeeded));
+        assert_eq!(record.result, None);
+        assert_eq!(record.result_ref.as_deref(), Some("abc123.json"));
     }
 
     #[test]
@@ -1557,43 +1590,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_operation_status_folds_indeterminate() {
-        // An unknown finish status must never read as safely retryable:
-        // unknown effects fold to indeterminate.
-        let mut state = RunState::default();
-        state
-            .apply(&operation_event(1, "operation_started", "op-a", None))
-            .expect("guard should fold");
-        state
-            .apply(&operation_event(
-                2,
-                "operation_finished",
-                "op-a",
-                Some("error"),
-            ))
-            .expect("finish should fold");
-        assert!(matches!(
-            state
-                .operation_records
-                .get("op-a")
-                .map(|record| record.status),
-            Some(OperationStatus::FailedIndeterminate)
-        ));
-    }
-
-    #[test]
     fn pending_seq_tracks_prompt_generation() {
         for ownerless in [
-            json!({
-                "t": "run_waiting",
-                "seq": 1,
-                "question": {"id": "q1", "title": "first", "fields": []},
-            }),
-            json!({
-                "t": "confirm_request",
-                "seq": 1,
-                "confirm": {"id": "c1", "title": "go", "kind": "k", "target": "t", "dry_run": false, "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "scope": "invocation"},
-            }),
+            question_event(1, None, "q1", "first"),
+            confirm_event(1, None, "c1"),
         ] {
             let mut unowned = RunState::default();
             let error = unowned
@@ -1606,12 +1606,7 @@ mod tests {
 
         let mut existing = RunState::default();
         existing
-            .apply(&json!({
-                "t": "run_waiting",
-                "seq": 1,
-                "node": "ask",
-                "question": {"id": "q1", "title": "first", "fields": []},
-            }))
+            .apply(&question_event(1, Some("ask"), "q1", "first"))
             .expect("waiting should fold");
         // An ownerless update cannot be attached to a matching prompt identity.
         let prior_identity = existing
@@ -1624,11 +1619,7 @@ mod tests {
         let prior_seq = existing.pending_seq;
         let prior_sequences = existing.interaction_seqs.clone();
         let error = existing
-            .apply(&json!({
-                "t": "run_waiting",
-                "seq": 2,
-                "question": {"id": "q1", "title": "second", "fields": []},
-            }))
+            .apply(&question_event(2, None, "q1", "second"))
             .expect_err("matching identity does not replace the required owner");
         assert!(matches!(error, crate::JournalError::InvalidEvent(_)));
         assert!(matches!(
@@ -1648,22 +1639,12 @@ mod tests {
         let mut state = RunState::default();
         assert_eq!(state.pending_seq, None);
         state
-            .apply(&json!({
-                "t": "run_waiting",
-                "seq": 1,
-                "node": "ask",
-                "question": {"id": "q1", "title": "first", "fields": []},
-            }))
+            .apply(&question_event(1, Some("ask"), "q1", "first"))
             .expect("waiting should fold");
         assert_eq!(state.pending_seq, Some(1));
         // A regenerated prompt advances the generation even for the same id.
         state
-            .apply(&json!({
-                "t": "run_waiting",
-                "seq": 2,
-                "node": "ask",
-                "question": {"id": "q1", "title": "second", "fields": []},
-            }))
+            .apply(&question_event(2, Some("ask"), "q1", "second"))
             .expect("regenerated waiting should fold");
         assert_eq!(state.pending_seq, Some(2));
         state
@@ -1676,12 +1657,7 @@ mod tests {
             .expect("answer should fold");
         assert_eq!(state.pending_seq, None);
         state
-            .apply(&json!({
-                "t": "confirm_request",
-                "seq": 4,
-                "node": "publish",
-                "confirm": {"id": "c1", "title": "go", "kind": "k", "target": "t", "dry_run": false, "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "scope": "invocation"},
-            }))
+            .apply(&confirm_event(4, Some("publish"), "c1"))
             .expect("confirm request should fold");
         assert_eq!(state.pending_seq, Some(4));
         state
@@ -1691,7 +1667,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_file_changes_fold_removals_and_later_writes_before_resume() {
+    fn agent_file_changes_fold_removals_and_only_writes_supersede_them() {
         let mut state = RunState::default();
         let change = |seq, removed_files: Vec<&str>, written_files: Vec<&str>| {
             json!({
@@ -1722,43 +1698,24 @@ mod tests {
             state.checkpoints[&NodePath::root("agent")]["removed_files"],
             json!([])
         );
-    }
 
-    #[test]
-    fn agent_file_changes_reject_unsafe_paths() {
-        let error = RunState::default()
-            .apply(&json!({
-                "t": "agent_file_changes", "seq": 1, "ts": "2026-07-05T00:00:00Z",
-                "run_id": "run-1", "trace_id": "trace-1", "span_id": "span-1", "node": "agent",
-                "removed_files": ["../outside"], "written_files": []
-            }))
-            .expect_err("unsafe file-change paths must fail closed");
-        assert!(error.to_string().contains("unsafe agent file-change path"));
-    }
-
-    #[test]
-    fn run_wide_removals_retract_pins_and_only_writes_supersede_them() {
-        let mut state = RunState::default();
+        // A durable pin is retracted by removal but stays historical, and a
+        // stale checkpoint from any node cannot undo workspace facts.
         state
             .apply(&json!({
-                "t": "step_finished", "seq": 1, "node": "producer", "status": "success",
+                "t": "step_finished", "seq": 4, "node": "producer", "status": "success",
                 "files": [{"path": "out/note.txt", "sha256": "abc"}], "failed_files": []
             }))
             .unwrap();
         state
-            .apply(&json!({
-                "t": "agent_file_changes", "seq": 2, "ts": "2026-07-05T00:00:00Z",
-                "run_id": "run-1", "trace_id": "trace-1", "span_id": "span-2", "node": "agent",
-                "removed_files": ["out/note.txt"], "written_files": []
-            }))
+            .apply(&change(5, vec!["out/note.txt"], vec![]))
             .unwrap();
         assert_eq!(state.removed_files, BTreeSet::from(["out/note.txt".into()]));
         assert!(!state.latest_file_pins.contains_key("out/note.txt"));
         assert!(state.historical_file_pins["out/note.txt"].contains("abc"));
-        // A stale checkpoint from any node cannot undo workspace facts.
         for (seq, node, removed) in [
-            (3, "agent", json!([])),
-            (4, "other", json!(["out/stale.txt"])),
+            (6, "agent", json!([])),
+            (7, "other", json!(["out/stale.txt"])),
         ] {
             state
                 .apply(&json!({
@@ -1770,12 +1727,18 @@ mod tests {
         assert_eq!(state.removed_files, BTreeSet::from(["out/note.txt".into()]));
         state
             .apply(&json!({
-                "t": "step_finished", "seq": 5, "node": "another_writer", "status": "success",
+                "t": "step_finished", "seq": 8, "node": "another_writer", "status": "success",
                 "files": [{"path": "out/note.txt", "sha256": "def"}], "failed_files": []
             }))
             .unwrap();
         assert!(state.removed_files.is_empty());
         assert_eq!(state.latest_file_pins["out/note.txt"], "def");
+
+        // Unsafe paths fail closed instead of entering workspace facts.
+        let error = state
+            .apply(&change(9, vec!["../outside"], vec![]))
+            .expect_err("unsafe file-change paths must fail closed");
+        assert!(error.to_string().contains("unsafe agent file-change path"));
     }
 
     #[test]
@@ -1853,39 +1816,6 @@ mod tests {
             serde_json::from_value::<RunState>(no_budget).is_err(),
             "a budget without `steps_executed` must fail closed"
         );
-    }
-
-    #[test]
-    fn operation_finished_folds_a_spilled_result_reference() {
-        // E07: a large success result folds its `result_ref` sidecar name
-        // instead of inline bytes; the dir-backed guard resolves it later.
-        let mut state = RunState::default();
-        state
-            .apply(&json!({
-                "t": "operation_started",
-                "seq": 1,
-                "operation_id": "op-big",
-                "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "invocation_id": "call-1",
-                "on_indeterminate": "fail",
-            }))
-            .expect("guard should fold");
-        state
-            .apply(&json!({
-                "t": "operation_finished",
-                "seq": 2,
-                "operation_id": "op-big",
-                "status": "success",
-                "result_ref": "abc123.json",
-            }))
-            .expect("spilled finish should fold");
-        let record = state
-            .operation_records
-            .get("op-big")
-            .expect("record should exist");
-        assert!(matches!(record.status, OperationStatus::Succeeded));
-        assert_eq!(record.result, None);
-        assert_eq!(record.result_ref.as_deref(), Some("abc123.json"));
     }
 
     #[test]
@@ -2021,15 +1951,13 @@ mod tests {
             "t":"run_resumed", "seq":1, "run_id":"run", "step_budget_baseline":null
         });
         assert!(null_state.apply(&null).is_err());
-    }
 
-    #[test]
-    fn step_budget_seed_addition_overflow_fails_closed() {
-        let mut state = RunState::default();
-        state.budget.step_budget_seed = Some(usize::MAX);
-        state.budget.step_budget_charged_at_seed = Some(0);
-        state.budget.budget_charged = 1;
-        assert!(state.budget.step_budget_consumed().is_err());
+        // Seed addition overflow fails closed instead of wrapping.
+        let mut overflow = RunState::default();
+        overflow.budget.step_budget_seed = Some(usize::MAX);
+        overflow.budget.step_budget_charged_at_seed = Some(0);
+        overflow.budget.budget_charged = 1;
+        assert!(overflow.budget.step_budget_consumed().is_err());
     }
 
     #[test]
@@ -2158,13 +2086,31 @@ mod tests {
     }
 
     #[test]
-    fn open_container_effect_refuses_direct_reentry_without_a_started_operation() {
-        let mut state = RunState::default();
-        state
+    fn inflight_operation_gates_distinguish_reentry_from_retention() {
+        // Empty state passes both gates.
+        let empty = RunState::default();
+        assert!(empty.effects.is_empty());
+        assert!(empty.ensure_no_fail_closed_inflight_operations().is_ok());
+        assert!(empty.ensure_no_inflight_operations().is_ok());
+
+        // A started fail-policy operation blocks re-entry and retention even
+        // without an open effect.
+        let mut started = RunState::default();
+        started
+            .apply(&operation_event(1, "operation_started", "op-fail", None))
+            .expect("explicit fail start should fold");
+        assert!(started.effects.is_empty());
+        assert!(started.ensure_no_fail_closed_inflight_operations().is_err());
+        assert!(started.ensure_no_inflight_operations().is_err());
+
+        // An open container effect without a started operation blocks direct
+        // re-entry/replay and explains how to reconcile it.
+        let mut effect = RunState::default();
+        effect
             .effects
             .insert("qcg-effect".into(), json!({"docker": {}}));
-        assert!(state.operation_records.is_empty());
-        let detail = state
+        assert!(effect.operation_records.is_empty());
+        let detail = effect
             .ensure_no_fail_closed_inflight_operations()
             .expect_err("an open effect must block direct re-entry/replay");
         assert!(detail.contains("container effect `qcg-effect`"), "{detail}");
@@ -2176,25 +2122,6 @@ mod tests {
             detail.contains("reconcile the external outcome before replay"),
             "{detail}"
         );
-        assert!(state.ensure_no_inflight_operations().is_err());
-    }
-
-    #[test]
-    fn fail_closed_started_operation_still_refuses_reentry_without_effects() {
-        let mut state = RunState::default();
-        state
-            .apply(&operation_event(1, "operation_started", "op-fail", None))
-            .expect("explicit fail start should fold");
-        assert!(state.effects.is_empty());
-        assert!(state.ensure_no_fail_closed_inflight_operations().is_err());
-        assert!(state.ensure_no_inflight_operations().is_err());
-    }
-
-    #[test]
-    fn empty_effects_and_no_started_operations_pass_both_gates() {
-        let state = RunState::default();
-        assert!(state.effects.is_empty());
-        assert!(state.ensure_no_fail_closed_inflight_operations().is_ok());
-        assert!(state.ensure_no_inflight_operations().is_ok());
+        assert!(effect.ensure_no_inflight_operations().is_err());
     }
 }
