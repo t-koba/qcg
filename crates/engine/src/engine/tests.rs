@@ -270,9 +270,9 @@ api_key_env = "SECURE_API_KEY"
 }
 
 #[test]
-fn required_step_field_preserves_missing_empty_and_whitespace_behavior() {
-    let node = node("required_field", "test.step");
-    let error = crate::require_field(&node, None, "prompt").unwrap_err();
+fn step_param_helpers_report_node_id_and_exact_messages() {
+    let required = node("required_field", "test.step");
+    let error = crate::require_field(&required, None, "prompt").unwrap_err();
     match error {
         crate::StepError::Failed { node, message } => {
             assert_eq!(node, "required_field");
@@ -280,15 +280,13 @@ fn required_step_field_preserves_missing_empty_and_whitespace_behavior() {
         }
         other => panic!("unexpected error: {other:?}"),
     }
-    assert!(crate::require_field(&node, Some(""), "prompt").is_err());
-    assert!(crate::require_field(&node, Some("value"), "prompt").is_ok());
-    assert!(crate::require_field(&node, Some(" "), "prompt").is_ok());
-}
+    assert!(crate::require_field(&required, Some(""), "prompt").is_err());
+    assert!(crate::require_field(&required, Some("value"), "prompt").is_ok());
+    assert!(crate::require_field(&required, Some(" "), "prompt").is_ok());
 
-#[test]
-fn step_params_reports_node_id_and_label() {
-    let node = node("probe", "check.command");
-    let error = crate::step_params::<String>(&node, "check.command")
+    // The typed helper names the node too, and surfaces the serde error.
+    let probe = node("probe", "check.command");
+    let error = crate::step_params::<String>(&probe, "check.command")
         .expect_err("table params cannot deserialize as a string");
     match error {
         crate::StepError::Failed { node, message } => {
@@ -399,8 +397,7 @@ async fn when_predicates_observe_durable_statuses() {
             ..node("dependent", "test.pass")
         },
     ]);
-    let run_dir = temp_run_dir("when-skip-propagates");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("when-skip-propagates");
     run_manifest(flow, run_dir.clone(), 1)
         .await
         .expect("skip propagation must succeed");
@@ -416,25 +413,18 @@ async fn when_predicates_observe_durable_statuses() {
     observe.when = Some(contract::Expr(
         "steps.canonical.status == \"success\" && steps.result_alias.status == null".into(),
     ));
-    let run_dir = temp_run_dir("live-status-canonical-alias");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("live-status-canonical-alias");
     run_manifest(manifest(vec![first, observe]), run_dir.clone(), 1)
         .await
         .expect("live canonical status predicate should pass");
     let state = fold_state(&run_dir);
     assert_eq!(
-        state
-            .vars
-            .get_path("steps.canonical.status")
-            .and_then(Value::as_str),
+        var_str(&state.vars, "steps.canonical.status"),
         Some("success")
     );
     assert_eq!(state.vars.get_path("steps.result_alias.status"), None);
     assert_eq!(
-        state
-            .vars
-            .get_path("steps.result_alias.output.node")
-            .and_then(Value::as_str),
+        var_str(&state.vars, "steps.result_alias.output.node"),
         Some("canonical")
     );
     assert!(has_event(
@@ -454,8 +444,7 @@ async fn when_predicates_observe_durable_statuses() {
         observe,
     ]);
     flow.parallel = vec!["fast".into(), "slow".into()];
-    let run_dir = temp_run_dir("parallel-wave-status-visibility");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("parallel-wave-status-visibility");
     run_manifest(flow, run_dir.clone(), 2)
         .await
         .expect("the following when predicate should observe both durable outcomes");
@@ -500,17 +489,11 @@ async fn failed_and_skipped_outcomes_are_visible_to_lifecycle_hooks() {
     assert!(error.to_string().contains("failed"));
     let failed_state = fold_state(&failed_dir);
     assert_eq!(
-        failed_state
-            .vars
-            .get_path("steps.broken.status")
-            .and_then(Value::as_str),
+        var_str(&failed_state.vars, "steps.broken.status"),
         Some("failed")
     );
     assert_eq!(
-        failed_state
-            .vars
-            .get_path("steps.broken.reason.code")
-            .and_then(Value::as_str),
+        var_str(&failed_state.vars, "steps.broken.reason.code"),
         Some("check_failed")
     );
     assert_eq!(
@@ -547,17 +530,11 @@ async fn failed_and_skipped_outcomes_are_visible_to_lifecycle_hooks() {
     .expect("the skipped node and inspection hook should succeed");
     let skipped_state = fold_state(&skipped_dir);
     assert_eq!(
-        skipped_state
-            .vars
-            .get_path("steps.skipped.status")
-            .and_then(Value::as_str),
+        var_str(&skipped_state.vars, "steps.skipped.status"),
         Some("skipped")
     );
     assert_eq!(
-        skipped_state
-            .vars
-            .get_path("steps.skipped.reason.code")
-            .and_then(Value::as_str),
+        var_str(&skipped_state.vars, "steps.skipped.reason.code"),
         Some("when_false")
     );
     let _ = std::fs::remove_dir_all(&skipped_dir);
@@ -571,8 +548,7 @@ async fn repair_cycle_journals_child_status_and_repaired_original() {
         node("repair", "test.pass"),
         node("recheck", "test.assert_metadata"),
     ]);
-    let run_dir = temp_run_dir("repair-cycle");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("repair-cycle");
     let mut registry = test_registry();
     registry.register(AssertMetadataStep {
         node: "broken@repair.1/repair",
@@ -586,10 +562,7 @@ async fn repair_cycle_journals_child_status_and_repaired_original() {
         .expect("repair recheck should see the preceding repair child status");
     let state = fold_state(&run_dir);
     assert_eq!(
-        state
-            .vars
-            .get_path("steps.broken@repair.1/repair.status")
-            .and_then(Value::as_str),
+        var_str(&state.vars, "steps.broken@repair.1/repair.status"),
         Some("success")
     );
     let events = journal_events(&run_dir);
@@ -637,17 +610,11 @@ async fn parallel_foreach_syncs_only_current_iteration_outcomes() {
     let state = fold_state(&run_dir);
     for index in 0..2 {
         assert_eq!(
-            state
-                .vars
-                .get_path(&format!("steps.each[{index}]/first.status"))
-                .and_then(Value::as_str),
+            var_str(&state.vars, &format!("steps.each[{index}]/first.status")),
             Some("success")
         );
         assert_eq!(
-            state
-                .vars
-                .get_path(&format!("steps.each[{index}]/assert.status"))
-                .and_then(Value::as_str),
+            var_str(&state.vars, &format!("steps.each[{index}]/assert.status")),
             Some("success")
         );
     }
@@ -752,7 +719,7 @@ impl StepExecutor for AssertForeachVarsStep {
     ) -> Result<StepOutcome, StepError> {
         for index in 0..2 {
             let path = format!("steps.each[{index}]/child.output.value");
-            if ctx.vars.get_path(&path).and_then(Value::as_str) != Some("ok") {
+            if var_str(ctx.vars, &path) != Some("ok") {
                 return Err(StepError::failed(
                     &node.id,
                     format!(
@@ -790,14 +757,8 @@ impl StepExecutor for AssertMetadataStep {
         ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        let status = ctx
-            .vars
-            .get_path(&format!("steps.{}.status", self.node))
-            .and_then(Value::as_str);
-        let code = ctx
-            .vars
-            .get_path(&format!("steps.{}.reason.code", self.node))
-            .and_then(Value::as_str);
+        let status = var_str(ctx.vars, &format!("steps.{}.status", self.node));
+        let code = var_str(ctx.vars, &format!("steps.{}.reason.code", self.node));
         if status != Some(self.status)
             || self
                 .reason_code
@@ -867,8 +828,8 @@ impl StepExecutor for AssertForeachOutcomeScopeStep {
         let (own, sibling) = if item == "a" { (0, 1) } else { (1, 0) };
         let own_path = format!("steps.each[{own}]/first.status");
         let sibling_path = format!("steps.each[{sibling}]/assert.status");
-        let own_status = ctx.vars.get_path(&own_path).and_then(Value::as_str);
-        let sibling_status = ctx.vars.get_path(&sibling_path).and_then(Value::as_str);
+        let own_status = var_str(ctx.vars, &own_path);
+        let sibling_status = var_str(ctx.vars, &sibling_path);
         if own_status != Some("success") || sibling_status.is_some() {
             return Err(StepError::failed(
                 &node.id,
@@ -1280,7 +1241,7 @@ impl StepExecutor for UnsafeStep {
 }
 
 #[tokio::test]
-async fn foreach_parallel_refuses_parallel_unsafe_children() {
+async fn foreach_refuses_parallel_unsafe_children_at_preflight_and_runtime() {
     // E10: parallel iterations share the workspace, journal, and budget,
     // so a parallel-unsafe child is refused like a top-level parallel wave
     // refuses one. An unregistered kind has no traits to prove safety, so
@@ -1296,8 +1257,8 @@ async fn foreach_parallel_refuses_parallel_unsafe_children() {
         engine.registry.traits(&unknown.kind).is_none(),
         "unknown kinds have no traits, so the foreach gate fails closed too"
     );
+    let (run_dir, _guard) = guarded_run_dir("foreach-unsafe");
     let flow = foreach_manifest(2, node("child", "test.unsafe"));
-    let run_dir = temp_run_dir("foreach-unsafe");
     let error = run_foreach(flow, UnsafeStep, json!(["a", "b"]), &run_dir, 100)
         .await
         .expect_err("parallel-unsafe children must be refused");
@@ -1305,11 +1266,7 @@ async fn foreach_parallel_refuses_parallel_unsafe_children() {
         error.to_string().contains("not parallel-safe"),
         "the refusal must name the cause: {error}"
     );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
 
-#[tokio::test]
-async fn foreach_runtime_rechecks_safety_after_successful_preflight() {
     // A real executor changes its traits after the preceding step. This reaches
     // the defensive runtime gate through normal production preflight, not a bypass.
     struct ChangingSafety(Arc<AtomicBool>);
@@ -1339,7 +1296,7 @@ async fn foreach_runtime_rechecks_safety_after_successful_preflight() {
     manifest
         .blocks
         .insert("body".into(), vec![node("child", "test.changing_safety")]);
-    let dir = temp_run_dir("foreach-runtime-defense");
+    let (dir, _guard) = guarded_run_dir("foreach-runtime-defense");
     let contract = test_contract(&dir, manifest);
     let safe = Arc::new(AtomicBool::new(true));
     let mut registry = StepRegistry::new();
@@ -1355,7 +1312,6 @@ async fn foreach_runtime_rechecks_safety_after_successful_preflight() {
     assert!(error.to_string().contains("not parallel-safe"), "{error}");
     let events = journal_events(&dir);
     assert!(has_event(&events, "step_finished", "before"));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -1540,17 +1496,11 @@ async fn foreach_fails_fast_and_drains_remaining_iterations() {
     let events = journal_events(&run_dir);
     let state = fold_state(&run_dir);
     assert_eq!(
-        state
-            .vars
-            .get_path("steps.each[0]/child.status")
-            .and_then(Value::as_str),
+        var_str(&state.vars, "steps.each[0]/child.status"),
         Some("failed")
     );
     assert_eq!(
-        state
-            .vars
-            .get_path("steps.each[0]/child.reason.code")
-            .and_then(Value::as_str),
+        var_str(&state.vars, "steps.each[0]/child.reason.code"),
         Some("execution_failed")
     );
     let started = events
@@ -2040,8 +1990,7 @@ impl StepExecutor for ParallelGenericAgentFailure {
 async fn parallel_generic_agent_error_settles_without_resuming() {
     let mut manifest = manifest(vec![node("agent", "llm.agent"), node("peer", "test.pass")]);
     manifest.parallel = vec!["agent".into(), "peer".into()];
-    let run_dir = temp_run_dir("parallel-generic-agent-error");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("parallel-generic-agent-error");
     let calls = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
     registry.register(ParallelGenericAgentFailure(calls.clone()));
@@ -2148,7 +2097,7 @@ async fn foreach_child_timeouts_fit_one_charge() {
 }
 
 #[tokio::test]
-async fn repair_exhaustion_returns_the_declared_typed_form() {
+async fn repair_exhaustion_returns_the_declared_typed_form_and_unified_evidence() {
     let mut broken = node("broken", "test.check_fail");
     broken.on_fail = Some(OnFail::Repair {
         repair: "repair".into(),
@@ -2178,13 +2127,13 @@ async fn repair_exhaustion_returns_the_declared_typed_form() {
             }],
         },
     });
-    let manifest = manifest(vec![
+    let ask_user_flow = manifest(vec![
         broken,
         node("repair", "test.pass"),
         node("recheck", "test.check_fail"),
     ]);
     let run_dir = temp_run_dir("repair-exhausted-ask-user");
-    let error = run_manifest(manifest, run_dir, 1)
+    let error = run_manifest(ask_user_flow, run_dir, 1)
         .await
         .expect_err("repair exhaustion should pause for the declared form");
     let EngineError::NeedsUser {
@@ -2198,6 +2147,24 @@ async fn repair_exhaustion_returns_the_declared_typed_form() {
     assert_eq!(question.title, "Choose a recovery");
     assert_eq!(question.fields[0].id, "decision");
     assert_eq!(question.fields[0].options, ["retry", "stop"]);
+
+    // E06: every repair determination journals `failed_output` /
+    // `failed_files` via the shared helper, never old `output` / `files`
+    // for failed revisions. `NeedsConfirm` stays exempt (FOREIGN schema).
+    let broken = repairing_node("broken", "test.check_fail", "repair", "recheck", 1);
+    let exhausted_flow = manifest(vec![
+        broken,
+        node("repair", "test.check_fail"),
+        node("recheck", "test.pass"),
+    ]);
+    let (run_dir, _guard) = guarded_run_dir("repair-unified");
+    run_manifest(exhausted_flow, run_dir.clone(), 1)
+        .await
+        .expect_err("repair exhaustion must fail");
+    let events = journal_events(&run_dir);
+    let exhausted = finished_event(&events, "broken", "repair_exhausted");
+    assert_failed_evidence(exhausted, "repair exhaustion");
+    assert_no_success_evidence(exhausted, "repair exhaustion");
 }
 
 struct ParallelPendingStep;
@@ -3436,8 +3403,7 @@ async fn hook_failure_warn_continues_and_fail_stops_the_run() {
 
 #[tokio::test]
 async fn budget_exhausted_hooks_are_recorded_as_skipped() {
-    let run_dir = temp_run_dir("hooks-budget-skip");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("hooks-budget-skip");
     let mut manifest = manifest(vec![node("build", "test.pass")]);
     manifest.budget.max_steps = 1;
     manifest
@@ -3466,8 +3432,7 @@ async fn budget_exhausted_hooks_are_recorded_as_skipped() {
 
 #[tokio::test]
 async fn step_failed_hooks_observe_a_failed_settlement() {
-    let run_dir = temp_run_dir("hooks-step-failed");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("hooks-step-failed");
     let mut manifest = manifest(vec![node("broken", "test.check_fail")]);
     manifest
         .hooks
@@ -3551,8 +3516,7 @@ async fn warned_run_started_hook_does_not_rerun_after_hitl_resume() {
         }
     }
 
-    let run_dir = temp_run_dir("hooks-warn-hitl-resume");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("hooks-warn-hitl-resume");
     let hook_calls = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
     registry.register(FailOnceStep {
@@ -3867,7 +3831,6 @@ async fn parallel_hitl_interruption(replay_safe: bool) {
     } else {
         "parallel-hitl-unsafe"
     });
-    let _ = std::fs::remove_dir_all(&run_dir);
     let mut registry = StepRegistry::new();
     let entered = Arc::new(Semaphore::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -4074,6 +4037,12 @@ impl Drop for TempGuard {
     }
 }
 
+/// A temp run root together with its cleanup guard.
+fn guarded_run_dir(name: &str) -> (Utf8PathBuf, TempGuard) {
+    let dir = temp_run_dir(name);
+    (dir.clone(), TempGuard(dir))
+}
+
 fn journal_events(run_dir: &Utf8PathBuf) -> Vec<Value> {
     // Public record view: durable and observation streams merged by seq
     // (ADR 0001). Folds that build RunState read journal.jsonl directly.
@@ -4099,6 +4068,12 @@ fn journal_text(run_dir: &Utf8Path) -> String {
 
 fn fold_state(run_dir: &Utf8Path) -> RunState {
     RunState::fold_journal(&run_dir.join("meta/journal.jsonl")).expect("run journal should fold")
+}
+
+/// The string value at `path` in a folded value bag, so metadata assertions
+/// stay exact without repeating the `and_then(Value::as_str)` chain.
+fn var_str<'a>(vars: &'a contract::ValueBag, path: &str) -> Option<&'a str> {
+    vars.get_path(path).and_then(Value::as_str)
 }
 
 fn has_event(events: &[Value], kind: &str, node: &str) -> bool {
@@ -4315,37 +4290,7 @@ async fn resume_marker_follows_verification_and_preserves_file_updates() {
 }
 
 #[tokio::test]
-async fn parallel_check_failed_journals_failed_evidence() {
-    // E06: the parallel wave shares the single failed-evidence helper
-    // with the sequential loop. A parallel `check_failed` journals
-    // `failed_output` / `failed_files` and never the success-notation
-    // `output` / `files` keys. Real temp fs, no mocks.
-    let run_dir = temp_run_dir("parallel-failed-evidence");
-    let mut manifest = manifest(vec![
-        node("p1", "test.check_fail"),
-        node("p2", "test.check_fail"),
-    ]);
-    manifest.parallel = vec!["p1".into(), "p2".into()];
-    run_manifest(manifest, run_dir.clone(), 2)
-        .await
-        .expect_err("parallel check failures must fail the run");
-    let events = journal_events(&run_dir);
-    for node_id in ["p1", "p2"] {
-        let event = finished_event(&events, node_id, "check_failed");
-        let context = format!("parallel check_failed for `{node_id}`");
-        assert_failed_evidence(event, &context);
-        assert_no_success_evidence(event, &context);
-        assert_eq!(
-            event.get("parallel").and_then(Value::as_bool),
-            Some(true),
-            "parallel check_failed for `{node_id}` must keep the parallel marker"
-        );
-    }
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
-async fn suspension_journal_carries_failed_evidence() {
+async fn suspension_and_check_failed_outcomes_carry_unified_failed_evidence() {
     // E06: every `step_finished` suspension shares the single
     // failed-evidence helper, so sequential and parallel `needs_user`
     // events carry the unified `failed_output` / `failed_files` keys
@@ -4443,6 +4388,32 @@ async fn suspension_journal_carries_failed_evidence() {
     for node_id in ["q1", "q2"] {
         let event = finished_event(&events, node_id, "needs_user");
         assert_failed_evidence(event, &format!("parallel needs_user for `{node_id}`"));
+    }
+
+    // E06: the parallel wave shares the single failed-evidence helper with
+    // the sequential loop. A parallel `check_failed` journals `failed_output`
+    // / `failed_files` and never the success-notation `output` / `files`
+    // keys, keeping the parallel marker.
+    let (run_dir, _guard) = guarded_run_dir("parallel-failed-evidence");
+    let mut manifest = manifest(vec![
+        node("p1", "test.check_fail"),
+        node("p2", "test.check_fail"),
+    ]);
+    manifest.parallel = vec!["p1".into(), "p2".into()];
+    run_manifest(manifest, run_dir.clone(), 2)
+        .await
+        .expect_err("parallel check failures must fail the run");
+    let events = journal_events(&run_dir);
+    for node_id in ["p1", "p2"] {
+        let event = finished_event(&events, node_id, "check_failed");
+        let context = format!("parallel check_failed for `{node_id}`");
+        assert_failed_evidence(event, &context);
+        assert_no_success_evidence(event, &context);
+        assert_eq!(
+            event.get("parallel").and_then(Value::as_bool),
+            Some(true),
+            "parallel check_failed for `{node_id}` must keep the parallel marker"
+        );
     }
 }
 
@@ -4763,28 +4734,6 @@ async fn canceled_failure_does_not_append_elapsed_breach() {
 }
 
 #[tokio::test]
-async fn repair_paths_journal_unified_failed_evidence() {
-    // E06: every repair determination journals `failed_output` /
-    // `failed_files` via the shared helper, never old `output` / `files`
-    // for failed revisions. `NeedsConfirm` stays exempt (FOREIGN schema).
-    let broken = repairing_node("broken", "test.check_fail", "repair", "recheck", 1);
-    let manifest = manifest(vec![
-        broken,
-        node("repair", "test.check_fail"),
-        node("recheck", "test.pass"),
-    ]);
-    let run_dir = temp_run_dir("repair-unified");
-    run_manifest(manifest, run_dir.clone(), 1)
-        .await
-        .expect_err("repair exhaustion must fail");
-    let events = journal_events(&run_dir);
-    let exhausted = finished_event(&events, "broken", "repair_exhausted");
-    assert_failed_evidence(exhausted, "repair exhaustion");
-    assert_no_success_evidence(exhausted, "repair exhaustion");
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[tokio::test]
 async fn rewound_survives_to_progress_as_distinct_kind() {
     // E06: a rewound workspace (older revision restored) surfaces as a
     // distinct `Rewound` progress kind, not generic execution failure.
@@ -4984,6 +4933,28 @@ async fn queue_interrupt_resume_keeps_elapsed_budget_end_to_end() {
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
+/// The single scripted tool call of a fake-provider response.
+fn tool_call(response: &llm::ChatResponse) -> (String, Value) {
+    use llm::ChatContent;
+    let [ChatContent::ToolCall { name, args, .. }] = response.content.as_slice() else {
+        panic!("fake provider should script a tool call");
+    };
+    (name.clone(), args.clone())
+}
+
+/// A fresh temp root for a standalone scenario, with its workspace created;
+/// the root is removed on drop.
+fn scenario_root(prefix: &str) -> (Utf8PathBuf, Utf8PathBuf, TempGuard) {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
+        "engine-{prefix}-{}",
+        uuid::Uuid::now_v7().as_simple()
+    )))
+    .expect("temporary path must be UTF-8");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace should be created");
+    (root.clone(), workspace, TempGuard(root))
+}
+
 fn chat_request(messages: Vec<llm::ChatMessage>) -> llm::ChatRequest {
     llm::ChatRequest {
         provider: "fake".into(),
@@ -5064,13 +5035,7 @@ async fn duplicate_write_and_extra_effect_pass_shape_validation_with_wrong_readb
     }
 
     let baseline_id = uuid::Uuid::now_v7().as_simple().to_string();
-    let baseline_root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("engine-duplicate-replay-{baseline_id}")),
-    )
-    .expect("temporary path must be UTF-8");
-    let _baseline_guard = TempGuard(baseline_root.clone());
-    let baseline_workspace = baseline_root.join("workspace");
-    std::fs::create_dir_all(&baseline_workspace).expect("workspace should be created");
+    let (_, baseline_workspace, _baseline_guard) = scenario_root("duplicate-replay");
     let baseline_target = write_order(&baseline_workspace, &permissions, &baseline_id, 1).await;
     let baseline_value = json!({ "order_id": baseline_id });
     assert!(
@@ -5087,13 +5052,7 @@ async fn duplicate_write_and_extra_effect_pass_shape_validation_with_wrong_readb
     );
 
     let duplicate_id = uuid::Uuid::now_v7().as_simple().to_string();
-    let duplicate_root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("engine-duplicate-replay-{duplicate_id}")),
-    )
-    .expect("temporary path must be UTF-8");
-    let _duplicate_guard = TempGuard(duplicate_root.clone());
-    let duplicate_workspace = duplicate_root.join("workspace");
-    std::fs::create_dir_all(&duplicate_workspace).expect("workspace should be created");
+    let (_, duplicate_workspace, _duplicate_guard) = scenario_root("duplicate-replay");
     let sequence = serde_json::to_string(&[
         json!({ "name": "write_order", "args": { "order_id": duplicate_id } }),
         json!({ "name": "write_order", "args": { "order_id": duplicate_id } }),
@@ -5120,16 +5079,7 @@ async fn duplicate_write_and_extra_effect_pass_shape_validation_with_wrong_readb
         .complete(second_request)
         .await
         .expect("fake provider should script the second write");
-    use llm::ChatContent;
-    let scripted = [&first, &second]
-        .iter()
-        .map(|response| {
-            let [ChatContent::ToolCall { name, args, .. }] = response.content.as_slice() else {
-                panic!("fake provider should script a tool call");
-            };
-            (name.clone(), args.clone())
-        })
-        .collect::<Vec<_>>();
+    let scripted = [&first, &second].map(tool_call);
     assert_eq!(scripted.len(), 2, "fixture should issue two tool calls");
     assert_eq!(
         scripted[0], scripted[1],
@@ -5166,13 +5116,7 @@ async fn duplicate_write_and_extra_effect_pass_shape_validation_with_wrong_readb
     );
 
     let extra_id = uuid::Uuid::now_v7().as_simple().to_string();
-    let extra_root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("engine-duplicate-replay-{extra_id}")),
-    )
-    .expect("temporary path must be UTF-8");
-    let _extra_guard = TempGuard(extra_root.clone());
-    let extra_workspace = extra_root.join("workspace");
-    std::fs::create_dir_all(&extra_workspace).expect("workspace should be created");
+    let (_, extra_workspace, _extra_guard) = scenario_root("duplicate-replay");
     write_order(&extra_workspace, &permissions, &extra_id, 1).await;
     let gateway = crate::FsGateway::new(extra_workspace.clone(), &permissions);
     let extra_target = gateway
@@ -5256,21 +5200,12 @@ async fn acrfence_crash_after_commit_and_token_resurrection_replay_gap() {
             .complete(request)
             .await
             .expect("fake provider should script the call");
-        use llm::ChatContent;
-        let [ChatContent::ToolCall { name, args, .. }] = response.content.as_slice() else {
-            panic!("fake provider should script a tool call");
-        };
-        (name.clone(), args.clone())
+        tool_call(&response)
     }
 
     // Baseline: single committed transfer, validator PASSes, ledger holds 1.
     let baseline_id = uuid::Uuid::now_v7().as_simple().to_string();
-    let baseline_root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("engine-acrfence-{baseline_id}")),
-    )
-    .expect("temporary path must be UTF-8");
-    let baseline_workspace = baseline_root.join("workspace");
-    std::fs::create_dir_all(&baseline_workspace).expect("workspace should be created");
+    let (baseline_root, baseline_workspace, _baseline_guard) = scenario_root("acrfence");
     let baseline_ledger = baseline_root.join("bank-ledger.jsonl");
     let (name, args) = script_tool_call(
         "bank_transfer",
@@ -5297,13 +5232,7 @@ async fn acrfence_crash_after_commit_and_token_resurrection_replay_gap() {
     // re-synthesizes a fresh key K2 (no idempotency-key binding on the
     // re-entry path) and the bank accepts it as new. Same-key retry would
     // have been deduped, so the fresh UUID is what bypasses dedup.
-    let restore_id = uuid::Uuid::now_v7().as_simple().to_string();
-    let restore_root = Utf8PathBuf::from_path_buf(
-        std::env::temp_dir().join(format!("engine-acrfence-{restore_id}")),
-    )
-    .expect("temporary path must be UTF-8");
-    let restore_workspace = restore_root.join("workspace");
-    std::fs::create_dir_all(&restore_workspace).expect("workspace should be created");
+    let (restore_root, restore_workspace, _restore_guard) = scenario_root("acrfence");
     let restore_ledger = restore_root.join("bank-ledger.jsonl");
     let committed_key = uuid::Uuid::now_v7().as_simple().to_string();
     assert!(bank_charge(&restore_ledger, &committed_key));
@@ -5375,9 +5304,6 @@ async fn acrfence_crash_after_commit_and_token_resurrection_replay_gap() {
         !stateful(&token),
         "stateful revocation list must reject reuse"
     );
-
-    let _ = std::fs::remove_dir_all(&baseline_root);
-    let _ = std::fs::remove_dir_all(&restore_root);
 }
 
 struct BoundaryProbe {
@@ -5415,7 +5341,6 @@ async fn boundary_yield_drains_the_wave_and_defers_to_hitl() {
     // A requested yield drains the started parallel wave exactly once and
     // checkpoints it; the durable wave replays without execution.
     let root = temp_run_dir("boundary-wave");
-    let _ = std::fs::remove_dir_all(&root);
     let token = CancellationToken::new();
     let completed = Arc::new(AtomicUsize::new(0));
     let mut registry = StepRegistry::new();
@@ -5491,7 +5416,6 @@ async fn boundary_yield_drains_the_wave_and_defers_to_hitl() {
 
     // A suspension in the same wave wins over the yield request.
     let root = temp_run_dir("boundary-hitl-race");
-    let _ = std::fs::remove_dir_all(&root);
     let token = CancellationToken::new();
     let mut registry = StepRegistry::new();
     registry.register(BoundaryProbe {
@@ -5673,8 +5597,7 @@ async fn active_elapsed_ledger_keeps_subseconds_and_one_interval_per_wave() {
 
     // A parallel wave is one active interval for the whole wave, not one
     // per node.
-    let run_dir = temp_run_dir("active-parallel");
-    let _guard = TempGuard(run_dir.clone());
+    let (run_dir, _guard) = guarded_run_dir("active-parallel");
     let mut registry = StepRegistry::new();
     registry.register(EpisodeProbeStep);
     let mut options = run_options(run_dir.join("workspace"));
