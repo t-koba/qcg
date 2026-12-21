@@ -117,9 +117,9 @@ impl StepExecutor for Probe {
         }
     }
 }
-fn registry_with(probe: Probe) -> StepRegistry {
+fn registry_with<E: StepExecutor + 'static>(executor: E) -> StepRegistry {
     let mut registry = StepRegistry::new();
-    registry.register(probe);
+    registry.register(executor);
     registry
 }
 
@@ -396,6 +396,13 @@ fn plan_candidate(f: &Fixture, contract: &Contract) -> ResetPlanCandidate {
     }
 }
 
+/// Assert the plan's outcome sets, keeping the exact order and membership.
+fn assert_outcomes(p: &ResetPlanCandidate, retry: &[&str], stale: &[&str], kept: &[&str]) {
+    assert_eq!(p.retry_roots, retry);
+    assert_eq!(p.stale_outcomes, stale);
+    assert_eq!(p.preserved_outcomes, kept);
+}
+
 /// Fold `path` as a complete sealed journal and return its events.
 fn journal_events(path: &Utf8Path) -> Vec<Value> {
     read_journal_values(path, JournalLimits::default())
@@ -441,9 +448,7 @@ async fn synthetic_executor_is_source_bound_and_analysis_does_not_write() {
     let before = std::fs::read(&f.path).unwrap();
     let trace_before = std::fs::read(f.path.with_file_name(super::super::FILE_NAME)).unwrap();
     let plan = f.analyze().unwrap();
-    assert_eq!(plan.retry_roots, ["b"]);
-    assert_eq!(plan.preserved_outcomes, ["a"]);
-    assert!(plan.stale_outcomes.is_empty());
+    assert_outcomes(&plan, &["b"], &[], &["a"]);
     assert_eq!(plan.source_run_id, "source-probe");
     assert_eq!(plan.source_contract_sha256, f.contract.sha256);
     assert_eq!(plan.source_last_seq, f.state.last_seq);
@@ -510,9 +515,7 @@ async fn identity_binds_observed_bytes_and_missing_state_not_just_plan_sets() {
                 std::fs::remove_file(&path).unwrap();
             }
             let plan = f.analyze().unwrap();
-            assert_eq!(plan.retry_roots, ["b"]);
-            assert_eq!(plan.stale_outcomes, ["a"]);
-            assert!(plan.preserved_outcomes.is_empty());
+            assert_outcomes(&plan, &["b"], &["a"], &[]);
             assert_ne!(plan.identity, original);
             assert!(identities.iter().all(|previous| previous != &plan.identity));
             assert_eq!(plan.identity, f.analyze().unwrap().identity);
@@ -552,9 +555,7 @@ async fn retry_root_invalidates_success_that_read_its_missing_output() {
     // be preserved just because its source-time missing read still matches.
     let f = Fixture::with_output_dependency().await;
     let plan = f.analyze().unwrap();
-    assert_eq!(plan.retry_roots, ["b"]);
-    assert_eq!(plan.stale_outcomes, ["a"]);
-    assert!(plan.preserved_outcomes.is_empty());
+    assert_outcomes(&plan, &["b"], &["a"], &[]);
     assert_eq!(
         serde_json::to_value(&plan.reset_nodes).unwrap(),
         json!({
@@ -586,7 +587,7 @@ async fn retry_root_invalidates_success_that_read_its_missing_output() {
 }
 
 #[tokio::test]
-async fn cross_graph_reset_cycle_refuses_instead_of_stalling_child() {
+async fn any_succeeded_and_cross_graph_reset_schedules_require_a_reliable_alternative() {
     // `a` reads b's output while absent, so its reset gate waits on `b`.
     // With no `parallel`, the contract gives `b` an implicit needs=["a"], whose
     // gate waits on `a`. Each graph is acyclic alone, but their union stalls the
@@ -594,6 +595,42 @@ async fn cross_graph_reset_cycle_refuses_instead_of_stalling_child() {
     let f = Fixture::with_cyclic_output_dependency().await;
     assert_eq!(f.contract.graph.nodes["b"].needs, ["a"]);
     assert_eq!(f.analyze().unwrap_err(), Refusal::ResetDependency);
+
+    let f = Fixture::new().await;
+    // b (retry root) declares AnySucceeded. `a` and `c` read b's output, so each
+    // is gated on b by its captured-read reset gate and no alternative can
+    // reach a terminal state before b: the child would stall.
+    //
+    // `y` is a free reset node with no captured read gating it on b, but it
+    // reaches a terminal state only by re-executing and can end Failed/Skipped;
+    // the child opens the gate only on an actual Success, so y is not reliable.
+    for (extra, needs, reason) in [
+        (
+            &["c"][..],
+            &["a", "c"][..],
+            "all alternatives are gated on the retry root",
+        ),
+        (
+            &["c", "y"][..],
+            &["a", "c", "y"][..],
+            "a free reset alternative can fail or skip",
+        ),
+    ] {
+        assert_eq!(
+            any_succeeded_schedule(&f.contract, extra, &[], needs),
+            Err(Refusal::ResetDependency),
+            "{reason}"
+        );
+    }
+    // b needs a and c (both gated on b by captured reads) plus x, a preserved
+    // source success that is NOT in the reset set. x is already Success in the
+    // child, so it reliably opens b's AnySucceeded gate; a and c can then
+    // settle. Refusing this plan would over-refuse a genuinely schedulable
+    // reset.
+    let schedule =
+        any_succeeded_schedule(&f.contract, &["c", "x"], &["x"], &["a", "c", "x"]).unwrap();
+    assert_eq!(schedule["a"].predecessors, BTreeSet::from(["b".to_owned()]));
+    assert_eq!(schedule["c"].predecessors, BTreeSet::from(["b".to_owned()]));
 }
 
 /// Schedule reset nodes for a source whose retry root `b` declares
@@ -641,46 +678,7 @@ fn any_succeeded_schedule(
 }
 
 #[tokio::test]
-async fn multi_need_any_succeeded_requires_a_reliable_alternative() {
-    let f = Fixture::new().await;
-    // b (retry root) declares AnySucceeded. `a` and `c` read b's output, so each
-    // is gated on b by its captured-read reset gate and no alternative can
-    // reach a terminal state before b: the child would stall.
-    //
-    // `y` is a free reset node with no captured read gating it on b, but it
-    // reaches a terminal state only by re-executing and can end Failed/Skipped;
-    // the child opens the gate only on an actual Success, so y is not reliable.
-    for (extra, needs, reason) in [
-        (
-            &["c"][..],
-            &["a", "c"][..],
-            "all alternatives are gated on the retry root",
-        ),
-        (
-            &["c", "y"][..],
-            &["a", "c", "y"][..],
-            "a free reset alternative can fail or skip",
-        ),
-    ] {
-        assert_eq!(
-            any_succeeded_schedule(&f.contract, extra, &[], needs),
-            Err(Refusal::ResetDependency),
-            "{reason}"
-        );
-    }
-    // b needs a and c (both gated on b by captured reads) plus x, a preserved
-    // source success that is NOT in the reset set. x is already Success in the
-    // child, so it reliably opens b's AnySucceeded gate; a and c can then
-    // settle. Refusing this plan would over-refuse a genuinely schedulable
-    // reset.
-    let schedule =
-        any_succeeded_schedule(&f.contract, &["c", "x"], &["x"], &["a", "c", "x"]).unwrap();
-    assert_eq!(schedule["a"].predecessors, BTreeSet::from(["b".to_owned()]));
-    assert_eq!(schedule["c"].predecessors, BTreeSet::from(["b".to_owned()]));
-}
-
-#[tokio::test]
-async fn stale_output_propagates_to_transitive_alias_consumers() {
+async fn invalidation_propagates_through_alias_any_succeeded_precise_and_collection_reads() {
     let f = Fixture::new().await;
     let mut contract = f.contract.clone();
     contract.graph.nodes.get_mut("a").unwrap().output = Some("a_result".into());
@@ -717,11 +715,7 @@ async fn stale_output_propagates_to_transitive_alias_consumers() {
         .unwrap();
     assert_eq!(result.stale_outcomes, ["a", "c"]);
     assert!(result.preserved_outcomes.is_empty());
-}
 
-#[tokio::test]
-async fn any_succeeded_gate_invalidation_reaches_gates_and_captured_readers() {
-    let f = Fixture::new().await;
     let mut contract = f.contract.clone();
     for id in [
         "c",
@@ -816,37 +810,7 @@ async fn any_succeeded_gate_invalidation_reaches_gates_and_captured_readers() {
         propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers),
         Err(Refusal::Executor)
     );
-}
 
-/// Render `template` for node `a` with one known step status and index the
-/// reads it records.
-fn render_step_reads(
-    template: &str,
-) -> (
-    BTreeSet<ReadDependency>,
-    BTreeMap<String, BTreeSet<String>>,
-    BTreeSet<String>,
-) {
-    let mut bag = ValueBag::default();
-    bag.set_step_status("c", "success");
-    TemplateService
-        .render_bag_scoped(
-            ReadOwner::Node("a".into()),
-            template,
-            &bag,
-            &RuntimeLimits::default(),
-        )
-        .unwrap();
-    let reads = bag.read_trace().reads;
-    let mut readers_by_step = BTreeMap::new();
-    let mut aggregate_readers = BTreeSet::new();
-    index_step_readers("a", &reads, &mut readers_by_step, &mut aggregate_readers);
-    (reads, readers_by_step, aggregate_readers)
-}
-
-#[tokio::test]
-async fn precise_step_reads_ignore_ancestors_while_collection_reads_invalidate_on_any_retry() {
-    let f = Fixture::new().await;
     let mut contract = f.contract.clone();
     add_node(&mut contract, "b", "c");
 
@@ -900,6 +864,32 @@ async fn precise_step_reads_ignore_ancestors_while_collection_reads_invalidate_o
         .unwrap();
     assert_eq!(result.stale_outcomes, ["a"]);
     assert!(result.preserved_outcomes.is_empty());
+}
+
+/// Render `template` for node `a` with one known step status and index the
+/// reads it records.
+fn render_step_reads(
+    template: &str,
+) -> (
+    BTreeSet<ReadDependency>,
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeSet<String>,
+) {
+    let mut bag = ValueBag::default();
+    bag.set_step_status("c", "success");
+    TemplateService
+        .render_bag_scoped(
+            ReadOwner::Node("a".into()),
+            template,
+            &bag,
+            &RuntimeLimits::default(),
+        )
+        .unwrap();
+    let reads = bag.read_trace().reads;
+    let mut readers_by_step = BTreeMap::new();
+    let mut aggregate_readers = BTreeSet::new();
+    index_step_readers("a", &reads, &mut readers_by_step, &mut aggregate_readers);
+    (reads, readers_by_step, aggregate_readers)
 }
 
 #[tokio::test]
@@ -1059,9 +1049,7 @@ async fn workspace_input_changes_are_stale_and_ambiguous_identities_refuse() {
         *f.run_started_inputs() = value;
         f.rewrite_source();
         let plan = f.analyze().unwrap();
-        assert_eq!(plan.stale_outcomes, ["a"]);
-        assert!(plan.preserved_outcomes.is_empty());
-        assert_eq!(plan.retry_roots, ["b"]);
+        assert_outcomes(&plan, &["b"], &["a"], &[]);
     }
     *f.run_started_inputs() = original_inputs;
     f.rewrite_source();
@@ -1153,6 +1141,14 @@ async fn workspace_file_binding_requires_exact_declared_path_and_value_digest() 
         workspace_observation(&f.fs(), &read, &f.contract, &base64_inputs),
         Ok(Some(Sha256::digest(b"{}").into()))
     );
+    // The admitted value must bind the same digest as the persisted source.
+    let admitted = f.original_inputs().clone();
+    assert_eq!(f.analyze().unwrap().preserved_outcomes, ["a"]);
+    f.run_started_inputs()["upload"]["text"] = json!("different admitted bytes");
+    f.rewrite_source();
+    assert_eq!(f.analyze().unwrap_err(), Refusal::InputIdentity);
+    *f.run_started_inputs() = admitted;
+    f.rewrite_source();
     for path in [
         vec!["private.json"],
         vec!["files", "unknown", "private.json"],
@@ -1212,18 +1208,6 @@ async fn workspace_file_binding_requires_exact_declared_path_and_value_digest() 
     assert_eq!(f.analyze().unwrap_err(), Refusal::Limit);
     std::fs::remove_file(f.workspace.join("files/upload/private.json")).unwrap();
     assert_eq!(f.analyze().unwrap_err(), Refusal::Limit);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn source_diagnostic_refuses_workspace_digest_not_bound_to_original_filevalue() {
-    let mut f = Fixture::new().await;
-    assert_eq!(f.analyze().unwrap().preserved_outcomes, ["a"]);
-    // The trace still matches the actual workspace file. Only the admitted
-    // value differs, and no executor lookup of `upload` can mask this gate.
-    f.run_started_inputs()["upload"]["text"] = json!("different admitted bytes");
-    f.rewrite_source();
-    assert_eq!(f.analyze().unwrap_err(), Refusal::InputIdentity);
 }
 
 #[tokio::test]
@@ -1376,8 +1360,8 @@ async fn unsupported_hooks_foreach_state_budget_and_limits_refuse() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn reset_file_requirements_bind_present_reads_without_publishing_paths() {
-    let f = Fixture::with_package(Some("1"), true).await;
+async fn reset_file_and_package_requirements_bind_present_reads_without_publishing_paths() {
+    let mut f = Fixture::with_package(Some("1"), true).await;
     let candidate = f.analyze().unwrap();
     let requirements = |candidate: &ResetPlanCandidate| {
         candidate
@@ -1480,12 +1464,7 @@ async fn reset_file_requirements_bind_present_reads_without_publishing_paths() {
         Err(Refusal::InputIdentity)
     );
     assert_eq!(requirements(&conflicting), expected);
-}
 
-#[cfg(unix)]
-#[tokio::test]
-async fn package_file_currentness_uses_exact_consumed_bytes_under_source_root() {
-    let mut f = Fixture::with_package(Some("1"), true).await;
     assert!(
         f.state.dependency_traces.owners["a"]
             .trace
@@ -1494,9 +1473,7 @@ async fn package_file_currentness_uses_exact_consumed_bytes_under_source_root() 
             .any(|read| read.kind == ReadKind::PackageFile)
     );
     let plan = f.analyze().expect("unchanged package file is current");
-    assert_eq!(plan.preserved_outcomes, ["a"]);
-    assert_eq!(plan.retry_roots, ["b"]);
-    assert!(plan.stale_outcomes.is_empty());
+    assert_outcomes(&plan, &["b"], &[], &["a"]);
 
     // The contract hash covers the manifest, not this schema. The private
     // package-file trace is the exact dependency proof for this executor.
@@ -1742,14 +1719,33 @@ fn append_child_queue(f: &Fixture, events: &mut Vec<Value>) {
 }
 
 #[tokio::test]
-async fn child_reset_overlay_clears_only_exact_projection_and_suppresses_replay() {
-    for stale in [false, true] {
+async fn child_reset_overlay_clears_only_exact_projection_suppresses_replay_and_preserves_accounting()
+ {
+    for (stale, budget) in [(false, false), (true, false), (false, true)] {
         let f = if stale {
             Fixture::with_output_dependency().await
         } else {
             Fixture::new().await
         };
-        let candidate = f.analyze().unwrap();
+        let mut candidate = f.analyze().unwrap();
+        if budget {
+            // Keep the source-bound integration authoritative for eligibility
+            // and binding. This synthetic budget only exercises the overlay's
+            // narrow projection against meaningful accounting values, including
+            // liabilities that make a real source ineligible for continuation.
+            candidate.inherited_budget.llm_calls = 2;
+            candidate.inherited_budget.tokens_input = 17;
+            candidate.inherited_budget.tokens_output = 9;
+            candidate.inherited_budget.tokens_cached_input = 4;
+            candidate.inherited_budget.tokens_cache_creation_input = 3;
+            candidate.inherited_budget.cost_microusd = 125;
+            candidate.inherited_budget.unresolved_llm_cost = true;
+            candidate.inherited_budget.unresolved_search_cost = true;
+            candidate.inherited_budget.elapsed = Some(api::ElapsedAccountedEventData {
+                active_nanoseconds: 987_654_321,
+                active_started_at: None,
+            });
+        }
         let events = reset_child_events(&f, &candidate);
         let overlay = events.last().unwrap();
         let before_source = std::fs::read(&f.path).unwrap();
@@ -1772,6 +1768,11 @@ async fn child_reset_overlay_clears_only_exact_projection_and_suppresses_replay(
         state
             .reset_expected_attestations
             .insert("obsolete_owner".into(), [0; 32]);
+        if budget {
+            // Bind this synthetic projection to the same candidate budget; no
+            // source analysis or continuation eligibility is inferred from it.
+            state.budget = candidate.inherited_budget.clone();
+        }
         let before = serde_json::to_value(&state).unwrap();
         let traces = format!("{:?}", state.dependency_traces);
         state.apply(&events[events.len() - 2]).unwrap();
@@ -1820,73 +1821,45 @@ async fn child_reset_overlay_clears_only_exact_projection_and_suppresses_replay(
         assert!(!replay.steps.contains_key("b"));
         assert_eq!(replay.steps.contains_key("a"), !stale);
         assert_eq!(std::fs::read(&f.path).unwrap(), before_source);
-        // Folding, persistence and recovery derive the same gates/removals.
-        let folded = RunState::fold_admission_values(&events).unwrap();
-        assert_eq!(folded.reset_gates, replay.state.reset_gates);
-    }
-}
-
-#[tokio::test]
-async fn child_reset_overlay_preserves_exact_budget_and_refuses_mismatch() {
-    // Keep the source-bound integration above authoritative for eligibility and
-    // binding. This synthetic state only exercises the overlay's narrow
-    // projection against meaningful accounting values, including liabilities
-    // that make a real source ineligible for continuation.
-    let f = Fixture::new().await;
-    let mut candidate = f.analyze().unwrap();
-    candidate.inherited_budget.llm_calls = 2;
-    candidate.inherited_budget.tokens_input = 17;
-    candidate.inherited_budget.tokens_output = 9;
-    candidate.inherited_budget.tokens_cached_input = 4;
-    candidate.inherited_budget.tokens_cache_creation_input = 3;
-    candidate.inherited_budget.cost_microusd = 125;
-    candidate.inherited_budget.unresolved_llm_cost = true;
-    candidate.inherited_budget.unresolved_search_cost = true;
-    candidate.inherited_budget.elapsed = Some(api::ElapsedAccountedEventData {
-        active_nanoseconds: 987_654_321,
-        active_started_at: None,
-    });
-
-    let events = reset_child_events(&f, &candidate);
-    let mut state = RunState::fold_values(&events[..events.len() - 2]).unwrap();
-    // Bind this synthetic projection to the same candidate budget; no source
-    // analysis or continuation eligibility is inferred from these values.
-    state.budget = candidate.inherited_budget.clone();
-    state.apply(&events[events.len() - 2]).unwrap();
-    let before = serde_json::to_value(&state).unwrap();
-    state.apply(events.last().unwrap()).unwrap();
-    let after = serde_json::to_value(&state).unwrap();
-
-    assert_eq!(after["budget"], before["budget"]);
-    for (key, value) in before.as_object().unwrap() {
-        if !["nodes", "vars", "last_seq"].contains(&key.as_str()) {
-            assert_eq!(&after[key], value, "preserve {key}");
+        if !budget {
+            // Folding, persistence and recovery derive the same gates/removals.
+            let folded = RunState::fold_admission_values(&events).unwrap();
+            assert_eq!(folded.reset_gates, replay.state.reset_gates);
+        }
+        if budget {
+            assert_eq!(after["budget"], before["budget"]);
+            assert!(replay.state.budget.steps_executed > 0);
+            assert!(replay.state.budget.budget_charged > 0);
+            assert_eq!(replay.state.budget.llm_calls, 2);
+            assert_eq!(replay.state.budget.tokens_input, 17);
+            assert_eq!(replay.state.budget.tokens_output, 9);
+            assert_eq!(replay.state.budget.tokens_cached_input, 4);
+            assert_eq!(replay.state.budget.tokens_cache_creation_input, 3);
+            assert_eq!(replay.state.budget.cost_microusd, 125);
+            assert!(replay.state.budget.unresolved_llm_cost);
+            assert!(replay.state.budget.unresolved_search_cost);
+            assert_eq!(
+                replay
+                    .state
+                    .budget
+                    .elapsed
+                    .as_ref()
+                    .unwrap()
+                    .active_nanoseconds,
+                987_654_321
+            );
+            // A child budget that disagrees with the candidate is refused at adoption.
+            let mut mismatched = RunState::fold_values(&events[..events.len() - 2]).unwrap();
+            mismatched.budget.cost_microusd = mismatched.budget.cost_microusd.saturating_add(1);
+            mismatched.apply(&events[events.len() - 2]).unwrap();
+            assert!(mismatched.apply(overlay).is_err());
         }
     }
-    assert!(state.budget.steps_executed > 0);
-    assert!(state.budget.budget_charged > 0);
-    assert_eq!(state.budget.llm_calls, 2);
-    assert_eq!(state.budget.tokens_input, 17);
-    assert_eq!(state.budget.tokens_output, 9);
-    assert_eq!(state.budget.tokens_cached_input, 4);
-    assert_eq!(state.budget.tokens_cache_creation_input, 3);
-    assert_eq!(state.budget.cost_microusd, 125);
-    assert!(state.budget.unresolved_llm_cost);
-    assert!(state.budget.unresolved_search_cost);
-    assert_eq!(
-        state.budget.elapsed.as_ref().unwrap().active_nanoseconds,
-        987_654_321
-    );
-
-    // A child budget that disagrees with the candidate is refused at adoption.
-    let mut mismatched = RunState::fold_values(&events[..events.len() - 2]).unwrap();
-    mismatched.budget.cost_microusd = mismatched.budget.cost_microusd.saturating_add(1);
-    mismatched.apply(&events[events.len() - 2]).unwrap();
-    assert!(mismatched.apply(events.last().unwrap()).is_err());
 }
 
 #[tokio::test]
-async fn child_reset_overlay_refuses_missing_mismatched_duplicate_or_out_of_window_evidence() {
+async fn child_reset_overlay_refuses_bad_evidence_and_state_patches_while_ordinary_forks_accept_them()
+ {
     let f = Fixture::with_output_dependency().await;
     let candidate = f.analyze().unwrap();
     let events = reset_child_events(&f, &candidate);
@@ -2008,19 +1981,6 @@ async fn child_reset_overlay_refuses_missing_mismatched_duplicate_or_out_of_wind
         Some(forged.source_contract_sha256.as_str())
     );
     assert!(forged_state.apply(forged_events.last().unwrap()).is_err());
-}
-
-#[tokio::test]
-async fn child_reset_overlay_refuses_state_patches_without_changing_ordinary_forks() {
-    let f = Fixture::with_output_dependency().await;
-    let candidate = f.analyze().unwrap();
-    let events = reset_child_events(&f, &candidate);
-    let fork_index = events.len() - 2;
-    let overlay_index = events.len() - 1;
-    RunState::fold_admission_values(&events).unwrap();
-    let mut queued = events.clone();
-    append_child_queue(&f, &mut queued);
-    RunState::fold_values(&queued).unwrap();
 
     for payload in [
         json!({"inputs": {"changed": "new input"}}),
@@ -2131,8 +2091,7 @@ async fn child_reset_overlay_gate_settles_and_scheduler_runs_captured_predecesso
     // The staged child must execute b before a can read its output.
     append_child_queue(&f, &mut events);
     let (meta, workspace) = stage_child(&f, &events);
-    let mut registry = StepRegistry::new();
-    registry.register(Retry);
+    let registry = registry_with(Retry);
     let (result, after) = run_child(&f, registry, meta, workspace).await;
     assert!(result.is_ok(), "{result:?}; {:?}", &after[events.len()..]);
     assert_eq!(&after[..events.len()], &events);
@@ -2228,7 +2187,7 @@ async fn run_child(
 }
 
 #[tokio::test]
-async fn reset_executor_proofs_revalidate_after_full_refold_before_execution() {
+async fn executor_proofs_require_complete_coverage_before_reset_execution_but_not_ordinary_forks() {
     use ContinuationReadCoverage::{Complete, Unsupported as Incomplete};
     use ContinuationSafety::{ReadOnly, Unsupported as Unsafe};
     let f = Fixture::new().await;
@@ -2268,8 +2227,7 @@ async fn reset_executor_proofs_revalidate_after_full_refold_before_execution() {
                     std::fs::write(meta.join("state.json"), b"unusable").unwrap();
                 }
                 let executed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                let mut registry = StepRegistry::new();
-                registry.register(ResetProbe {
+                let registry = registry_with(ResetProbe {
                     version,
                     safety,
                     coverage,
@@ -2339,12 +2297,8 @@ async fn reset_executor_proofs_revalidate_after_full_refold_before_execution() {
             "{mutation}"
         );
     }
-}
 
-#[tokio::test]
-async fn ordinary_fork_does_not_require_reset_executor_proofs() {
-    let f = Fixture::new().await;
-    let mut events = reset_child_events(&f, &f.analyze().unwrap());
+    let mut events = reset_child_events(&f, &candidate);
     events.pop(); // ordinary fork: no reset binding or overlay
     let fork = events.last_mut().unwrap().as_object_mut().unwrap();
     fork.remove("binding");
@@ -2358,8 +2312,7 @@ async fn ordinary_fork_does_not_require_reset_executor_proofs() {
             .is_empty()
     );
     let executed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut registry = StepRegistry::new();
-    registry.register(ResetProbe {
+    let registry = registry_with(ResetProbe {
         version: None,
         safety: ContinuationSafety::Unsupported,
         coverage: ContinuationReadCoverage::Unsupported,
@@ -2565,16 +2518,14 @@ fn assert_inherited_model_counters(budget: &BudgetState) {
 }
 
 #[tokio::test]
-async fn settled_paid_model_work_is_preserved_and_inherited_without_a_second_charge() {
+async fn settled_paid_model_work_is_inherited_only_for_preserved_attributable_nodes() {
     // The built-in offline `fake` provider cannot back a continuation-safe
     // executor, so model accounting is injected into a real engine-produced
     // source journal and proved through the real planner and child overlay.
     let mut f = Fixture::new().await;
     inject_settled_charge(&mut f, Some("a"), "a");
     let candidate = f.analyze().unwrap();
-    assert_eq!(candidate.retry_roots, ["b"]);
-    assert_eq!(candidate.stale_outcomes, Vec::<String>::new());
-    assert_eq!(candidate.preserved_outcomes, ["a"]);
+    assert_outcomes(&candidate, &["b"], &[], &["a"]);
     assert_inherited_model_counters(&candidate.inherited_budget);
     assert_eq!(
         serde_json::to_value(&candidate.inherited_budget).unwrap(),
@@ -2602,8 +2553,7 @@ async fn settled_paid_model_work_is_preserved_and_inherited_without_a_second_cha
     let staged_len = events.len();
     let (meta, workspace) = stage_child(&f, &events);
     let executed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut registry = StepRegistry::new();
-    registry.register(ResetProbe {
+    let registry = registry_with(ResetProbe {
         version: Some("1"),
         safety: ContinuationSafety::ReadOnly,
         coverage: ContinuationReadCoverage::Complete,
@@ -2622,12 +2572,7 @@ async fn settled_paid_model_work_is_preserved_and_inherited_without_a_second_cha
     );
     let child = RunState::fold_values(&after).unwrap();
     assert_inherited_model_counters(&child.budget);
-}
 
-/// A paid executor declaration is not a blanket allowance: every charge must
-/// still be attributable to a preserved outcome, with settled accounting.
-#[tokio::test]
-async fn settled_charges_on_non_preserved_or_unattributable_nodes_refuse_with_budget() {
     for metered in [false, true] {
         for (node, unresolved) in [
             (Some("b"), false),     // reset charged owner
