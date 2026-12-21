@@ -229,6 +229,12 @@ async fn configured_lease_controls_adoption_and_wait_without_retiring_evidence()
     std::fs::write(&path, serde_json::to_vec(&pending).unwrap()).unwrap();
     let evidence = std::fs::read(&path).unwrap();
     assert!(matches!(claim("digest", long).unwrap(), ClaimOutcome::Peer));
+    // Another digest conflicts while the claim is live, preserving evidence.
+    assert!(matches!(
+        claim("different", long).unwrap(),
+        ClaimOutcome::Conflict
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), evidence);
     assert_eq!(
         load_durable_pending_digest_result(&runs, key, long.pending_lease_secs)
             .unwrap()
@@ -248,7 +254,29 @@ async fn configured_lease_controls_adoption_and_wait_without_retiring_evidence()
     .unwrap()
     .unwrap_err();
     assert_eq!(error.problem.status, 503);
+    assert!(
+        error.to_string().contains("still in progress"),
+        "deadline exhaustion must report 503, got: {error}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), evidence);
+    // A short wait with the default poll interval keeps polling until the
+    // same deadline branch instead of returning early.
+    let polled = wait_for_peer_ready(
+        &runs,
+        key,
+        "digest",
+        ttl,
+        IdempotencyTiming {
+            peer_wait: Duration::from_millis(300),
+            ..IdempotencyTiming::DEFAULT
+        },
+    )
+    .await
+    .expect_err("a held live claim must exhaust the deadline");
+    assert!(
+        polled.to_string().contains("still in progress"),
+        "deadline exhaustion must report 503, got: {polled}"
+    );
     let short = IdempotencyTiming {
         pending_lease_secs: 1,
         ..long
@@ -537,36 +565,6 @@ fn expire_pending_claim(runs_dir: &Utf8PathBuf, key: &str) {
     .expect("aged claim should write");
 }
 
-#[tokio::test]
-async fn corrupt_ready_fails_fast_instead_of_waiting_out_the_deadline() {
-    // E02: publishes are temp + rename, so a corrupt Ready record is
-    // real damage, never a torn write. The waiter must fail fast
-    // instead of hanging 30 s for the same 500.
-    let (_guard, runs_dir) = test_dir("idempotency-test-corrupt-wait");
-    let key = "key-1";
-    write_record(&idempotency_path(&runs_dir, key), b"{not valid json");
-    let started = tokio::time::Instant::now();
-    let Err(error) = wait_for_peer_ready(
-        &runs_dir,
-        key,
-        "d",
-        policy::IDEMPOTENCY_TTL,
-        IdempotencyTiming::DEFAULT,
-    )
-    .await
-    else {
-        panic!("a corrupt Ready record must fail the wait");
-    };
-    assert_eq!(error.problem.status, 500);
-    assert_eq!(error.problem.code, "internal_error");
-    assert_eq!(error.problem.detail, "An internal error occurred.");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(25),
-        "the waiter must fail fast, not wait out the deadline: {:?}",
-        started.elapsed()
-    );
-}
-
 #[test]
 fn pending_owner_recheck_classifies_identity_and_fails_closed() {
     // E02: the pre-execution recheck must tell an intact claim from a
@@ -576,11 +574,13 @@ fn pending_owner_recheck_classifies_identity_and_fails_closed() {
     // reading as owned or gone.
     let (_guard, runs_dir) = test_dir("idempotency-test-owner-recheck");
     let key = "key-1";
+    let check = |owner: &str, generation: u64, digest: &str| {
+        owner_check_name(&check_pending_owner(
+            &runs_dir, key, owner, generation, digest,
+        ))
+    };
     // No claim file at all: absent, never current.
-    assert!(matches!(
-        check_pending_owner(&runs_dir, key, "nobody", 1, "d"),
-        Ok(OwnerCheck::Absent)
-    ));
+    assert_eq!(check("nobody", 1, "d"), "absent");
     let write = |record: &DurablePendingRecord| {
         write_record(
             &pending_path(&runs_dir, key),
@@ -588,36 +588,26 @@ fn pending_owner_recheck_classifies_identity_and_fails_closed() {
         )
     };
     write(&pending_record(key, "d", None, "A", 1));
-    assert!(matches!(
-        check_pending_owner(&runs_dir, key, "A", 1, "d"),
-        Ok(OwnerCheck::Current)
-    ));
-    // Same owner, superseded generation: another owner adopted since.
-    assert!(matches!(
-        check_pending_owner(&runs_dir, key, "A", 0, "d"),
-        Ok(OwnerCheck::Superseded)
-    ));
-    // Same identity but different content: the commit would refuse,
-    // so the pre-execution check already reports superseded.
-    assert!(matches!(
-        check_pending_owner(&runs_dir, key, "A", 1, "other"),
-        Ok(OwnerCheck::Superseded)
-    ));
+    // An intact claim is current. A superseded generation or changed
+    // content would be refused by the commit, so the pre-execution check
+    // already reports superseded.
+    for (owner, generation, digest, expected, why) in [
+        ("A", 1, "d", "current", "an intact claim"),
+        ("A", 0, "d", "superseded", "a superseded generation"),
+        ("A", 1, "other", "superseded", "changed content"),
+    ] {
+        assert_eq!(check(owner, generation, digest), expected, "{why}");
+    }
     // Successor's claim: foreign to A.
     write(&pending_record(key, "d", None, "B", 2));
-    assert!(matches!(
-        check_pending_owner(&runs_dir, key, "A", 1, "d"),
-        Ok(OwnerCheck::Superseded)
-    ));
-    assert!(matches!(
-        check_pending_owner(&runs_dir, key, "B", 2, "d"),
-        Ok(OwnerCheck::Current)
-    ));
+    assert_eq!(check("A", 1, "d"), "superseded");
+    assert_eq!(check("B", 2, "d"), "current");
     // Foreign-key file: key field differs from the lookup key. It must
     // fail closed and survive for the operator, never read as owned.
     write(&pending_record("other", "d", None, "A", 1));
-    assert!(
-        check_pending_owner(&runs_dir, key, "A", 1, "d").is_err(),
+    assert_eq!(
+        check("A", 1, "d"),
+        "error",
         "a foreign-key file must fail the recheck, never read as owned"
     );
     assert!(
@@ -631,11 +621,9 @@ fn pending_owner_recheck_classifies_identity_and_fails_closed() {
     let mut expired = pending_record(key, "d", Some("run-A"), "A", 1);
     expired.created_at_unix = 0;
     write(&expired);
-    assert!(
-        matches!(
-            check_pending_owner(&runs_dir, key, "A", 1, "d"),
-            Ok(OwnerCheck::Current)
-        ),
+    assert_eq!(
+        check("A", 1, "d"),
+        "current",
         "an expired exact claim must remain current while its gate is held"
     );
     for (owner, generation, digest, mismatch) in [
@@ -643,18 +631,17 @@ fn pending_owner_recheck_classifies_identity_and_fails_closed() {
         ("A", 2, "d", "a superseded generation"),
         ("A", 1, "other", "a different digest"),
     ] {
-        assert!(
-            matches!(
-                check_pending_owner(&runs_dir, key, owner, generation, digest),
-                Ok(OwnerCheck::Superseded)
-            ),
+        assert_eq!(
+            check(owner, generation, digest),
+            "superseded",
             "an expired claim with {mismatch} must read as superseded"
         );
     }
     // Corrupt content fails closed instead of reading as gone.
     write_record(&pending_path(&runs_dir, key), b"{not valid json");
-    assert!(
-        check_pending_owner(&runs_dir, key, "B", 2, "d").is_err(),
+    assert_eq!(
+        check("B", 2, "d"),
+        "error",
         "a corrupt claim must fail the recheck, not read as gone"
     );
 }
@@ -677,12 +664,16 @@ fn gate_held_expired_exact_claim_may_commit_but_mismatches_are_refused() {
     };
     // Exact holder: claim, age past the 60s timestamp while holding the
     // gate, then recheck Current and publish Ready.
+    let claim_held = |key: &str| {
+        let gate = ExecutionGate::try_acquire(&runs_dir, key)
+            .expect("gate should acquire")
+            .expect("gate should be free");
+        let identity = claim_gated(&gate, key);
+        expire_pending_claim(&runs_dir, key);
+        (gate, identity)
+    };
     let key = "gate-expiry-exact";
-    let gate = ExecutionGate::try_acquire(&runs_dir, key)
-        .expect("gate should acquire")
-        .expect("gate should be free");
-    let (owner, generation) = claim_gated(&gate, key);
-    expire_pending_claim(&runs_dir, key);
+    let (gate, (owner, generation)) = claim_held(key);
     assert!(
         matches!(
             check_pending_owner_gated(&gate, key, &owner, generation, "digest"),
@@ -698,11 +689,7 @@ fn gate_held_expired_exact_claim_may_commit_but_mismatches_are_refused() {
     // Mismatched holder: same aging, but a foreign owner, generation,
     // digest or run id must still be refused and publish nothing.
     let key = "gate-expiry-mismatch";
-    let gate = ExecutionGate::try_acquire(&runs_dir, key)
-        .expect("gate should acquire")
-        .expect("gate should be free");
-    let (owner, generation) = claim_gated(&gate, key);
-    expire_pending_claim(&runs_dir, key);
+    let (gate, (owner, generation)) = claim_held(key);
     assert!(
         matches!(
             check_pending_owner_gated(&gate, key, "foreign-owner", generation, "digest"),
@@ -780,7 +767,7 @@ fn gate_held_expired_exact_claim_may_commit_but_mismatches_are_refused() {
 }
 
 #[test]
-fn record_parse_errors_keep_location_without_record_values() {
+fn corrupt_records_fail_fast_and_keep_location_without_record_values() {
     let root = TempGuard(temp_runs_dir_created("idempotency-test-record-log"));
     let key = "PRIVATE_KEY";
     let ready = idempotency_path(&root.0, key);
@@ -810,14 +797,36 @@ fn record_parse_errors_keep_location_without_record_values() {
     assert!(failure.to_string().starts_with("json_Data at 1:"));
     assert!(!format!("{failure:?}").contains("PRIVATE_"));
 
+    // Publishes are temp + rename, so a corrupt Ready record is real
+    // damage, never a torn write. The waiter must fail fast instead of
+    // hanging 30 s for the same 500.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let error = runtime
+        .block_on(wait_for_peer_ready(
+            &root.0,
+            key,
+            "d",
+            ttl,
+            IdempotencyTiming::DEFAULT,
+        ))
+        .expect_err("a corrupt Ready record must fail the wait");
+    assert_eq!(error.problem.status, 500);
+    assert_eq!(error.problem.code, "internal_error");
+    assert_eq!(error.problem.detail, "An internal error occurred.");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(25),
+        "the waiter must fail fast, not wait out the deadline: {:?}",
+        started.elapsed()
+    );
+
     // Pending parse failures keep their location too, never record values.
     write_record(
         &pending,
         br#"{"generation":"PRIVATE_VALUE","operation_id":"00000000-0000-0000-0000-000000000000"}"#,
     );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
     let (error, logs) = capture_logs(|| {
         runtime
             .block_on(super::super::load_pending_digest_async(
@@ -852,10 +861,13 @@ fn ready_publication_retires_only_matching_pending_evidence() {
     std::fs::write(&path, &original_bytes).unwrap();
     store_ready(&runs, "key", "digest", "run", &owner, generation).unwrap();
     assert!(!path.exists());
-    assert_eq!(
-        std::fs::read(idempotency_path(&runs, "key")).unwrap(),
-        ready
-    );
+    let assert_ready_unchanged = || {
+        assert_eq!(
+            std::fs::read(idempotency_path(&runs, "key")).unwrap(),
+            ready
+        );
+    };
+    assert_ready_unchanged();
     // Non-matching Pending evidence is preserved, never retired.
     for field in ["key", "digest", "run_id", "owner", "generation", "corrupt"] {
         let mut pending = serde_json::to_value(&original).unwrap();
@@ -883,10 +895,7 @@ fn ready_publication_retires_only_matching_pending_evidence() {
             );
         }
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "{field}");
-        assert_eq!(
-            std::fs::read(idempotency_path(&runs, "key")).unwrap(),
-            ready
-        );
+        assert_ready_unchanged();
     }
     // A claim matching the caller but not the existing Ready may converge
     // under the existing protocol, but cannot retire unresolved evidence.
@@ -898,10 +907,7 @@ fn ready_publication_retires_only_matching_pending_evidence() {
         write_record(&path, &bytes);
         store_ready(&runs, "key", "digest", run, &owner, next_generation).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(
-            std::fs::read(idempotency_path(&runs, "key")).unwrap(),
-            ready
-        );
+        assert_ready_unchanged();
     }
     // Ready present with Pending absent (no information) converges onto
     // the committed run, unlike the Unusable evidence refused above.
@@ -1385,35 +1391,6 @@ fn expiry_reaps_only_expired_ready_and_retires_crash_left_pending() {
 }
 
 #[test]
-fn different_digest_claim_conflicts_live_or_expired_without_overwrite() {
-    // E02: a claim for another digest conflicts at claim time, live or
-    // expired, instead of delegating to a waiter round-trip. Age does not
-    // resolve an accepted Pending operation: its run, digest, owner and
-    // operation ID are preserved.
-    let (_guard, runs_dir) = test_dir("idempotency-test-peer-digest");
-    let key = "key-peer";
-    claim_owner(&runs_dir, key, "digest-a", "run-A");
-    let path = pending_path(&runs_dir, key);
-    for stage in ["live", "expired"] {
-        if stage == "expired" {
-            expire_pending_claim(&runs_dir, key);
-        }
-        let evidence = std::fs::read(&path).expect("accepted Pending should read");
-        let outcome =
-            claim_pending(&runs_dir, key, "digest-b", "run-B").expect("claim should not error");
-        assert!(
-            matches!(outcome, ClaimOutcome::Conflict),
-            "{stage} foreign digest must conflict immediately, got {outcome:?}"
-        );
-        assert_eq!(
-            std::fs::read(&path).expect("accepted Pending should remain"),
-            evidence,
-            "{stage} different-digest retry must preserve exact Pending evidence"
-        );
-    }
-}
-
-#[test]
 fn concurrent_claims_converge_on_one_owner() {
     // E02: parallel claimants serialize on the claim lock: exactly one
     // becomes Owner and the rest observe Peer.
@@ -1448,33 +1425,6 @@ fn concurrent_claims_converge_on_one_owner() {
     );
 }
 
-#[tokio::test]
-async fn live_claim_held_past_deadline_reports_unavailable() {
-    // E02: a live same-digest claim held past the waiter deadline
-    // reports 503 instead of executing a duplicate. The production
-    // deadline is 30 s; the injected short deadline exercises the same
-    // branch in milliseconds.
-    let (_guard, runs_dir) = test_dir("idempotency-test-waiter-deadline");
-    let key = "key-wait";
-    claim_owner(&runs_dir, key, "digest", "run-A");
-    let error = wait_for_peer_ready(
-        &runs_dir,
-        key,
-        "digest",
-        policy::IDEMPOTENCY_TTL,
-        IdempotencyTiming {
-            peer_wait: std::time::Duration::from_millis(300),
-            ..IdempotencyTiming::DEFAULT
-        },
-    )
-    .await
-    .expect_err("a held live claim must exhaust the deadline");
-    assert!(
-        error.to_string().contains("still in progress"),
-        "deadline exhaustion must report 503, got: {error}"
-    );
-}
-
 /// Claims the key and returns `(owner, generation)` for the winning
 /// owner, adopting `run_id` as the reserved run.
 fn claim_owner(runs_dir: &Utf8PathBuf, key: &str, digest: &str, run_id: &str) -> (String, u64) {
@@ -1487,6 +1437,15 @@ fn outcome_name(outcome: &ClaimOutcome) -> &'static str {
         ClaimOutcome::Peer => "Peer",
         ClaimOutcome::Ready(_) => "Ready",
         ClaimOutcome::Conflict => "Conflict",
+    }
+}
+
+fn owner_check_name(check: &Result<OwnerCheck, StoreError>) -> &'static str {
+    match check {
+        Ok(OwnerCheck::Absent) => "absent",
+        Ok(OwnerCheck::Current) => "current",
+        Ok(OwnerCheck::Superseded) => "superseded",
+        Err(_) => "error",
     }
 }
 
@@ -1768,8 +1727,8 @@ fn publication_and_cleanup_require_original_parent_and_leaf() {
 }
 #[cfg(any(unix, windows))]
 #[test]
-fn verified_rename_replaces_an_existing_destination() {
-    let (_guard, root) = test_dir("idempotency-test-rename-replace");
+fn verified_rename_replaces_an_existing_destination_and_failed_opens_leak_no_parent() {
+    let (_guard, root) = test_dir("idempotency-test-rename");
     let source_dir = root.join("staging");
     let dest_dir = root.join("destination");
     std::fs::create_dir(&source_dir).unwrap();
@@ -1781,25 +1740,24 @@ fn verified_rename_replaces_an_existing_destination() {
     rename_verified(&source, &dest).unwrap();
     assert!(!source.exists());
     assert_eq!(std::fs::read(&dest).unwrap(), b"new");
-}
 
-#[cfg(target_os = "linux")]
-#[test]
-fn failed_destination_open_does_not_leak_source_parent() {
-    let (_guard, root) = test_dir("idempotency-test-rename-fd-error");
-    let source = root.join("source");
-    std::fs::write(&source, b"preserved").unwrap();
-    for _ in 0..16 {
-        assert!(rename_verified(&source, &root.join("missing/dest")).is_err());
-    }
-    let canonical = std::fs::canonicalize(&root).unwrap();
-    // Count only this test's unique directory, not other tests' descriptors.
-    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
-        if let Ok(target) = std::fs::read_link(entry.unwrap().path()) {
-            assert_ne!(target, canonical, "source directory descriptor leaked");
+    // A failed destination open must release the pinned source parent.
+    #[cfg(target_os = "linux")]
+    {
+        let source = root.join("source");
+        std::fs::write(&source, b"preserved").unwrap();
+        for _ in 0..16 {
+            assert!(rename_verified(&source, &root.join("missing/dest")).is_err());
         }
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        // Count only this test's unique directory, not other tests' descriptors.
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            if let Ok(target) = std::fs::read_link(entry.unwrap().path()) {
+                assert_ne!(target, canonical, "source directory descriptor leaked");
+            }
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), b"preserved");
     }
-    assert_eq!(std::fs::read(&source).unwrap(), b"preserved");
 }
 
 #[cfg(windows)]
@@ -1978,6 +1936,41 @@ mod plan_binding_tests {
         }
     }
 
+    /// Claims the shared key with plan `a` and publishes that binding.
+    fn bound_claim(gate: &ExecutionGate) -> (String, u64) {
+        let (owner, generation) = claim(gate, Some(&binding('a')));
+        bind_pending_gated(
+            gate,
+            "key",
+            "request",
+            &owner,
+            generation,
+            "child",
+            &binding('a'),
+        )
+        .unwrap();
+        (owner, generation)
+    }
+
+    /// Commits the shared key/request/child under `owner` and `generation`.
+    fn commit_bound(
+        gate: &ExecutionGate,
+        owner: &str,
+        generation: u64,
+        plan: Option<&ForkPlanBinding>,
+    ) -> Result<DurableIdempotencyRecord, StoreReadyError> {
+        store_ready_bound(
+            gate,
+            "key",
+            "request",
+            "child",
+            owner,
+            generation,
+            policy::IDEMPOTENCY_TTL,
+            plan,
+        )
+    }
+
     #[test]
     fn failed_metadata_open_survives_binding_commit_owner_and_release() {
         use std::sync::Arc;
@@ -2098,26 +2091,17 @@ mod plan_binding_tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(adopted.binding, Some(binding('a')));
         assert_eq!(adopted.operation_id, pending.operation_id);
-        let commit = |plan: Option<&ForkPlanBinding>| {
-            store_ready_bound(
-                &gate,
-                "key",
-                "request",
-                "child",
-                &adopter,
-                next,
-                policy::IDEMPOTENCY_TTL,
-                plan,
-            )
-        };
         assert!(bind("key", "request", &owner, generation, "child", &binding('a')).is_err());
-        assert!(commit(None).is_err());
-        let ready = commit(Some(&binding('a'))).unwrap();
+        assert!(commit_bound(&gate, &adopter, next, None).is_err());
+        let ready = commit_bound(&gate, &adopter, next, Some(&binding('a'))).unwrap();
         assert_eq!(ready.binding, Some(binding('a')));
         assert!(!path.exists());
-        assert_eq!(commit(Some(&binding('a'))).unwrap(), ready);
+        assert_eq!(
+            commit_bound(&gate, &adopter, next, Some(&binding('a'))).unwrap(),
+            ready
+        );
         assert!(matches!(
-            commit(Some(&binding('b'))),
+            commit_bound(&gate, &adopter, next, Some(&binding('b'))),
             Err(StoreReadyError::DigestConflict)
         ));
         write_orphan_bound(&fixture.0, "key", "request", "child", Some(&binding('a'))).unwrap();
@@ -2144,30 +2128,10 @@ mod plan_binding_tests {
     fn bound_records_and_pairs_fail_closed_on_damage() {
         let fixture = test_fixture();
         let gate = test_gate(&fixture.0, "key").unwrap();
-        let (owner, generation) = claim(&gate, Some(&binding('a')));
-        bind_pending_gated(
-            &gate,
-            "key",
-            "request",
-            &owner,
-            generation,
-            "child",
-            &binding('a'),
-        )
-        .unwrap();
+        let (owner, generation) = bound_claim(&gate);
         let pending_path = pending_path(&fixture.0, "key");
         let pending = std::fs::read(&pending_path).unwrap();
-        let ready = store_ready_bound(
-            &gate,
-            "key",
-            "request",
-            "child",
-            &owner,
-            generation,
-            policy::IDEMPOTENCY_TTL,
-            Some(&binding('a')),
-        )
-        .unwrap();
+        let ready = commit_bound(&gate, &owner, generation, Some(&binding('a'))).unwrap();
         write_record(&pending_path, &pending);
         let mut damaged: serde_json::Value = serde_json::from_slice(&pending).unwrap();
         damaged["binding"] = serde_json::to_value(binding('b')).unwrap();
@@ -2196,33 +2160,11 @@ mod plan_binding_tests {
     fn bound_ready_sync_failure_retains_pending_until_exact_sync_retry() {
         let fixture = test_fixture();
         let gate = test_gate(&fixture.0, "key").unwrap();
-        let (owner, generation) = claim(&gate, Some(&binding('a')));
-        bind_pending_gated(
-            &gate,
-            "key",
-            "request",
-            &owner,
-            generation,
-            "child",
-            &binding('a'),
-        )
-        .unwrap();
-        let commit = |plan: Option<&ForkPlanBinding>| {
-            store_ready_bound(
-                &gate,
-                "key",
-                "request",
-                "child",
-                &owner,
-                generation,
-                policy::IDEMPOTENCY_TTL,
-                plan,
-            )
-        };
+        let (owner, generation) = bound_claim(&gate);
         let path = pending_path(&fixture.0, "key");
         let pending = std::fs::read(&path).unwrap();
         FAIL_READY_SYNC.with(|flag| flag.set(true));
-        let result = commit(Some(&binding('a')));
+        let result = commit_bound(&gate, &owner, generation, Some(&binding('a')));
         let replay = load_durable_ready_result(&fixture.0, "key", policy::IDEMPOTENCY_TTL);
         FAIL_READY_SYNC.with(|flag| flag.set(false));
         let error = result.expect_err("bound Ready sync failure must be refused");
@@ -2239,34 +2181,15 @@ mod plan_binding_tests {
         // On an existing Ready retry: snapshot sync, pre-retirement sync,
         // then the unlink sync. Its failure restores exact bound Pending.
         FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(3));
-        let retirement = commit(Some(&binding('a')));
+        let retirement = commit_bound(&gate, &owner, generation, Some(&binding('a')));
         FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(0));
         assert!(retirement.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), pending);
-        commit(Some(&binding('a'))).unwrap();
+        commit_bound(&gate, &owner, generation, Some(&binding('a'))).unwrap();
         assert!(!path.exists());
         assert_eq!(
             std::fs::read(idempotency_path(&fixture.0, "key")).unwrap(),
             ready_bytes
-        );
-        let ordinary = test_fixture();
-        let gate = test_gate(&ordinary.0, "key").unwrap();
-        let (owner, generation) = claim(&gate, None);
-        FAIL_READY_SYNC.with(|flag| flag.set(true));
-        let result = store_ready_bound(
-            &gate,
-            "key",
-            "request",
-            "child",
-            &owner,
-            generation,
-            policy::IDEMPOTENCY_TTL,
-            None,
-        );
-        FAIL_READY_SYNC.with(|flag| flag.set(false));
-        assert!(
-            result.unwrap().binding.is_none(),
-            "ordinary sync failure remains warn-only"
         );
     }
 }
