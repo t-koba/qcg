@@ -19,14 +19,16 @@ exports use the CLI-owned client in `src/http.rs`:
   streamed bytes are checked before buffering beyond the cap. Local `file://`
   indexes retain their existing filesystem behavior.
 - Compressed bytes buffered for HTTP and local install archives default to
-  **16 MiB** via `service::PackageLimits.max_archive_bytes`. Explicit
-  `--max-archive-bytes` / `PACKAGE_MAX_ARCHIVE_BYTES` values can raise or lower
-  the cap. HTTP checks Content-Length and streamed bytes; local reads are also
-  bounded. This provisional transport-memory policy is not an empirically
-  established production-size envelope: local fixture/stress samples are not a
-  production distribution. The independent **10 MiB expanded-size / 1000-entry**
-  gates still defend against decompression bombs and entry floods;
-  `max_metadata_bytes` remains explicit-only.
+  **16 MiB** via `[operational_limits].package_max_archive_bytes` in
+  `providers.toml` (resolved into `service::PackageLimits.max_archive_bytes`).
+  The policy value can raise or lower the cap. HTTP checks Content-Length and
+  streamed bytes; local reads are also bounded. This provisional
+  transport-memory policy is not an empirically established production-size
+  envelope: local fixture/stress samples are not a production distribution.
+  The independent **10 MiB expanded-size / 1000-entry** gates
+  (`package_max_bytes` / `package_max_entries`) still defend against
+  decompression bombs and entry floods; `package_max_metadata_bytes` defaults
+  to no cap.
 - Trace export checks the response status and does not buffer its body.
 
 Initial endpoint support is unchanged: registry indexes use `file://` or

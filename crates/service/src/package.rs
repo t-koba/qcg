@@ -76,6 +76,24 @@ impl Default for PackageLimits {
     }
 }
 
+impl PackageLimits {
+    /// Resolve package limits from deployment policy. An absent policy value
+    /// keeps the shipped default owned by this module's `DEFAULT_*` constants.
+    pub fn from_operational(limits: &policy::OperationalLimits) -> Self {
+        let defaults = Self::default();
+        Self {
+            max_entries: limits.package_max_entries.or(defaults.max_entries),
+            max_bytes: limits.package_max_bytes.or(defaults.max_bytes),
+            max_metadata_bytes: limits
+                .package_max_metadata_bytes
+                .or(defaults.max_metadata_bytes),
+            max_archive_bytes: limits
+                .package_max_archive_bytes
+                .or(defaults.max_archive_bytes),
+        }
+    }
+}
+
 /// Explicit max only. `None` means no mechanistic limit.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ArtifactZipLimits {
@@ -1144,7 +1162,8 @@ mod tests {
             std::fs::read(target.join("templates/nested/page.j2")).expect("copied template"),
             b"hello"
         );
-        crate::run_package::verify(&target, &expected).expect("snapshot identity must match");
+        crate::run_package::verify(&target, &expected, &policy::OperationalLimits::default())
+            .expect("snapshot identity must match");
 
         std::fs::write(target.join("templates/nested/page.j2"), b"other").expect("tamper");
         assert_eq!(
@@ -1152,8 +1171,9 @@ mod tests {
             b"hello",
             "materialized package files must not alias mutable source files"
         );
-        let error = crate::run_package::verify(&target, &expected)
-            .expect_err("changed snapshot must fail closed");
+        let error =
+            crate::run_package::verify(&target, &expected, &policy::OperationalLimits::default())
+                .expect_err("changed snapshot must fail closed");
         assert!(error.to_string().contains("identity mismatch"), "{error}");
     }
 
@@ -1186,7 +1206,7 @@ mod tests {
                 .expect("source identity");
             copy_dir_all(&source, &copied, &PackageLimits::default())
                 .expect("read-only source directories should copy");
-            crate::run_package::verify(&copied, &expected)
+            crate::run_package::verify(&copied, &expected, &policy::OperationalLimits::default())
                 .expect("copied package identity should match");
             unpack_package(&archive, &unpacked, &PackageLimits::default())
                 .expect("read-only archive directories should unpack");
@@ -1964,5 +1984,21 @@ mod tests {
             error.to_string().contains("too many entries"),
             "the refusal must name the entry bound: {error}"
         );
+
+        // Deployment policy is the one source of package limits: the same
+        // flood is admitted at run time once
+        // `[operational_limits].package_max_entries` is raised.
+        let raised = policy::OperationalLimits {
+            package_max_entries: Some(2 * DEFAULT_PACKAGE_MAX_ENTRIES),
+            ..policy::OperationalLimits::default()
+        };
+        let raised_target = root.join("raised");
+        std::fs::create_dir_all(&raised_target).expect("raised target should be created");
+        unpack_package(
+            &archive,
+            &raised_target,
+            &PackageLimits::from_operational(&raised),
+        )
+        .expect("raised policy must admit the flood");
     }
 }

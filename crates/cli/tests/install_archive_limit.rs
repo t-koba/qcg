@@ -1,4 +1,4 @@
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -25,10 +25,6 @@ impl Fixture {
             .env("AUTO_GC", "false")
             .env("DATA_HOME", self.0.join("data"));
         for name in [
-            "PACKAGE_MAX_ARCHIVE_BYTES",
-            "PACKAGE_MAX_METADATA_BYTES",
-            "PACKAGE_MAX_ENTRIES",
-            "PACKAGE_MAX_BYTES",
             "HTTP_PROXY",
             "http_proxy",
             "HTTPS_PROXY",
@@ -40,8 +36,21 @@ impl Fixture {
         }
         command
     }
-    fn install(&self, source: &str, digest: &str) -> Command {
+    /// Writes the one policy source for package limits and returns its path.
+    fn providers(&self, archive_limit: u64) -> Utf8PathBuf {
+        let path = self.0.join("providers-install.toml");
+        std::fs::write(
+            &path,
+            format!("[operational_limits]\npackage_max_archive_bytes = {archive_limit}\n"),
+        )
+        .unwrap();
+        path
+    }
+    fn install(&self, source: &str, digest: &str, providers: Option<&Utf8Path>) -> Command {
         let mut command = self.command();
+        if let Some(providers) = providers {
+            command.arg("--providers").arg(providers);
+        }
         command
             .args([
                 "install",
@@ -146,7 +155,7 @@ fn chunked(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn install_archive_boundary_and_flag_env_precedence_for_local_and_http() {
+fn install_archive_boundary_from_policy_for_local_and_http() {
     let fixture = Fixture::new();
     let source = fixture.0.join("source");
     std::fs::create_dir(&source).unwrap();
@@ -168,15 +177,15 @@ fn install_archive_boundary_and_flag_env_precedence_for_local_and_http() {
     let bytes = std::fs::read(&archive).unwrap();
     let digest = hex::encode(Sha256::digest(&bytes));
     let size = bytes.len() as u64;
-    for (transport, flag, env, success) in [
-        ("path", None, None, true),
-        ("file", Some(size), None, true),
-        ("http", None, Some(size), true),
-        ("path", Some(size - 1), None, false),
-        ("file", None, Some(size - 1), false),
-        ("http", Some(size - 1), None, false),
-        ("path", Some(size), Some(size - 1), true),
+    for (transport, policy_limit, success) in [
+        ("path", size, true),
+        ("file", size, true),
+        ("http", size, true),
+        ("path", size - 1, false),
+        ("file", size - 1, false),
+        ("http", size - 1, false),
     ] {
+        let providers = fixture.providers(policy_limit);
         let (source, server) = match transport {
             "http" => {
                 let (url, server) = serve(chunked(&bytes));
@@ -185,18 +194,12 @@ fn install_archive_boundary_and_flag_env_precedence_for_local_and_http() {
             "file" => (file_url(&archive), None),
             _ => (archive.to_string(), None),
         };
-        let mut command = fixture.install(&source, &digest);
-        if let Some(limit) = flag {
-            command.args(["--max-archive-bytes", &limit.to_string()]);
-        }
-        if let Some(limit) = env {
-            command.env("PACKAGE_MAX_ARCHIVE_BYTES", limit.to_string());
-        }
+        let command = fixture.install(&source, &digest, Some(&providers));
         let output = run(command, server);
         assert_eq!(
             output.status.success(),
             success,
-            "{transport} {flag:?} {env:?}: {}",
+            "{transport} policy {policy_limit}: {}",
             stderr(&output)
         );
         if !success {
@@ -206,7 +209,7 @@ fn install_archive_boundary_and_flag_env_precedence_for_local_and_http() {
 }
 
 #[test]
-fn default_archive_transport_boundary_and_raised_override() {
+fn default_archive_transport_boundary_and_raised_policy_override() {
     let fixture = Fixture::new();
     let archive = fixture.0.join("oversize.pkg");
     let limit = service::DEFAULT_PACKAGE_MAX_ARCHIVE_BYTES;
@@ -232,7 +235,7 @@ fn default_archive_transport_boundary_and_raised_override() {
             } else {
                 (archive.to_string(), None)
             };
-            let command = fixture.install(&source, &"0".repeat(64));
+            let command = fixture.install(&source, &"0".repeat(64), None);
             let output = run(command, server);
             assert!(!output.status.success());
             let expected = if size == limit {
@@ -243,20 +246,14 @@ fn default_archive_transport_boundary_and_raised_override() {
             assert!(stderr(&output).contains(expected), "{}", stderr(&output));
         }
     }
-    // Both override surfaces can raise the provisional policy above 16 MiB.
-    for flag in [false, true] {
-        let mut command = fixture.install(archive.as_str(), &"0".repeat(64));
-        if flag {
-            command.args(["--max-archive-bytes", &(limit + 1).to_string()]);
-        } else {
-            command.env("PACKAGE_MAX_ARCHIVE_BYTES", (limit + 1).to_string());
-        }
-        let output = command.output().unwrap();
-        assert!(!output.status.success());
-        assert!(
-            stderr(&output).contains("SHA-256 mismatch"),
-            "{}",
-            stderr(&output)
-        );
-    }
+    // The one policy source can raise the provisional bound above 16 MiB.
+    let providers = fixture.providers(limit + 1);
+    let mut command = fixture.install(archive.as_str(), &"0".repeat(64), Some(&providers));
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("SHA-256 mismatch"),
+        "{}",
+        stderr(&output)
+    );
 }

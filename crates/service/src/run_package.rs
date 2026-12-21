@@ -32,7 +32,7 @@ pub(crate) fn load_identity(
 ) -> Result<Contract, ServiceError> {
     let expected = required_package_identity(package_sha256)?;
     let root = package_dir(run_dir);
-    verify(&root, expected)?;
+    verify(&root, expected, limits)?;
     load_verified(&root, contract_sha256, limits)
 }
 
@@ -59,13 +59,17 @@ fn load_verified(
     Ok(contract)
 }
 
-pub(crate) fn verify(root: &Utf8Path, expected: &str) -> Result<(), ServiceError> {
+pub(crate) fn verify(
+    root: &Utf8Path,
+    expected: &str,
+    limits: &policy::OperationalLimits,
+) -> Result<(), ServiceError> {
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ServiceError::Invalid(
             "invalid pinned generator package identity".into(),
         ));
     }
-    let actual = package_identity_sha256(root, &PackageLimits::default())?;
+    let actual = package_identity_sha256(root, &PackageLimits::from_operational(limits))?;
     if actual != expected {
         return Err(ServiceError::Invalid(
             "pinned generator package identity mismatch".into(),
@@ -81,7 +85,7 @@ pub(crate) fn copy(
     expected: &str,
     limits: &policy::OperationalLimits,
 ) -> Result<Contract, ServiceError> {
-    let target = copy_verified(source, run_dir, expected)?;
+    let target = copy_verified(source, run_dir, expected, limits)?;
     Contract::load_with_operational_limits(&target, limits).map_err(|error| {
         ServiceError::Invalid(format!(
             "generator package snapshot contract load failed: {error}"
@@ -96,7 +100,7 @@ pub(crate) fn copy_fork(
     contract_sha256: &str,
     limits: &policy::OperationalLimits,
 ) -> Result<Contract, ServiceError> {
-    let target = copy_verified(source, run_dir, expected)?;
+    let target = copy_verified(source, run_dir, expected, limits)?;
     load_verified(&target, Some(contract_sha256), limits)
 }
 
@@ -104,13 +108,14 @@ fn copy_verified(
     source: &Utf8Path,
     run_dir: &Utf8Path,
     expected: &str,
+    limits: &policy::OperationalLimits,
 ) -> Result<Utf8PathBuf, ServiceError> {
     let target = package_dir(run_dir);
     std::fs::create_dir(&target)?;
-    copy_dir_all(source, &target, &PackageLimits::default()).map_err(|error| {
+    copy_dir_all(source, &target, &PackageLimits::from_operational(limits)).map_err(|error| {
         ServiceError::Invalid(format!("generator package snapshot copy failed: {error}"))
     })?;
-    verify(&target, expected).map_err(|error| {
+    verify(&target, expected, limits).map_err(|error| {
         ServiceError::Invalid(format!(
             "generator package snapshot verification failed: {error}"
         ))

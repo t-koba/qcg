@@ -720,21 +720,15 @@ async fn run_async() -> Result<std::process::ExitCode> {
             dir,
             output,
             signing_key,
-            max_entries,
-            max_bytes,
-            max_metadata_bytes,
         } => {
             let operational_limits =
                 resolve_contract_operational_limits(providers_path.as_deref())?;
             let output = output.unwrap_or_else(|| {
                 Utf8PathBuf::from(format!("{}.pkg", dir.file_name().unwrap_or("generator")))
             });
-            let defaults = service::PackageLimits::default();
             let limits = service::PackageLimits {
-                max_entries: max_entries.or(defaults.max_entries),
-                max_bytes: max_bytes.or(defaults.max_bytes),
-                max_metadata_bytes,
                 max_archive_bytes: None,
+                ..service::PackageLimits::from_operational(&operational_limits)
             };
             package(&dir, &output, &limits, &operational_limits)?;
             println!("sha256 {}", sha256_file(&output, limits.max_archive_bytes)?);
@@ -764,10 +758,6 @@ async fn run_async() -> Result<std::process::ExitCode> {
             sha256,
             signature,
             public_key,
-            max_entries,
-            max_bytes,
-            max_archive_bytes,
-            max_metadata_bytes,
         } => {
             let runtime = service::load_llm_runtime(providers_path.as_deref())?;
             let installed = install(
@@ -781,13 +771,7 @@ async fn run_async() -> Result<std::process::ExitCode> {
                     signature: signature.as_deref(),
                     public_key: public_key.as_deref(),
                 },
-                &service::PackageLimits {
-                    max_entries: max_entries.or(service::PackageLimits::default().max_entries),
-                    max_bytes: max_bytes.or(service::PackageLimits::default().max_bytes),
-                    max_metadata_bytes,
-                    max_archive_bytes: max_archive_bytes
-                        .or(service::PackageLimits::default().max_archive_bytes),
-                },
+                &service::PackageLimits::from_operational(&runtime.operational_limits),
             )
             .await?;
             println!("installed {}", installed);

@@ -169,7 +169,7 @@ fn recover_generators_backups(
         install_commit::with_backup_maintenance_lock(generators_dir, &id, || {
             install_commit::recover_interrupted_backup(
                 &generators_dir.join(&id),
-                &service::PackageLimits::default(),
+                &service::PackageLimits::from_operational(operational_limits),
                 operational_limits,
             )
         })?;
@@ -200,14 +200,14 @@ fn reap_install_backup_siblings(
                 install_commit::verify_backup_identity(
                     &target,
                     &record.id,
-                    &service::PackageLimits::default(),
+                    &service::PackageLimits::from_operational(operational_limits),
                     operational_limits,
                 )
                 .context("recovery cleanup pending; current target is not verified")?;
                 install_commit::fsync_parent_dir(&target)?;
                 install_commit::remove_backup_record(
                     &record,
-                    &service::PackageLimits::default(),
+                    &service::PackageLimits::from_operational(operational_limits),
                     operational_limits,
                 )
             });

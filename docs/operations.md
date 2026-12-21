@@ -550,19 +550,17 @@ oversized input, artifact, or LLM context can exhaust memory or disk. Minimum se
   `openapi`, and `exec`; `max_files`, `max_bytes`, `max_depth`,
   `max_entries`, `max_selected_bytes` for `dir`, `skill`, and
   `skill_library`).
-- `qcg package`: `--max-entries` (default 1000), `--max-bytes`
-  (default 10 MiB), `--max-metadata-bytes` (explicit-only).
-  The defaults already bound untrusted trees; raise them only for
-  reviewed large generators.
-- `qcg install`: `--max-entries` (default 1000), `--max-bytes`
-  (default 10 MiB expanded), `--max-archive-bytes` (provisional default
-  16 MiB compressed), `--max-metadata-bytes` (explicit-only). The archive cap
-  bounds compressed bytes buffered for HTTP and local install archives;
-  `--max-archive-bytes` / `PACKAGE_MAX_ARCHIVE_BYTES` can raise or lower it.
-  It is an independent transport-memory policy, not a replacement for the
+- Generator packages: `[operational_limits]` in `providers.toml` is the one
+  policy source for `package_max_entries` (default 1000), `package_max_bytes`
+  (default 10 MiB expanded), `package_max_metadata_bytes` (default: no cap),
+  and `package_max_archive_bytes` (provisional default 16 MiB compressed).
+  The same policy applies to `qcg package`, install, admission, run-package
+  verification and copying, fork, and continuation. The archive cap bounds
+  compressed bytes buffered for HTTP and local install archives; it is an
+  independent transport-memory policy, not a replacement for the
   entry-flood/zip-bomb gates or an established production-size envelope.
-  For example, `qcg install pkg.pkg --max-archive-bytes 5242880` lowers only
-  the compressed cap to 5 MiB.
+  For example, `package_max_archive_bytes = 5242880` lowers only the
+  compressed cap to 5 MiB.
 
 The provisional archive default was checked against 61 locally packaged
 fixtures (1,274–3,468 bytes), a 9 MiB random-payload package (9,442,106 bytes),

@@ -52,8 +52,9 @@ impl From<PlanRefusal> for ContinuationRefusal {
 pub(crate) fn prepare_plan(
     source_dir: &Utf8Path,
     candidate: &ResetPlanCandidate,
+    operational_limits: &policy::OperationalLimits,
 ) -> Result<PreparedForkPlan, ContinuationRefusal> {
-    let limits = PackageLimits::default();
+    let limits = PackageLimits::from_operational(operational_limits);
     let max_bytes = limits.max_bytes.ok_or(ContinuationRefusal::Manifest)?;
     let max_entries = policy::retention::directory_scan_limit_from_env()
         .map_err(|_| ContinuationRefusal::Manifest)?;

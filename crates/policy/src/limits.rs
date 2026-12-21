@@ -302,6 +302,22 @@ pub struct OperationalLimits {
     /// Deployment bound for `[runtime].output_artifact_limit`.
     #[serde(default)]
     pub output_artifact_limit: Option<usize>,
+    /// Entry-count bound for one generator package. Absent keeps the shipped
+    /// package default (1000 entries).
+    #[serde(default)]
+    pub package_max_entries: Option<usize>,
+    /// Expanded-bytes bound for one generator package. Absent keeps the
+    /// shipped package default (10 MiB expanded).
+    #[serde(default)]
+    pub package_max_bytes: Option<u64>,
+    /// Metadata-bytes bound for one generator package manifest or SBOM.
+    /// Absent keeps the shipped package default (no metadata cap).
+    #[serde(default)]
+    pub package_max_metadata_bytes: Option<usize>,
+    /// Compressed install-archive transport bound. Absent keeps the shipped
+    /// package default (16 MiB archive transport).
+    #[serde(default)]
+    pub package_max_archive_bytes: Option<u64>,
 }
 
 const fn default_agent_tool_calls() -> usize {
@@ -396,6 +412,10 @@ impl Default for OperationalLimits {
             output_file_limit_bytes: None,
             output_total_limit_bytes: None,
             output_artifact_limit: None,
+            package_max_entries: None,
+            package_max_bytes: None,
+            package_max_metadata_bytes: None,
+            package_max_archive_bytes: None,
         }
     }
 }

@@ -405,6 +405,7 @@ impl LocalService {
                 crate::run_package::verify(
                     &crate::run_package::package_dir(&directory),
                     &expected,
+                    &operational_limits,
                 )?;
             } else {
                 mark_phase("fold_run_journal", journal_object.clone());

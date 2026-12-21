@@ -148,35 +148,31 @@ JSON event output go to stdout.
   `event_count` `max` when extras must fail.
   `metric_max` reads only `run_finished` metrics, so a failed run fails the
   assertion as not recorded.
-- `qcg package <dir> [-o package.pkg] [--signing-key key.pk8]
-  [--max-entries N] [--max-bytes N] [--max-metadata-bytes N]` creates a `.pkg`
-  ZIP from a directory, prints its SHA-256, and optionally writes detached
-  Ed25519 `.sig` and `.pub` files. Archives are deterministic and include an
-  SPDX 2.3 file inventory plus in-toto/SLSA provenance. Symlinks and output
-  paths inside the source tree are rejected. Entry count defaults to 1000
-  and expanded bytes to 10 MiB (`PACKAGE_MAX_ENTRIES`, `PACKAGE_MAX_BYTES`
-  override); `--max-metadata-bytes` (`PACKAGE_MAX_METADATA_BYTES`)
-  enforces an explicit max only when set.
+- `qcg package <dir> [-o package.pkg] [--signing-key key.pk8]` creates a
+  `.pkg` ZIP from a directory, prints its SHA-256, and optionally writes
+  detached Ed25519 `.sig` and `.pub` files. Archives are deterministic and
+  include an SPDX 2.3 file inventory plus in-toto/SLSA provenance. Symlinks
+  and output paths inside the source tree are rejected. Package limits come
+  from `[operational_limits]` in `providers.toml`: `package_max_entries`
+  (default 1000), `package_max_bytes` (default 10 MiB expanded), and
+  `package_max_metadata_bytes` (default: no cap).
 - `qcg install <path-or-url> [--sha256 HEX] [--signature HEX --public-key HEX]
-  [--generators-dir dir] [--yes] [--force]
-  [--max-entries N] [--max-bytes N] [--max-archive-bytes N]
-  [--max-metadata-bytes N]` verifies, stages, validates,
+  [--generators-dir dir] [--yes] [--force]` verifies, stages, validates,
   summarizes permissions, and installs a package. Remote packages must be
   pinned by SHA-256 or verified by an Ed25519 signature. A bare
   `<id>[@version-requirement]` instead installs from configured registries
-  (see below), including `[dependencies]` recursively. Entry count defaults
-  to 1000 and expanded bytes to 10 MiB (`PACKAGE_MAX_ENTRIES`,
-  `PACKAGE_MAX_BYTES` override). Compressed bytes buffered for HTTP and local
-  install archives default to **16 MiB** (16777216 bytes);
-  `--max-archive-bytes` / `PACKAGE_MAX_ARCHIVE_BYTES` can raise or lower this
-  independent transport-memory cap. Metadata stays explicit-only
-  (`--max-metadata-bytes` / `PACKAGE_MAX_METADATA_BYTES`).
-  The archive default is provisional policy, not an established production-size
-  envelope: local fixture and near-expanded-limit stress samples are not a
-  production distribution. It does not replace the expanded-size/entry gates
-  against zip bombs and entry floods. For example,
-  `qcg install pkg.pkg --max-archive-bytes 5242880` lowers the compressed cap to
-  5 MiB without changing either decompression gate.
+  (see below), including `[dependencies]` recursively. Package limits come
+  from `[operational_limits]` in `providers.toml`: `package_max_entries`
+  (default 1000), `package_max_bytes` (default 10 MiB expanded),
+  `package_max_metadata_bytes` (default: no cap), and
+  `package_max_archive_bytes` (provisional default **16 MiB**, 16777216
+  bytes, for compressed bytes buffered for HTTP and local install archives).
+  The archive default is provisional policy, not an established
+  production-size envelope: local fixture and near-expanded-limit stress
+  samples are not a production distribution. It does not replace the
+  expanded-size/entry gates against zip bombs and entry floods. For example,
+  `package_max_archive_bytes = 5242880` lowers the compressed cap to 5 MiB
+  without changing either decompression gate.
 - `qcg registry add <name> <url>`, `qcg registry remove <name>`,
   `qcg registry list`: manage registry index URLs (`file://` or `https://`)
   under `$DATA_HOME` (default `~/.data`). Everything is user-owned files; no
@@ -673,13 +669,6 @@ path is unchanged. Only offline mocks have been tested, not real accounts. See
   the OAuth callback and is the only additional accepted `Origin`/`Host`; no
   arbitrary origins are allowed. Userinfo, a path, query, fragment, whitespace,
   and non-HTTPS schemes refuse boot.
-- `PACKAGE_MAX_ENTRIES` (default `1000`), `PACKAGE_MAX_BYTES`
-  (default `10485760`): entry and expanded-byte bounds for `qcg package`
-  and `qcg install`. `PACKAGE_MAX_ARCHIVE_BYTES` (provisional default
-  `16777216`, 16 MiB): compressed HTTP/local install-archive buffer bound;
-  explicit values raise/lower it independently of expanded bytes and entries.
-  `PACKAGE_MAX_METADATA_BYTES`: explicit max for metadata bytes; unset means
-  no mechanistic metadata limit.
 - `MAX_INPUTS_FILE_BYTES`: explicit max for `qcg run --inputs-file`.
   Unset means no mechanistic limit.
 - `MAX_REQUEST_BYTES` (default `2097152`, 2 MiB): whole-request-body limit

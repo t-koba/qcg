@@ -538,7 +538,9 @@ impl LocalService {
         let mut contract = self.load_generator(&req.generator_id)?;
         let package_sha256 = crate::package::package_identity_sha256(
             &contract.root,
-            &crate::package::PackageLimits::default(),
+            &crate::package::PackageLimits::from_operational(
+                &self.inner.llm_runtime.operational_limits,
+            ),
         )
         .map_err(|_| api_internal("failed to verify generator package identity"))?;
         let generator_path = contract.root.clone();
@@ -894,7 +896,11 @@ impl LocalService {
                 limits,
                 &self.inner.llm_runtime.operational_limits,
             )?;
-            let prepared = prepare_plan(&source_dir, &candidate)?;
+            let prepared = prepare_plan(
+                &source_dir,
+                &candidate,
+                &self.inner.llm_runtime.operational_limits,
+            )?;
             let fingerprint = plan_fingerprint(&candidate)?;
             (candidate, prepared, fingerprint)
         };
