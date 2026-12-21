@@ -43,6 +43,13 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// The daemon client binary, the same field on every backend variant.
+    fn binary(&self) -> &str {
+        match &self.backend {
+            Backend::Docker { binary, .. } | Backend::Incus { binary } => binary,
+        }
+    }
+
     fn warn_teardown(
         &self,
         diagnostic_code: &'static str,
@@ -50,12 +57,11 @@ impl Session {
         error: &TeardownFailure,
         message: &'static str,
     ) {
-        let (Backend::Docker { binary, .. } | Backend::Incus { binary }) = &self.backend;
         tracing::warn!(
             diagnostic_code,
             operation,
             instance = %safe(&self.name),
-            client = %safe(binary),
+            client = %safe(self.binary()),
             stage = error.stage,
             error = %error.cause,
             "{message}"
@@ -245,12 +251,11 @@ fn remove_container_config(session: &Session, path: &std::path::Path) {
     if let Err(error) = std::fs::remove_file(path)
         && error.kind() != io::ErrorKind::NotFound
     {
-        let (Backend::Docker { binary, .. } | Backend::Incus { binary }) = &session.backend;
         tracing::warn!(
             diagnostic_code = "container_config_remove_failed",
             operation = "remove_container_config",
             instance = %safe(&session.name),
-            client = %safe(binary),
+            client = %safe(session.binary()),
             path = %safe(&path.display().to_string()),
             cause = %error,
             error_kind = ?error.kind(),
@@ -344,29 +349,27 @@ impl Drop for SessionGuard {
 /// Teardown commands are idempotent, so cleaning a never-created instance
 /// is a harmless no-op.
 struct ProvisionGuard {
-    session: Session,
-    committed: bool,
+    session: Option<Session>,
 }
 
 impl ProvisionGuard {
     fn new(session: Session) -> Self {
         Self {
-            session,
-            committed: false,
+            session: Some(session),
         }
     }
 
     /// Transfers ownership to the live session, or releases it after an
     /// awaited cleanup succeeded; either way Drop does nothing.
     fn disarm(mut self) {
-        self.committed = true;
+        self.session = None;
     }
 }
 
 impl Drop for ProvisionGuard {
     fn drop(&mut self) {
-        if !self.committed {
-            spawn_detached_cleanup(self.session.clone(), None);
+        if let Some(session) = self.session.take() {
+            spawn_detached_cleanup(session, None);
         }
     }
 }
@@ -528,12 +531,10 @@ async fn provision_incus(
 /// "already exists" about a device, pool, or foreign name proves nothing.
 fn is_instance_exists_report(stderr: &str, instance: &str) -> bool {
     let lower = stderr.to_lowercase();
-    if !lower.contains(&instance.to_lowercase()) {
-        return false;
-    }
-    ["already exists", "already in use", "exists already"]
-        .iter()
-        .any(|marker| lower.contains(marker))
+    lower.contains(&instance.to_lowercase())
+        && ["already exists", "already in use", "exists already"]
+            .iter()
+            .any(|marker| lower.contains(marker))
 }
 
 /// Awaited teardown on every exit path. Returns infrastructure failures
@@ -606,9 +607,7 @@ fn is_daemon_absent_report(stderr: &str, instance: &str) -> bool {
         ("no such container", ""),
         ("no such instance", ""),
         ("instance", "not found"),
-        ("the instance", "not found"),
         ("instance", "does not exist"),
-        ("the instance", "does not exist"),
         ("could not find container", ""),
     ];
     lower.lines().any(|line| {
@@ -711,15 +710,23 @@ pub(crate) struct AdminOutput {
 /// A daemon client command with the inherited environment reduced to PATH
 /// and HOME: clients resolve sockets and config without a home directory,
 /// but preserve HOME when set so existing client setups keep working.
-fn cli_command(bin: &str) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(bin);
-    command.env_clear().kill_on_drop(true);
+fn client_command(bin: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(bin);
+    command.env_clear();
     if let Ok(path) = std::env::var("PATH") {
         command.env("PATH", path);
     }
     if let Ok(home) = std::env::var("HOME") {
         command.env("HOME", home);
     }
+    command
+}
+
+/// The async daemon client command: [`client_command`] plus kill-on-drop so
+/// an abandoned child cannot outlive its owner.
+fn cli_command(bin: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::from(client_command(bin));
+    command.kill_on_drop(true);
     command
 }
 
@@ -879,13 +886,12 @@ struct TeardownStderr {
 
 impl TeardownStderr {
     fn push(&mut self, bytes: &[u8]) {
-        let excess = (self.tail.len() + bytes.len()).saturating_sub(TEARDOWN_STDERR_CAPACITY);
+        self.tail.extend_from_slice(bytes);
+        let excess = self.tail.len().saturating_sub(TEARDOWN_STDERR_CAPACITY);
         if excess > 0 {
             self.truncated = true;
-            self.tail.drain(..excess.min(self.tail.len()));
+            self.tail.drain(..excess);
         }
-        self.tail
-            .extend_from_slice(&bytes[bytes.len().saturating_sub(TEARDOWN_STDERR_CAPACITY)..]);
     }
 
     fn proves_absent(&self, instance: &str) -> bool {
@@ -1128,7 +1134,10 @@ fn wait_error_signature(error: &io::Error) -> WaitErrorSignature {
 /// Observed state of one `try_wait` poll, without the OS handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitSnapshot {
+    // Constructed by the classification tests; production only polls failures.
+    #[cfg_attr(not(test), allow(dead_code))]
     Reaped,
+    #[cfg_attr(not(test), allow(dead_code))]
     Pending,
     Failed {
         kind: io::ErrorKind,
@@ -1164,6 +1173,34 @@ fn decide_reap_poll(
     }
 }
 
+/// Records one `try_wait` failure: a first or changed kind/OS-code pair
+/// logs once and becomes the remembered signature, repeats stay silent.
+fn note_wait_failure(
+    error: &io::Error,
+    last_logged: &mut Option<WaitErrorSignature>,
+    pid: Option<u32>,
+    operation: &'static str,
+    message: &'static str,
+) {
+    let (kind, os_error) = wait_error_signature(error);
+    let (decision, next) = decide_reap_poll(WaitSnapshot::Failed { kind, os_error }, *last_logged);
+    if decision == ReapDecision::WaitFailedNew {
+        *last_logged = next;
+        tracing::warn!(
+            diagnostic_code = "container_child_wait_failed",
+            operation,
+            cause = "child_wait_failed",
+            object = "cli_child",
+            pid,
+            failure_kind = ?error.kind(),
+            error_kind = ?error.kind(),
+            os_error = ?error.raw_os_error(),
+            error = %local_io(error),
+            "{message}"
+        );
+    }
+}
+
 struct PendingReap {
     child: ReapChild,
     last_wait_error: Option<WaitErrorSignature>,
@@ -1193,33 +1230,16 @@ fn reap_poll(pending: &mut Vec<PendingReap>) -> usize {
     pending.retain_mut(|entry| {
         let pid = entry.child.pid();
         match entry.child.try_wait() {
-            Ok(Some(_)) => {
-                let _ = decide_reap_poll(WaitSnapshot::Reaped, entry.last_wait_error);
-                false
-            }
-            Ok(None) => {
-                let _ = decide_reap_poll(WaitSnapshot::Pending, entry.last_wait_error);
-                true
-            }
+            Ok(Some(_)) => false,
+            Ok(None) => true,
             Err(error) => {
-                let (kind, os_error) = wait_error_signature(&error);
-                let snapshot = WaitSnapshot::Failed { kind, os_error };
-                let (decision, next) = decide_reap_poll(snapshot, entry.last_wait_error);
-                if decision == ReapDecision::WaitFailedNew {
-                    entry.last_wait_error = next;
-                    tracing::warn!(
-                        diagnostic_code = "container_child_wait_failed",
-                        operation = "reap_pending_children",
-                        cause = "child_wait_failed",
-                        object = "cli_child",
-                        pid,
-                        failure_kind = ?error.kind(),
-                        error_kind = ?error.kind(),
-                        os_error = ?error.raw_os_error(),
-                        error = %local_io(&error),
-                        "CLI child wait failed; retaining for shutdown join"
-                    );
-                }
+                note_wait_failure(
+                    &error,
+                    &mut entry.last_wait_error,
+                    pid,
+                    "reap_pending_children",
+                    "CLI child wait failed; retaining for shutdown join",
+                );
                 true
             }
         }
@@ -1315,19 +1335,12 @@ fn run_sync_without_stderr(
     instance: &str,
     stage: &'static str,
 ) -> Result<(), TeardownCause> {
-    let mut command = std::process::Command::new(binary);
+    let mut command = client_command(binary);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        command.env("PATH", path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        command.env("HOME", home);
-    }
+        .stderr(std::process::Stdio::null());
     let mut child = command.spawn().map_err(TeardownCause::Spawn)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -1362,33 +1375,15 @@ fn run_sync_without_stderr(
                 let mut last_wait_error: Option<WaitErrorSignature> = None;
                 loop {
                     match child.try_wait() {
-                        Ok(Some(_)) => {
-                            let _ = decide_reap_poll(WaitSnapshot::Reaped, last_wait_error);
-                            break;
-                        }
-                        Ok(None) => {
-                            let _ = decide_reap_poll(WaitSnapshot::Pending, last_wait_error);
-                        }
-                        Err(error) => {
-                            let (kind, os_error) = wait_error_signature(&error);
-                            let snapshot = WaitSnapshot::Failed { kind, os_error };
-                            let (decision, next) = decide_reap_poll(snapshot, last_wait_error);
-                            if decision == ReapDecision::WaitFailedNew {
-                                last_wait_error = next;
-                                tracing::warn!(
-                                    diagnostic_code = "container_child_wait_failed",
-                                    operation = "run_sync_without_stderr",
-                                    cause = "child_wait_failed",
-                                    object = "cli_child",
-                                    pid = Some(child.id()),
-                                    failure_kind = ?error.kind(),
-                                    error_kind = ?error.kind(),
-                                    os_error = ?error.raw_os_error(),
-                                    error = %local_io(&error),
-                                    "sync teardown child wait failed; retaining for shutdown join"
-                                );
-                            }
-                        }
+                        Ok(Some(_)) => break,
+                        Ok(None) => {}
+                        Err(error) => note_wait_failure(
+                            &error,
+                            &mut last_wait_error,
+                            Some(child.id()),
+                            "run_sync_without_stderr",
+                            "sync teardown child wait failed; retaining for shutdown join",
+                        ),
                     }
                     if std::time::Instant::now() >= reap_deadline {
                         retain_for_reaping(ReapChild::Sync(child));
