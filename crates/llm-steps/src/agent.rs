@@ -222,7 +222,6 @@ impl StepExecutor for LlmAgentStep {
             AgentRunStart::Confirm(outcome) => return Ok(outcome),
             AgentRunStart::Run(setup) => *setup,
         };
-        let stored = checkpoint.as_ref();
         // Keep discovery sessions owned outside the body: every exit,
         // including interaction pauses and early errors, drains and settles
         // them exactly once below. Partial prepare failures clean up their
@@ -240,47 +239,16 @@ impl StepExecutor for LlmAgentStep {
         {
             return Ok(outcome);
         }
-        let tool_specs = AgentToolSpecs::new(ctx, &params.tools)?;
-        let tool_event_limit = ctx
-            .run
-            .contract
-            .manifest
-            .audit
-            .tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits);
-        let mut state = AgentLoopState::restore(stored, ctx.journal.state().removed_files);
-        // E08-1: the used-call registry persists across turns in the
-        // checkpoint. Every executed call registers its identity hash
-        // before running; a resumed re-issue with the same hash passes
-        // idempotently, while the same call id with different args fails
-        // closed in the turn loop below.
-        // Skills activated in this agent run. The set lives for the whole
-        // node execution (not the checkpoint) so a repeated activation in a
-        // later turn skips re-injecting identical instructions.
-        // Tracks attempt outputs; RunState carries removals across retries.
-        // Unreported writes cannot be restored from pins.
-        // A stored side effect resumes without an LLM round-trip so the
-        // exact operation is re-guarded: an approved call executes, an
-        // interrupted call is settled by its durable record (E07).
-        // E07f: rejected stays rejected (no resume); undecided does not
-        // resume here (the entry checkpoint above re-emits it).
-        // F02: the journaled pending call is redacted; the exact payload
-        // is restored from the run-private sidecar when it verifies
-        // against the stored confirmation digest. Unverifiable payloads
-        // stay redacted and fail closed downstream.
-        let resumed_pending = resumed_pending_call(ctx, node, &params.tools, checkpoint.as_ref());
-        verify_suspended_builtin(node, checkpoint.as_ref())?;
-        // Answered MCP call resumes without an LLM round-trip so the exact
-        // suspended call (same call id) continues its journaled
-        // continuation instead of regenerating a fresh remote call (A07).
-        // Without an answer the model flow stays in charge.
-        let resumed_mcp = resumed_mcp_call(checkpoint.as_ref(), &ctx.run.answers);
-        verify_resumed_mcp(ctx, node, &mcp_tools, resumed_mcp.as_ref())?;
-        let resumed_user = resumed_builtin_call(checkpoint.as_ref());
-        let mut last_validation_error = None;
-        let services = AgentToolServices {
-            runtime: &self.runtime,
-            guardrails: &params.guardrails,
-        };
+        let AgentLoopSetup {
+            tool_specs,
+            tool_event_limit,
+            mut state,
+            resumed_pending,
+            resumed_mcp,
+            resumed_user,
+            mut last_validation_error,
+            services,
+        } = open_agent_loop(ctx, node, &self.runtime, &params, &mcp_tools, checkpoint.as_ref())?;
         for turn in first_turn..max_turns {
             let turn_start = start_agent_turn(
                 ctx,
@@ -436,6 +404,84 @@ impl StepExecutor for LlmAgentStep {
             (Ok(_), Some(error)) | (Err(error), _) => Err(error),
         }
     }
+}
+
+/// The working state of the turn loop: the tool catalog and event limit, the
+/// loop state restored from the checkpoint, the suspended calls a first turn
+/// may resume, the last validation error, and the tool services.
+struct AgentLoopSetup<'a> {
+    tool_specs: AgentToolSpecs<'a>,
+    tool_event_limit: usize,
+    state: AgentLoopState,
+    resumed_pending: Option<ChatToolCall>,
+    resumed_mcp: Option<McpSuspendedCall>,
+    resumed_user: Option<McpSuspendedCall>,
+    last_validation_error: Option<String>,
+    services: AgentToolServices<'a>,
+}
+
+/// Opens the turn loop: builds the tool catalog, restores the loop state from
+/// the checkpoint, selects and verifies the suspended calls a first turn may
+/// resume, and prepares the tool services.
+fn open_agent_loop<'a>(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    runtime: &'a LlmRuntime,
+    params: &'a LlmParams,
+    mcp_tools: &McpAgentTools,
+    checkpoint: Option<&AgentCheckpoint>,
+) -> Result<AgentLoopSetup<'a>, StepError> {
+    let tool_specs = AgentToolSpecs::new(ctx, &params.tools)?;
+    let tool_event_limit = ctx
+        .run
+        .contract
+        .manifest
+        .audit
+        .tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits);
+    let state = AgentLoopState::restore(checkpoint, ctx.journal.state().removed_files);
+    // E08-1: the used-call registry persists across turns in the
+    // checkpoint. Every executed call registers its identity hash
+    // before running; a resumed re-issue with the same hash passes
+    // idempotently, while the same call id with different args fails
+    // closed in the turn loop below.
+    // Skills activated in this agent run. The set lives for the whole
+    // node execution (not the checkpoint) so a repeated activation in a
+    // later turn skips re-injecting identical instructions.
+    // Tracks attempt outputs; RunState carries removals across retries.
+    // Unreported writes cannot be restored from pins.
+    // A stored side effect resumes without an LLM round-trip so the
+    // exact operation is re-guarded: an approved call executes, an
+    // interrupted call is settled by its durable record (E07).
+    // E07f: rejected stays rejected (no resume); undecided does not
+    // resume here (the entry checkpoint above re-emits it).
+    // F02: the journaled pending call is redacted; the exact payload
+    // is restored from the run-private sidecar when it verifies
+    // against the stored confirmation digest. Unverifiable payloads
+    // stay redacted and fail closed downstream.
+    let resumed_pending = resumed_pending_call(ctx, node, &params.tools, checkpoint);
+    verify_suspended_builtin(node, checkpoint)?;
+    // Answered MCP call resumes without an LLM round-trip so the exact
+    // suspended call (same call id) continues its journaled
+    // continuation instead of regenerating a fresh remote call (A07).
+    // Without an answer the model flow stays in charge.
+    let resumed_mcp = resumed_mcp_call(checkpoint, &ctx.run.answers);
+    verify_resumed_mcp(ctx, node, mcp_tools, resumed_mcp.as_ref())?;
+    let resumed_user = resumed_builtin_call(checkpoint);
+    let last_validation_error = None;
+    let services = AgentToolServices {
+        runtime,
+        guardrails: &params.guardrails,
+    };
+    Ok(AgentLoopSetup {
+        tool_specs,
+        tool_event_limit,
+        state,
+        resumed_pending,
+        resumed_mcp,
+        resumed_user,
+        last_validation_error,
+        services,
+    })
 }
 
 /// The agent run opened before its first turn: the rendered prompt and its
