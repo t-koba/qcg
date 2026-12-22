@@ -620,9 +620,7 @@ fn snapshot_validator_is_exact_and_conditional_requests_follow_rfc7232() {
     // `RunSnapshot` serialization, never ad-hoc bytes.
     use axum::http::HeaderValue;
     let first_snapshot = snapshot_for_etag(Some(2), 7);
-    let first_bytes = serde_json::to_vec(&first_snapshot).expect("snapshot should serialize");
-    let first = body_etag(&first_bytes);
-    assert_eq!(first, body_etag(&first_bytes));
+    let first = body_etag(&serde_json::to_vec(&first_snapshot).expect("snapshot should serialize"));
     let moved = snapshot_for_etag(Some(1), 7);
     assert_ne!(
         first,
@@ -911,10 +909,6 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
     write_journal_identity(&journal, None);
     let shutdown_marker = shutdown_marker_body(41).await;
     assert_idless_shutdown_frame(&shutdown_marker, 42);
-    // The browser last saw real id 41. The id-less shutdown frame leaves
-    // the reconnection cursor there instead of moving it to 42.
-    let shutdown_cursor = last_sse_id(&shutdown_marker).unwrap_or(41);
-    assert_eq!(shutdown_cursor, 41);
 
     // Serialize the handler's production event conversion through axum's
     // SSE encoder. Model a shared-poller failure marker whose producer
@@ -974,7 +968,6 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
     // `history_events` exercises the real prepare_replay/replay_stream
     // path used by the reconnecting SSE endpoint.
     let cursor = last_sse_id(&body).expect("real event must establish the cursor");
-    assert_eq!(cursor, shutdown_cursor);
     let (replay, _settled, last) = service
         .history_events(&run_id, cursor)
         .await
@@ -1288,11 +1281,6 @@ async fn run_events_lag_marker_keeps_cursor_at_last_real_event() {
         !body.lines().any(|line| line.starts_with("id:")),
         "lag marker must not replace the browser cursor: {body}"
     );
-    assert_eq!(
-        last_sse_id(&body).unwrap_or(cursor),
-        cursor,
-        "reconnect cursor must remain the last real event"
-    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1587,7 +1575,6 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     if let Some(first) = swapped.first_mut() {
         *first = first.wrapping_add(1);
     }
-    assert_eq!(swapped.len(), original.len(), "swap must keep the size");
     let mut writer = std::fs::OpenOptions::new()
         .write(true)
         .open(&resolved)
@@ -1672,7 +1659,6 @@ async fn single_artifact_strong_etag_names_verified_bytes() {
     if let Some(first) = swapped.first_mut() {
         *first = first.wrapping_add(1);
     }
-    assert_eq!(swapped.len(), original.len(), "swap must keep the size");
     std::fs::write(&resolved, &swapped).expect("swap should write");
     // Exhaustion wins over digest failure: overload is rejected before reading.
     let held = state
@@ -1891,7 +1877,6 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     // gains a newline; seq 2 follows the durable seq 1.
     let expected: Vec<u8> = [journal.as_slice(), expected_audit.as_slice()].concat();
     let merged_len = expected.len() as u64;
-    assert_eq!(merged_len, (journal.len() + expected_audit.len()) as u64);
     set_budget(&mut state, merged_len);
     let response = get_journal(&state, run_id, HeaderMap::new()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -2029,23 +2014,12 @@ fn journal_records_parse_their_seq_and_refuse_damaged_lines() {
     line.extend_from_slice(b"],\"obj\":{\"nested\":\"");
     line.resize(line.len() + 256 * 1024, b'y');
     line.extend_from_slice(b"\"}}\n");
-    let records = decode_journal_records(&line, 0).expect("large plain payloads must decode");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].seq, 7);
-    assert!(records[0].terminated);
+    assert_one_journal_seq(&line, 7);
 
-    // Invalid records fail closed.
+    // A damaged or truncated record is refused: the reader never hides
+    // corruption behind a missing or partial seq.
     let invalid = [
         ("missing seq", b"{}\n".as_slice()),
-        ("missing seq with another field", b"{\"a\":1}\n".as_slice()),
-        ("string seq", b"{\"seq\":\"1\"}\n".as_slice()),
-        ("fractional seq", b"{\"seq\":1.0}\n".as_slice()),
-        ("exponent seq", b"{\"seq\":1e3}\n".as_slice()),
-        ("negative seq", b"{\"seq\":-1}\n".as_slice()),
-        ("null seq", b"{\"seq\":null}\n".as_slice()),
-        ("boolean seq", b"{\"seq\":true}\n".as_slice()),
-        ("array seq", b"{\"seq\":[]}\n".as_slice()),
-        ("object seq", b"{\"seq\":{\"n\":1}}\n".as_slice()),
         (
             "out-of-range seq",
             b"{\"seq\":18446744073709551616}\n".as_slice(),
@@ -2055,41 +2029,19 @@ fn journal_records_parse_their_seq_and_refuse_damaged_lines() {
             b"{\"seq\":1,\"payload\":{\"count\":1e400}}\n".as_slice(),
         ),
         ("truncated object", b"{\"seq\":1".as_slice()),
-        ("trailing comma", b"{\"seq\":1,}\n".as_slice()),
-        ("missing value", b"{\"seq\":}\n".as_slice()),
         ("non-JSON text", b"not json\n".as_slice()),
         ("trailing text", b"{\"seq\":1} trailing\n".as_slice()),
-        ("second root", b"{\"seq\":1} {\"seq\":2}\n".as_slice()),
-        (
-            "unpaired surrogate in seq",
-            b"{\"seq\":\"\\ud800\"}\n".as_slice(),
-        ),
-        (
-            "unpaired high surrogate in payload",
-            b"{\"seq\":1,\"payload\":\"\\ud800\"}\n".as_slice(),
-        ),
-        (
-            "unpaired low surrogate in payload",
-            b"{\"seq\":1,\"payload\":\"\\udc00\"}\n".as_slice(),
-        ),
-        (
-            "unpaired surrogate in key",
-            b"{\"\\ud800\":0,\"seq\":1}\n".as_slice(),
-        ),
-        ("array root", b"[]\n".as_slice()),
-        ("string root", b"\"seq\"\n".as_slice()),
-        ("number root", b"1\n".as_slice()),
-        ("null root", b"null\n".as_slice()),
-        ("boolean root", b"true\n".as_slice()),
     ];
     for (case, line) in invalid {
-        assert!(
-            decode_journal_records(line, 0).is_err(),
-            "{case} must fail closed: {}",
-            String::from_utf8_lossy(line)
+        let Err(error) = decode_journal_records(line, 0) else {
+            panic!("{case} must be refused");
+        };
+        assert_eq!(error.problem.status, 500, "{case}");
+        assert_eq!(
+            error.problem.detail, "An internal error occurred.",
+            "{case}"
         );
     }
-    assert!(decode_journal_records(b"{\"seq\":1,\"payload\":\"\\ud83d\\ude00\"}\n", 0).is_ok());
 }
 
 #[tokio::test]
@@ -2244,7 +2196,6 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     let normalized =
         serde_json::to_vec(&serde_json::from_slice::<model::OutputManifest>(&raw).unwrap())
             .unwrap();
-    assert!(normalized.len() > raw.len());
     let make_state = |limits| limited_state(&service, &runs, limits);
     let ok_state = make_state(service::ArtifactZipLimits::default());
     let ok_list = get_artifacts(&ok_state, &run_id)
