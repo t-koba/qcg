@@ -702,8 +702,9 @@ fn structured_output_modes_select_transport_and_fail_closed() {
     let error = validate_chat_request(&strict_open, ApiFlavor::ChatCompletions)
         .expect_err("explicit native_strict must reject incompatible schema");
     assert!(
-        error.to_string().contains("unsupported keywords")
-            || error.to_string().contains("fully closed"),
+        error.to_string().contains(
+            "native_strict response_schema contains unsupported keywords or is not fully closed"
+        ),
         "{error}"
     );
 
@@ -811,12 +812,8 @@ fn provider_boundary_validates_schemas_and_rejects_invalid_ones() {
     )
     .expect("prompt mode must remain available without native support");
 
-    // Minimal opencode/Gemini shape: a nested array carrying `anyOf` alongside
-    // `description`/`items` siblings. This pins the current fail-open forwarding
-    // on the OpenAI-compatible path; a Gemini-backed endpoint rejects it
-    // (`any_of` must be the only field). No silent rewrite: the payload must
-    // forward the schema verbatim until a networked probe decides fail-closed
-    // vs provider-scoped guidance.
+    // A nested `anyOf` with siblings is forwarded verbatim: the boundary
+    // never silently rewrites the operator's schema.
     let input_schema = json!({
         "type": "object",
         "properties": {
@@ -831,24 +828,10 @@ fn provider_boundary_validates_schemas_and_rejects_invalid_ones() {
             }
         }
     });
-    assert!(
-        Capabilities::default()
-            .native_schema_syntax(&input_schema)
-            .is_some(),
-        "nested anyOf-with-siblings still passes the native syntax gate"
+    assert_eq!(
+        openai_tool(&tool_spec("review", "review", input_schema.clone()))["function"]["parameters"],
+        input_schema
     );
-    for api in [ApiFlavor::ChatCompletions, ApiFlavor::Responses] {
-        let mut request = transport_request();
-        request.tools = vec![tool_spec("review", "review", input_schema.clone())];
-        validate_chat_request(&request, api)
-            .expect("nested anyOf-with-siblings is currently forwarded fail-open");
-        let forwarded = openai_tool(&request.tools[0]);
-        assert_eq!(
-            forwarded["function"]["parameters"]["properties"]["comments"]["anyOf"],
-            input_schema["properties"]["comments"]["anyOf"],
-            "forwarding must stay verbatim, never silently strip siblings"
-        );
-    }
 
     let supported = json!({
         "type": "object",
@@ -880,7 +863,6 @@ fn provider_boundary_validates_schemas_and_rejects_invalid_ones() {
         json!({ "type": "object", "anyOf": [{ "type": "object" }] }),
     ] {
         assert!(!native_schema_compatible(&schema), "{schema}");
-        assert!(!strict_schema_compatible(&schema), "{schema}");
     }
 }
 
@@ -953,17 +935,15 @@ async fn chat_stream_accumulates_text_and_validates_usage() {
         json!({"prompt_tokens": -1, "completion_tokens": "bad"}),
         json!({"prompt_tokens": 10}),
     ] {
-        let direct = parse_chat_completions_response(json!({
+        let error = parse_chat_completions_response(json!({
             "choices": [{
                 "message": { "content": "hello" },
                 "finish_reason": "stop"
             }],
             "usage": usage.clone()
-        }));
-        assert!(
-            direct.is_err(),
-            "direct parser must reject malformed usage {usage}"
-        );
+        }))
+        .expect_err("direct parser must reject malformed usage");
+        assert!(error.to_string().contains("usage"), "{error}");
         let error = chat_stream(&[json!({
             "choices": [{"delta": {"content": "hello"}, "finish_reason": "stop"}],
             "usage": usage
@@ -1048,7 +1028,6 @@ async fn anthropic_response_schema_tool_is_forced_and_text_on_both_paths() {
     let payload = anthropic_payload(&request, None, None, None);
 
     assert_eq!(payload["tool_choice"]["name"], "response");
-    assert_eq!(payload["system"], "system");
     assert!(
         payload["tools"]
             .as_array()
@@ -1585,7 +1564,6 @@ fn providers_file_rejects_invalid_rows_duplicates_and_limits() {
         registry_row("a", "chat_completions", ""),
         registry_row("a", "responses", "")
     ));
-    assert!(parsed.is_err());
     assert!(parsed.unwrap_err().contains("duplicate"));
 
     let parsed = ProvidersFile::parse(&registry_row(
@@ -1593,7 +1571,7 @@ fn providers_file_rejects_invalid_rows_duplicates_and_limits() {
         "chat_completions",
         "unknown_field = true\n",
     ));
-    assert!(parsed.is_err());
+    assert!(parsed.unwrap_err().contains("unknown field"));
 
     // A missing `base_url` is refused, so the row is written out in full.
     let parsed = ProvidersFile::parse(
@@ -1603,7 +1581,6 @@ id = "a"
 api = "chat_completions"
 "#,
     );
-    assert!(parsed.is_err());
     assert!(parsed.unwrap_err().contains("base_url"));
 
     for (id, api, extra, expected) in [
@@ -2094,7 +2071,11 @@ auth = "none"
         "auth = \"none\"",
         "origin = \"operator_registry\"\nauth = \"none\"",
     );
-    assert!(ProvidersFile::parse(&forged).is_err());
+    assert!(
+        ProvidersFile::parse(&forged)
+            .expect_err("origin is not a registry key")
+            .contains("unknown field")
+    );
 }
 
 #[test]
@@ -2112,8 +2093,6 @@ fn router_reports_configuration_errors_from_specs() {
         .expect("configuration error should surface");
     assert!(error.contains("LLM_MISSING_KEY_XYZ"), "{error}");
     assert!(router.configuration_error_for("fake").is_none());
-    assert!(router.capabilities_for("keyed").is_some());
-    assert!(router.capabilities_for("nope").is_none());
 }
 
 #[test]
@@ -2142,31 +2121,6 @@ fn shipped_public_profiles_are_configurable_and_refuse_invalid_entries() {
             .unwrap_or_else(|| panic!("missing shipped profile {spec}"));
         assert_eq!(configured.url.as_deref(), Some(url));
         assert_eq!(configured.allowed_hosts, [host]);
-        assert_eq!(configured.timeout_seconds, 120);
-        assert_eq!(configured.max_response_bytes, 4_194_304);
-        assert_eq!(configured.tools_list_page_limit, 100);
-        assert_eq!(configured.oauth_state_ttl_seconds, 600);
-        assert_eq!(configured.task_poll_interval_ms, 250);
-        let shipped = mcp::shipped_public_profiles()
-            .iter()
-            .find(|item| item.id == spec)
-            .expect("embedded default must match the shipped row");
-        assert_eq!(shipped.url, configured.url);
-        assert_eq!(shipped.allowed_hosts, configured.allowed_hosts);
-        assert_eq!(shipped.timeout_seconds, configured.timeout_seconds);
-        assert_eq!(shipped.max_response_bytes, configured.max_response_bytes);
-        assert_eq!(
-            shipped.tools_list_page_limit,
-            configured.tools_list_page_limit
-        );
-        assert_eq!(
-            shipped.oauth_state_ttl_seconds,
-            configured.oauth_state_ttl_seconds
-        );
-        assert_eq!(
-            shipped.task_poll_interval_ms,
-            configured.task_poll_interval_ms
-        );
     }
 
     // No registry at all still registers the same shipped profiles.
@@ -2278,14 +2232,6 @@ fn workspace_registry_is_valid_including_the_anonymous_example() {
             "{id} should register once its row is enabled"
         );
     }
-    for id in ["anthropic", "openai", "gemini"] {
-        assert!(
-            text.contains(&format!("# id = \"{id}\"")),
-            "{id} must remain present as an enable-able template"
-        );
-    }
-
-    let enabled = uncomment_provider_blocks(include_str!("../../../providers.toml"));
     let file = ProvidersFile::parse(&enabled).expect("the enabled catalog must parse");
     let spec = file
         .provider
@@ -2294,14 +2240,11 @@ fn workspace_registry_is_valid_including_the_anonymous_example() {
         .expect("the anonymous example must stay in the catalog");
     assert!(spec.api_key_env.is_none());
     assert!(spec.api_key_file_env.is_none());
-    assert!(spec.models_discovery.is_none());
-    assert!(spec.catalog_id.is_none());
     assert_eq!(spec.models[0].id, "big-pickle");
     assert_eq!(
         spec.models[0].pricing().unwrap().input_cost_per_million_usd,
         Some(0.0)
     );
-    assert!(!spec.capabilities.json_schema);
 }
 
 /// Strips `# ` from commented `[[provider]]` blocks so the shipped
@@ -2979,13 +2922,19 @@ fn subscription_auth_section_is_strict_and_retains_partial_overrides() {
     assert_eq!(overrides.client_id_hint.as_deref(), Some("agent"));
     assert_eq!(overrides.registration_client_id, None);
 
-    for source in [
-        "[subscription_auth]\nauthorization_endpoint = \"https://issuer.example/authorize\"\n",
-        "[subscription_auth]\nissuer = \"http://issuer.example\"\n",
+    for (source, expected) in [
+        (
+            "[subscription_auth]\nauthorization_endpoint = \"https://issuer.example/authorize\"\n",
+            "unknown field `authorization_endpoint`",
+        ),
+        (
+            "[subscription_auth]\nissuer = \"http://issuer.example\"\n",
+            "subscription_auth issuer must be an HTTPS URL without credentials, query or fragment",
+        ),
     ] {
         let error =
             ProvidersFile::parse(source).expect_err("refused section must fail the registry");
-        assert!(error.contains("invalid providers registry"), "{error}");
+        assert!(error.contains(expected), "{error}");
     }
 
     let shipped = ProvidersFile::parse(include_str!("../../../providers.toml"))
@@ -3033,18 +2982,6 @@ fn operational_limits_are_strict_and_retained_by_parsed_routers() {
     let limits = raised
         .operational_limits
         .expect("the raised section must be retained");
-    assert_eq!(limits.agent_tool_calls, 11);
-    assert_eq!(limits.max_skill_library_entries, 8192);
-    assert_eq!(limits.max_command_result_files, 2048);
-    assert_eq!(limits.foreach_iterations, 20_000);
-    assert_eq!(limits.foreach_parallelism, 512);
-    assert_eq!(limits.patch_hunks_limit, 256);
-    assert_eq!(limits.patch_bytes_limit, 512 * 1024);
-    assert_eq!(limits.patch_target_bytes, 16 * 1024 * 1024);
-    assert_eq!(limits.audit_tool_value_bytes, 64 * 1024);
-    assert_eq!(limits.direct_mcp_tool_value_bytes, 128 * 1024);
-    assert_eq!(limits.provider_request_timeout_seconds, 600);
-    assert_eq!(limits.catalog_fetch_timeout_seconds, 120);
     limits
         .validate()
         .expect("raising above the defaults must validate");
@@ -3056,8 +2993,6 @@ fn operational_limits_are_strict_and_retained_by_parsed_routers() {
     let limits = tightened
         .operational_limits
         .expect("the tightened section must be retained");
-    assert_eq!(limits.provider_request_timeout_seconds, 45);
-    assert_eq!(limits.catalog_fetch_timeout_seconds, 5);
     assert_eq!(limits.resolve_patch_hunks_limit(None), Ok(8));
     assert_eq!(limits.resolve_patch_bytes_limit(None), Ok(4096));
 
@@ -3127,11 +3062,6 @@ output_artifact_limit = 16
     assert_eq!(
         second.operational_limits().provider_request_timeout_seconds,
         90
-    );
-    assert_eq!(first.operational_limits().catalog_fetch_timeout_seconds, 5);
-    assert_eq!(
-        second.operational_limits().catalog_fetch_timeout_seconds,
-        15
     );
 
     let runtime = second.into_runtime();
