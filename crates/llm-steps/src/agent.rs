@@ -31,7 +31,7 @@ use crate::mcp_tools::{AgentToolOutcome, McpAgentTools, McpToolOffer};
 use crate::out_of_contract::{OutOfContractDecision, enforce_out_of_contract_policy};
 use crate::output::write_output_file;
 use crate::prompting::{
-    append_agent_validation_retry, load_schema, parse_agent_final, render_prompt,
+    PendingSkillRead, append_agent_validation_retry, load_schema, parse_agent_final, render_prompt,
     validate_agent_stop,
 };
 use crate::request::{
@@ -242,27 +242,8 @@ impl StepExecutor for LlmAgentStep {
         // success is reused, a clean failure retries, and only a true
         // indeterminate result follows the node's policy (E07).
         let stored = checkpoint.as_ref();
-        let (first_turn, resumed_messages) = stored.map_or((0, None), |checkpoint| {
-            (checkpoint.next_turn, Some(checkpoint.messages.clone()))
-        });
-        let mut messages = match resumed_messages {
-            Some(messages) => {
-                // A resumed transcript already described its prompt reads on
-                // the original attempt; re-rendered pending reads must not
-                // be re-emitted.
-                pending_opt.take();
-                messages
-            }
-            None => {
-                let message = build_user_message(ctx, node, prompt_text.clone())?;
-                // Building the initial user message validates media. A
-                // media failure returns here before any `skill_read` is
-                // journaled; the pending reads stay dropped with the
-                // refused request.
-                vec![message]
-            }
-        };
-        restore_anthropic_transcript(ctx, &mut messages)?;
+        let (first_turn, mut messages) =
+            resumed_transcript(ctx, node, &prompt_text, &mut pending_opt, stored)?;
         let mut mcp_tools = McpAgentTools::prepare(ctx, node, &self.runtime, &params.tools).await?;
         // Keep discovery sessions owned outside the body: every exit,
         // including interaction pauses and early errors, drains and settles
@@ -1408,6 +1389,40 @@ fn pending_confirmation(
         }),
         None => Ok(Some(confirm.clone())),
     }
+}
+
+/// The turn to start from and the transcript to resume. A stored checkpoint
+/// keeps its turn index and messages; otherwise the rendered prompt becomes
+/// the first user message.
+fn resumed_transcript(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    prompt_text: &str,
+    pending: &mut Option<Vec<PendingSkillRead>>,
+    checkpoint: Option<&AgentCheckpoint>,
+) -> Result<(usize, Vec<ChatMessage>), StepError> {
+    let (first_turn, resumed_messages) = checkpoint.map_or((0, None), |checkpoint| {
+        (checkpoint.next_turn, Some(checkpoint.messages.clone()))
+    });
+    let mut messages = match resumed_messages {
+        Some(messages) => {
+            // A resumed transcript already described its prompt reads on
+            // the original attempt; re-rendered pending reads must not
+            // be re-emitted.
+            pending.take();
+            messages
+        }
+        None => {
+            let message = build_user_message(ctx, node, prompt_text.to_owned())?;
+            // Building the initial user message validates media. A
+            // media failure returns here before any `skill_read` is
+            // journaled; the pending reads stay dropped with the
+            // refused request.
+            vec![message]
+        }
+    };
+    restore_anthropic_transcript(ctx, &mut messages)?;
+    Ok((first_turn, messages))
 }
 
 /// Pending-call fields of an agent checkpoint: everything that identifies
