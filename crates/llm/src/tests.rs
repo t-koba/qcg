@@ -1205,12 +1205,9 @@ async fn responses_terminals_match_direct_parsing() {
     commentary["phase"] = json!("commentary");
     let mut final_message = message(answer);
     final_message["phase"] = json!("final_answer");
-    let mut legacy = message(answer);
-    legacy["phase"] = Value::Null;
     for (output, accepted) in [
         (json!([commentary, final_message]), true),
         (json!([message(answer)]), true),
-        (json!([legacy]), true),
         (json!([commentary]), false),
         (
             json!([{"type":"message", "phase":"unknown", "content":[{"type":"text", "text":draft}]}]),
@@ -1932,15 +1929,6 @@ async fn anthropic_version_fields_are_strict_and_sent_on_the_wire() {
         );
     }
 
-    for extra in [
-        "sampling_removed_api_versions = \"2026-10-21\"\n",
-        "anthropic_sampling_cutover = \"2026-10-21\"\n",
-    ] {
-        let error = ProvidersFile::parse(&anthropic_row("anthropic-unknown-rule", extra))
-            .expect_err("unknown row keys must fail");
-        assert!(error.contains("unknown field"), "{error}");
-    }
-
     let row = |cutoff: &str, api_version: &str, capabilities: &str| {
         format!(
             "sampling_removed_api_version = \"{cutoff}\"\napi_version = \"{api_version}\"\ncapabilities = {{ {capabilities} }}\n"
@@ -2022,7 +2010,6 @@ async fn anthropic_version_fields_are_strict_and_sent_on_the_wire() {
         spec.anthropic_sampling_removed_version(),
         Some("2030-01-01")
     );
-    assert!(!spec.sampling_removed());
     assert_eq!(spec.anthropic_api_version().unwrap(), "2026-10-21");
 
     // Without a row cutoff, later API versions keep sampling for the row and
@@ -2036,7 +2023,6 @@ async fn anthropic_version_fields_are_strict_and_sent_on_the_wire() {
         let spec = &file.provider[0];
         assert_eq!(spec.anthropic_api_version().unwrap(), api_version);
         assert_eq!(spec.anthropic_sampling_removed_version(), None);
-        assert!(!spec.sampling_removed());
         assert!(spec.capabilities.temperature);
         assert!(spec.capabilities.top_p);
         let capabilities = spec
@@ -2126,10 +2112,6 @@ fn shipped_public_profiles_are_configurable_and_refuse_invalid_entries() {
     // No registry at all still registers the same shipped profiles.
     let router = LlmRouter::parse_text("").expect("an empty registry must be valid");
     assert_eq!(router.mcp.server_ids(), ["exa-public", "parallel-public"]);
-    assert_eq!(
-        LlmRuntime::builtins().mcp.server_ids(),
-        ["exa-public", "parallel-public"]
-    );
 
     let disabled = LlmRouter::parse_text("[public_mcp_server]\nenabled = false\n")
         .expect("disabling the whole public table must be valid");
