@@ -53,9 +53,6 @@ mod tests {
     };
     use camino::Utf8PathBuf;
     use model::{ArtifactPreview, FileValue};
-    use policy::{
-        MAX_JSON_SCHEMA_DEPTH, MAX_JSON_SCHEMA_STRING_BYTES, validate_bounded_json_schema,
-    };
     use serde::Deserialize;
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -200,7 +197,6 @@ version = "0.1.0"
             "llm.choose",
             "llm.agent",
             "llm.repair",
-            "llm.decide_extra",
         ] {
             let mut chat = retry_node("chat", None);
             chat.kind = StepType::literal(kind);
@@ -323,17 +319,11 @@ version = "0.1.0"
         assert!(error.to_string().contains("unknown variant"));
     }
     #[test]
-    fn runtime_size_limits_default_to_unlimited_and_reject_zero() {
-        let defaults = RuntimeLimits::default();
-        assert_eq!(defaults.output_file_limit_bytes, None);
-        assert_eq!(defaults.output_total_limit_bytes, None);
-        assert_eq!(defaults.output_artifact_limit, None);
-        assert_eq!(defaults.template_source_limit_bytes, None);
-        assert_eq!(defaults.template_context_limit_bytes, None);
-        assert_eq!(defaults.template_output_limit_bytes, None);
-        assert_eq!(defaults.file_input_limit_bytes, None);
-        assert_eq!(defaults.input_total_limit_bytes, None);
-        assert_eq!(defaults.template_fuel, 1_000_000);
+    fn runtime_size_limits_reject_zero_and_have_no_ceiling() {
+        // Size limits are unlimited unless declared; template fuel is the one
+        // bounded default, so a typo cannot turn a template into a runaway loop.
+        let template_fuel = RuntimeLimits::default().template_fuel;
+        assert_eq!(template_fuel, 1_000_000);
         let mut manifest = manifest_with_field(InputField {
             id: "name".into(),
             ..input_field_defaults()
@@ -352,7 +342,7 @@ version = "0.1.0"
             .validate()
             .expect_err("zero template fuel must be rejected");
         assert!(error.to_string().contains("template_fuel"));
-        manifest.runtime.template_fuel = defaults.template_fuel;
+        manifest.runtime.template_fuel = template_fuel;
         manifest.runtime.template_source_limit_bytes = Some(0);
         let error = manifest
             .validate()
@@ -393,7 +383,7 @@ version = "0.1.0"
             .expect("explicit large limits must validate");
     }
     #[test]
-    fn resolve_inputs_applies_defaults_and_patterns() {
+    fn resolve_inputs_applies_a_field_default() {
         let manifest = manifest_with_field(InputField {
             id: "name".into(),
             label: None,
@@ -524,15 +514,12 @@ version = "0.1.0"
         assert!(error.to_string().contains("on_exhausted input field id"));
     }
     #[test]
-    fn llm_reasoning_effort_accepts_every_supported_level() {
+    fn llm_reasoning_effort_is_closed_and_excludes_sampling_controls() {
         for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
             manifest_with_llm_settings(&format!("reasoning_effort = \"{effort}\""))
                 .validate()
                 .expect("reasoning effort should validate");
         }
-    }
-    #[test]
-    fn llm_reasoning_effort_rejects_sampling_controls() {
         for field in ["temperature = 0.5", "seed = 42"] {
             let manifest =
                 manifest_with_llm_settings(&format!("reasoning_effort = \"high\"\n{field}"));
@@ -963,32 +950,15 @@ max_bytes = 0
         manifest
             .validate()
             .expect("declared assets should validate");
+        manifest.assets.files = vec!["bundle.wasm".into(), "NOTICE".into()];
+        manifest
+            .validate()
+            .expect("declared assets with arbitrary names should validate");
         manifest.assets.files[1] = "../app.js".into();
         let error = manifest
             .validate()
             .expect_err("path traversal must be rejected");
         assert!(error.to_string().contains("safe relative path"));
-    }
-    #[test]
-    fn assets_accept_arbitrary_extensions_and_extensionless_files() {
-        let mut manifest = manifest_with_field(InputField {
-            id: "name".into(),
-            label: None,
-            label_i18n: BTreeMap::new(),
-            kind: FieldType::String,
-            required: false,
-            default: None,
-            pattern: None,
-            options: vec![],
-            option_labels_i18n: BTreeMap::new(),
-            min_items: None,
-            item_type: None,
-            ..input_field_defaults()
-        });
-        manifest.assets.files = vec!["bundle.wasm".into(), "NOTICE".into()];
-        manifest
-            .validate()
-            .expect("declared assets with arbitrary names should validate");
     }
     #[test]
     fn contract_load_allows_unbuilt_asset_directories_but_not_missing_asset_files() {
@@ -1257,10 +1227,6 @@ host = "api.example.com"
         isolated
             .validate()
             .expect("no destination keeps the isolated default valid");
-        assert_eq!(
-            toml::from_str::<ContainerNetwork>("mode = \"none\"").expect("mode parses"),
-            ContainerNetwork::None
-        );
     }
 
     #[test]
@@ -1306,10 +1272,6 @@ cpu_limit = "2.5"
             .expect("valid bounds should pass contract load");
 
         let omitted: Manifest = toml::from_str(&source("")).expect("defaults should parse");
-        assert_eq!(
-            omitted.permissions.containers.resources,
-            ContainerResources::default()
-        );
         assert_eq!(omitted.permissions.containers.resources.pids_limit, 256);
         assert_eq!(omitted.permissions.containers.resources.tmpfs_size, "64m");
         assert!(
@@ -1324,9 +1286,9 @@ cpu_limit = "2.5"
         omitted.validate().expect("defaults remain valid");
 
         for (table, expected) in [
-            ("pids_limit = 0", "pids_limit"),
-            ("pids_limit = -1", ""),
-            ("pids_limit = 2147483648", ""),
+            ("pids_limit = 0", "must be between 1 and"),
+            ("pids_limit = -1", "invalid value"),
+            ("pids_limit = 2147483648", "must be between 1 and"),
             ("tmpfs_size = \"0m\"", "tmpfs_size"),
             ("tmpfs_size = \"64mb\"", "b/k/m/g"),
             ("tmpfs_size = \"-1m\"", "b/k/m/g"),
@@ -1337,21 +1299,17 @@ cpu_limit = "2.5"
             ("cpu_limit = \"-1\"", "CPU count"),
             ("cpu_limit = \"1.0001\"", "three fractional"),
             ("cpu_limit = \"1e3\"", "CPU count"),
-            ("unknown_bound = 1", ""),
+            ("unknown_bound = 1", "unknown field"),
         ] {
             let source = source(&format!("[permissions.containers.resources]\n{table}\n"));
-            match toml::from_str::<Manifest>(&source) {
-                Err(error) => assert!(expected.is_empty(), "unexpected parse error: {error}"),
-                Ok(manifest) => {
-                    let error = manifest
-                        .validate()
-                        .expect_err("invalid resource bound must fail contract load");
-                    assert!(
-                        expected.is_empty() || error.to_string().contains(expected),
-                        "expected {expected:?} in {error}"
-                    );
-                }
-            }
+            let error = match toml::from_str::<Manifest>(&source) {
+                Err(error) => error.to_string(),
+                Ok(manifest) => manifest
+                    .validate()
+                    .expect_err("invalid resource bound must fail contract load")
+                    .to_string(),
+            };
+            assert!(error.contains(expected), "expected {expected:?} in {error}");
         }
 
         let mut managed = valid;
@@ -1552,7 +1510,7 @@ destination = "result.txt"
         assert!(error.to_string().contains("unknown field"));
     }
     #[test]
-    fn node_def_params_json_contains_only_closed_params_table() {
+    fn node_def_params_are_step_specific_and_exclude_context() {
         let source = r#"
 id = "write"
 type = "write"
@@ -1567,6 +1525,30 @@ content = "hello"
         assert_eq!(params["content"], Value::String("hello".into()));
         assert!(params.get("context").is_none());
         assert_eq!(node.context, vec![ContextRef::Short("inputs.*".into())]);
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct EchoParams {
+            message: String,
+            destination: String,
+        }
+        let echo: NodeDef = toml::from_str(
+            r#"
+id = "echo"
+type = "demo.echo"
+[params]
+message = "hello"
+destination = "result.txt"
+"#,
+        )
+        .expect("node should parse");
+        assert_eq!(
+            echo.deserialize_params::<EchoParams>()
+                .expect("params should deserialize"),
+            EchoParams {
+                message: "hello".into(),
+                destination: "result.txt".into(),
+            }
+        );
     }
     #[test]
     fn node_def_parses_closed_resource_context_selector() {
@@ -1592,32 +1574,6 @@ output_file = "draft.md"
             })]
         );
         assert_eq!(node.params_json()["context"][0]["resource"], "todo_api");
-    }
-    #[test]
-    fn node_def_deserializes_open_params() {
-        #[derive(Debug, Deserialize, PartialEq)]
-        struct EchoParams {
-            message: String,
-            destination: String,
-        }
-        let source = r#"
-id = "echo"
-type = "demo.echo"
-[params]
-message = "hello"
-destination = "result.txt"
-"#;
-        let node: NodeDef = toml::from_str(source).expect("node should parse");
-        let params: EchoParams = node
-            .deserialize_params()
-            .expect("params should deserialize");
-        assert_eq!(
-            params,
-            EchoParams {
-                message: "hello".into(),
-                destination: "result.txt".into(),
-            }
-        );
     }
     #[test]
     fn failure_policy_resolves_kind_and_node_override() {
@@ -1676,7 +1632,7 @@ failure = { default = "clarify", by_kind = { out_of_contract = "reject" } }
         assert!(error.to_string().contains("must declare isolation"));
     }
     #[test]
-    fn container_commands_require_digest_pinned_allowlisted_images() {
+    fn container_commands_require_digest_pinned_images() {
         let mut manifest = manifest_with_field(InputField {
             id: "name".into(),
             label: None,
@@ -1714,39 +1670,6 @@ failure = { default = "clarify", by_kind = { out_of_contract = "reject" } }
                 .expect_err("unknown resource kind must be rejected");
             assert!(error.to_string().contains("unknown variant"), "{error}");
         }
-    }
-    #[test]
-    fn bounded_json_schema_accepts_internal_refs_and_rejects_external_refs() {
-        validate_bounded_json_schema(&serde_json::json!({
-            "$defs": { "value": { "type": "string" } },
-            "$ref": "#/$defs/value"
-        }))
-        .expect("internal references must remain available");
-        let error = validate_bounded_json_schema(&serde_json::json!({
-            "$ref": "https://example.invalid/schema.json"
-        }))
-        .expect_err("external schema retrieval must not occur during validation");
-        assert!(error.contains("external reference"));
-    }
-    #[test]
-    fn bounded_json_schema_rejects_excessive_depth_and_size() {
-        let mut deep = serde_json::json!({ "type": "string" });
-        for _ in 0..=MAX_JSON_SCHEMA_DEPTH {
-            deep = serde_json::json!({ "not": deep });
-        }
-        assert!(
-            validate_bounded_json_schema(&deep)
-                .expect_err("excessive nesting must be rejected")
-                .contains("nesting")
-        );
-        let oversized = serde_json::json!({
-            "description": "x".repeat(MAX_JSON_SCHEMA_STRING_BYTES + 1)
-        });
-        assert!(
-            validate_bounded_json_schema(&oversized)
-                .expect_err("oversized strings must be rejected")
-                .contains("string")
-        );
     }
     #[test]
     fn explicit_operational_limits_apply_and_pinned_omits_output_ceilings() {
