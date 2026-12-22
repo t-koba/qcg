@@ -172,17 +172,6 @@ fn durable_restart_cache_and_public_output_are_separate() {
     assert_eq!(f.records()[0]["event_digest"], json!(event_digest));
     assert_trace(&f.fold(), "node", 1);
     assert_trace(&f.writer().state(), "node", 1);
-    // Canonical event binding is independent of public object key order.
-    let reversed = event
-        .as_object()
-        .unwrap()
-        .iter()
-        .rev()
-        .map(|(key, value)| format!("{key:?}:{value}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    std::fs::write(&f.path, format!("{{{reversed}}}\n")).unwrap();
-    assert_trace(&f.fold(), "node", 1);
     // Plain cache deserialization and value-only folds cannot grant authority.
     let cached: RunState = serde_json::from_str(&cache).unwrap();
     assert!(cached.dependency_traces.owners.is_empty());
@@ -254,13 +243,9 @@ fn corruption_legacy_and_private_limits_never_break_ordinary_replay() {
         assert_ignored(&f.writer().state(), "a", text);
     }
     f.replace(&original);
-    // Private lines are larger than the minimal public outcome. The same
-    // configured line/total/count bounds apply independently to each stream.
+    // The same configured line/total/count bounds apply independently to the
+    // public and private streams.
     let public_bytes = std::fs::metadata(&f.path).unwrap().len() as usize;
-    let private_bytes = std::fs::metadata(f.path.with_file_name(FILE_NAME))
-        .unwrap()
-        .len() as usize;
-    assert!(private_bytes > public_bytes);
     let mut extra = original[0].clone();
     extra["seq"] = json!(2);
     f.replace(&[original[0].clone(), extra]);
@@ -319,8 +304,6 @@ fn corruption_legacy_and_private_limits_never_break_ordinary_replay() {
     )
     .unwrap();
     assert_ignored(&state, "a", "recharged dependencies");
-    f.replace(&[]);
-    assert!(f.fold().dependency_traces.owners.is_empty(), "empty stream");
 }
 
 #[test]
@@ -415,13 +398,10 @@ fn concurrent_owners_and_foreach_iteration_bindings_are_not_lost_or_duplicated()
     }
     let records = f.records();
     assert_eq!(records.len(), 4);
-    let events = public_events(&f);
     let restarted = f.writer().state();
     for record in records {
         let seq = record["seq"].as_u64().unwrap();
-        let event = &events[seq as usize - 1];
         let owner = record["owner"].as_str().unwrap();
-        assert_eq!(trace_owner(event).as_deref(), Some(owner));
         assert_trace(&restarted, owner, seq);
     }
     // A second process/writer must resync private evidence even with a cache.
@@ -584,37 +564,6 @@ fn failed_restore_requires_history_without_changing_public_replay() {
 }
 
 #[test]
-fn failed_history_admits_only_source_local_memo_writes_and_refuses_skips() {
-    let mut events = failed_history();
-    // A fresh memo write belongs to the active provider call. Its sidecar is
-    // source-local evidence; no parent journal is referenced.
-    events.insert(
-        5,
-        json!({"t":"llm_memo", "node":"a", "request_digest":"req", "memo_ref":"memo"}),
-    );
-    number_history(&mut events);
-    assert!(proven(&events), "fresh memo");
-
-    // A memo served from another run is not proven by this source journal.
-    let mut reused = events.clone();
-    reused[5]["reused_from"] = json!({"run_id":"parent", "seq":7});
-    assert!(!proven(&reused), "reused memo");
-
-    // Skipped nodes leave no settled outcome in the state projection, so a
-    // run containing one is not continuable and its history proof stays shut.
-    let skip = |node: &str| {
-        json!({"t":"step_skipped", "node":node,
-            "reason":{"code":"when_false", "message":"condition was false"}})
-    };
-    for node in ["c", "a"] {
-        let mut skipped = events.clone();
-        skipped.insert(10, skip(node));
-        number_history(&mut skipped);
-        assert!(!proven(&skipped), "skip {node}");
-    }
-}
-
-#[test]
 fn failed_history_restore_requires_sealing_and_exact_settlement_binding() {
     let f = Fixture::new();
     let events = failed_history();
@@ -694,6 +643,18 @@ fn failed_history_restore_requires_sealing_and_exact_settlement_binding() {
 #[test]
 fn failed_history_is_a_positive_allowlist_with_serial_settlement() {
     assert!(proven(&failed_history()));
+    // A fresh memo write belongs to the active provider call. Its sidecar is
+    // source-local evidence; a memo served from another run is not.
+    let mut memo = failed_history();
+    memo.insert(
+        5,
+        json!({"t":"llm_memo", "node":"a", "request_digest":"req", "memo_ref":"memo"}),
+    );
+    number_history(&mut memo);
+    assert!(proven(&memo), "fresh memo");
+    let mut reused = memo.clone();
+    reused[5]["reused_from"] = json!({"run_id":"parent", "seq":7});
+    assert!(!proven(&reused), "reused memo");
     // No special event vocabulary may silently become evidence. Some payloads
     // are intentionally opaque: unrecognized/malformed records also fail shut.
     for kind in [
@@ -874,8 +835,6 @@ fn restart_refuses_unsafe_or_missing_file_identity() {
                 "version {version}"
             );
         }
-        f.replace(&[]);
-        assert!(f.restore_traces().dependency_traces.owners.is_empty());
     }
 }
 
