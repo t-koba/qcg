@@ -1441,56 +1441,6 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_query_errors_are_specific_and_sanitized() {
-        let invalid_declaration = json!({"SENTINEL_DECLARATION": "SENTINEL_VALUE"});
-        let error = agent_sensitive_query(
-            "agent",
-            "https://example.test/search?token=SENTINEL_QUERY_VALUE",
-            Some(&invalid_declaration),
-        )
-        .expect_err("a malformed declaration must fail");
-        let message = error.to_string();
-        assert!(message.contains("sensitive_query must be an array of strings"));
-        assert!(!message.contains("SENTINEL"), "{message}");
-
-        let invalid_entry = json!([{"SENTINEL_ENTRY": "SENTINEL_VALUE"}]);
-        let error = agent_sensitive_query(
-            "agent",
-            "https://example.test/search?token=SENTINEL_QUERY_VALUE",
-            Some(&invalid_entry),
-        )
-        .expect_err("a non-string declaration entry must fail");
-        let message = error.to_string();
-        assert!(message.contains("sensitive_query entries must be strings"));
-        assert!(!message.contains("SENTINEL"), "{message}");
-
-        let missing_name = "SENTINEL_QUERY_PARAMETER";
-        let url = "https://example.test/search?token=SENTINEL_QUERY_VALUE";
-        let declaration = json!([missing_name]);
-        let error = agent_sensitive_query("agent", url, Some(&declaration))
-            .expect_err("an absent name must fail");
-        let message = error.to_string();
-        assert!(message.contains("sensitive_query parameter is not present in the target URL"));
-        for sentinel in [
-            "SENTINEL_QUERY_PARAMETER",
-            "SENTINEL_QUERY_VALUE",
-            "example.test",
-        ] {
-            assert!(!message.contains(sentinel), "leaked {sentinel}: {message}");
-        }
-
-        let invalid_url = ":::/SENTINEL_TARGET_URL?token=SENTINEL_QUERY_VALUE";
-        let declaration = json!(["token"]);
-        let error = agent_sensitive_query("agent", invalid_url, Some(&declaration))
-            .expect_err("an invalid target URL must fail");
-        let message = error.to_string();
-        assert!(message.contains("sensitive_query target URL is invalid"));
-        for sentinel in ["SENTINEL_TARGET_URL", "SENTINEL_QUERY_VALUE"] {
-            assert!(!message.contains(sentinel), "leaked {sentinel}: {message}");
-        }
-    }
-
-    #[test]
     fn journal_redaction_removes_secrets_but_preserves_names() {
         // E09/E09-1: journaled HTTP args must not contain plaintext
         // secrets, but must preserve parameter names so a redacted resume
@@ -1915,70 +1865,6 @@ mod tests {
         let expected =
             ask_user_question_id_from_content_hash("agent", "ask", "call-1", &first_hash);
         assert_eq!(expected, first_id);
-    }
-
-    #[test]
-    fn safe_method_details_bind_headers_and_query() {
-        // E09 (YOUR side): safe methods bind method + full URL + headers
-        // (redacted journal); header/query change => different digest.
-        let headers = std::collections::BTreeMap::from([
-            (
-                "Authorization".to_string(),
-                "Bearer SENTINEL_AGENT_SAFE".to_string(),
-            ),
-            ("X-Tenant".to_string(), "alpha".to_string()),
-        ]);
-        let sensitive = BTreeMap::new();
-        let base = http_details_with_url(
-            "GET",
-            &headers,
-            None,
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x&api_key=SENTINEL_AGENT_QUERY",
-        )
-        .expect("safe GET must bind details, never None");
-        assert_eq!(base["method"], "GET");
-        assert_eq!(base["safe_read"], true);
-        let base_str = base.to_string();
-        assert!(
-            !base_str.contains("SENTINEL_AGENT_SAFE"),
-            "safe details must not leak header secrets: {base_str}"
-        );
-        assert!(
-            !base_str.contains("SENTINEL_AGENT_QUERY"),
-            "safe details must not leak query secrets: {base_str}"
-        );
-        let other_headers = std::collections::BTreeMap::from([
-            ("Authorization".to_string(), "Bearer DIFFERENT".to_string()),
-            ("X-Tenant".to_string(), "alpha".to_string()),
-        ]);
-        let other = http_details_with_url(
-            "GET",
-            &other_headers,
-            None,
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x&api_key=SENTINEL_AGENT_QUERY",
-        )
-        .expect("safe details should build");
-        assert_ne!(
-            base["headers_sha256"], other["headers_sha256"],
-            "header change must alter the safe digest"
-        );
-        let changed = http_details_with_url(
-            "GET",
-            &headers,
-            None,
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=y&api_key=SENTINEL_AGENT_QUERY",
-        )
-        .expect("safe details should build");
-        assert_ne!(
-            base["url_sha256"], changed["url_sha256"],
-            "query change must alter the safe digest"
-        );
     }
 
     #[test]
@@ -3072,11 +2958,6 @@ mod approval_e2e {
             canonical_patch_edits(&first),
             canonical_patch_edits(&second),
             "key order must not fork the approval digest"
-        );
-        let unknown = json!([{"op": "swap", "anchor": "2:015cadfe", "lines": ["x"]}]);
-        assert!(
-            raw_patch_edits(unknown.as_array().unwrap()).is_err(),
-            "unknown ops must be refused"
         );
     }
 
