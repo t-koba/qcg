@@ -38,7 +38,7 @@ use crate::request::{
     AgentToolSpecs, MessageRequestOptions, build_request_with_messages, build_user_message,
     scan_llm_text,
 };
-use crate::request_policy::{llm_params, require_prompt};
+use crate::request_policy::{LlmParams, llm_params, require_prompt};
 use crate::schemas::{
     agent_failure_policy_schema, agent_tool_params_schema, llm_common_properties, model_ref_schema,
     request_policy_schema,
@@ -373,7 +373,7 @@ impl StepExecutor for LlmAgentStep {
                 )?;
             }
             let mut offered_mcp = BTreeMap::new();
-            let (text_parts, tool_calls, stop, next_provider_state) =
+            let (text_parts, tool_calls, stop, mut next_provider_state) =
                 if let Some(resumed_call) = resumed_call {
                     // Execute the exact stored call without asking the model
                     // to regenerate it (A06/A07/E08).
@@ -444,107 +444,29 @@ impl StepExecutor for LlmAgentStep {
                 }
                 (text_parts, tool_calls, stop, next_provider_state)
             };
-            // Non-resumed turns validated stop below; resumed turns skip it
-            // because they execute a previously validated approved call.
-            if state.tokens_total > max_tokens_total {
-                let error = local_exhaustion(
-                    &node.id,
-                    "llm.agent token budget exceeded",
-                    ("tokens_total", state.tokens_total, max_tokens_total),
-                );
-                record_tool_call_failures(
-                    ctx,
-                    node,
-                    &tool_calls,
-                    &error,
-                    None,
-                    ToolCallPhase::InputValidation,
-                    ToolCallErrorCode::BudgetExceeded,
-                )?;
-                record_agent_failure_event(
-                    ctx,
-                    node,
-                    &node.id,
-                    None,
-                    agent_failure_code(&error),
-                    AgentFailureAction::Fail,
-                    &error,
-                )?;
-                return Err(error);
-            }
-            if let Err(error) = validate_agent_stop(&node.id, stop, !tool_calls.is_empty()) {
-                record_tool_call_failures(
-                    ctx,
-                    node,
-                    &tool_calls,
-                    &error,
-                    None,
-                    ToolCallPhase::InputValidation,
-                    ToolCallErrorCode::InvalidArguments,
-                )?;
-                return Err(error);
-            }
             let text = text_parts.join("\n");
-            if tool_calls.is_empty() {
-                let value = match parse_agent_final(&node.id, &text, response_schema.as_ref()) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        record_llm_validation_failure(ctx, node, turn, &error)?;
-                        append_agent_validation_retry(
-                            &node.id,
-                            &mut messages,
-                            next_provider_state,
-                            &text,
-                            &error,
-                        )?;
-                        enforce_agent_transcript_limit(ctx, node, &mut messages, None)?;
-                        last_validation_error = Some(error);
-                        record_agent_checkpoint(
-                            ctx,
-                            node,
-                            turn,
-                            "validation_retry",
-                            &agent_checkpoint(
-                                messages.clone(),
-                                turn.saturating_add(1),
-                                state.tokens_total,
-                                state.tool_calls_total,
-                                &state.tool_call_counts,
-                                &state.used_calls,
-                                state.written_files.removed(),
-                                AgentPendingCalls::default(),
-                            ),
-                            &params.tools,
-                        )?;
-                        continue;
-                    }
-                };
-                let value = match enforce_out_of_contract_policy(ctx, node, value)? {
-                    OutOfContractDecision::Continue(value) => value,
-                    OutOfContractDecision::NeedsUser { question } => {
-                        return Ok(StepOutcome::NeedsUser {
-                            question,
-                            files: state.written_files.reported_present(ctx),
-                        });
-                    }
-                };
-                apply_guardrails(
-                    ctx,
-                    node,
-                    &params.guardrails,
-                    GuardrailStage::Output,
-                    None,
-                    &value,
-                )
-                .await?;
-                return finish_agent_success(
-                    ctx,
-                    node,
-                    params.output_file.as_deref(),
-                    value,
-                    &state.written_files,
-                )
-                .await;
+            match handle_agent_reply(
+                ctx,
+                node,
+                AgentReply {
+                    number: turn,
+                    max_tokens_total,
+                    text: &text,
+                    calls: &tool_calls,
+                    stop,
+                    provider_state: &mut next_provider_state,
+                    response_schema: response_schema.as_ref(),
+                    messages: &mut messages,
+                    params: &params,
+                    state: &mut state,
+                    last_validation_error: &mut last_validation_error,
+                },
+            )
+            .await?
+            {
+                AgentReplyRun::Retry => continue,
+                AgentReplyRun::ToolCalls => {}
+                AgentReplyRun::Finish(outcome) => return Ok(outcome),
             }
             last_validation_error = None;
             if tool_calls.len() > 1
@@ -669,6 +591,163 @@ impl StepExecutor for LlmAgentStep {
             (Ok(_), Some(error)) | (Err(error), _) => Err(error),
         }
     }
+}
+
+/// What handling one model reply left for the turn loop.
+enum AgentReplyRun {
+    /// The final answer failed validation; the turn retries with the error
+    /// appended to the transcript.
+    Retry,
+    /// The reply carries tool calls to execute.
+    ToolCalls,
+    /// The node finishes with this outcome.
+    Finish(StepOutcome),
+}
+
+/// One model reply and the loop facts its handling reads or updates: the turn
+/// number and token budget, the joined text and tool calls, the stop reason,
+/// the provider state a retry consumes, the response schema, the live
+/// transcript, the node parameters, the loop state, and the last validation
+/// error.
+struct AgentReply<'a> {
+    number: usize,
+    max_tokens_total: u64,
+    text: &'a str,
+    calls: &'a [ChatToolCall],
+    stop: llm::StopReason,
+    provider_state: &'a mut Option<Value>,
+    response_schema: Option<&'a Value>,
+    messages: &'a mut Vec<ChatMessage>,
+    params: &'a LlmParams,
+    state: &'a mut AgentLoopState,
+    last_validation_error: &'a mut Option<String>,
+}
+
+/// Handles one model reply: enforces the token budget and stop consistency,
+/// and when the reply is final parses it, retries a failed validation, applies
+/// the out-of-contract policy and output guardrails, or finishes the node.
+/// Returns whether the turn retries, runs its tool calls, or the node finishes.
+async fn handle_agent_reply(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    reply: AgentReply<'_>,
+) -> Result<AgentReplyRun, StepError> {
+    let AgentReply {
+        number: turn,
+        max_tokens_total,
+        text,
+        calls: tool_calls,
+        stop,
+        provider_state: next_provider_state,
+        response_schema,
+        messages,
+        params,
+        state,
+        last_validation_error,
+    } = reply;
+    // Non-resumed turns validated stop below; resumed turns skip it
+    // because they execute a previously validated approved call.
+    if state.tokens_total > max_tokens_total {
+        let error = local_exhaustion(
+            &node.id,
+            "llm.agent token budget exceeded",
+            ("tokens_total", state.tokens_total, max_tokens_total),
+        );
+        record_tool_call_failures(
+            ctx,
+            node,
+            tool_calls,
+            &error,
+            None,
+            ToolCallPhase::InputValidation,
+            ToolCallErrorCode::BudgetExceeded,
+        )?;
+        record_agent_failure_event(
+            ctx,
+            node,
+            &node.id,
+            None,
+            agent_failure_code(&error),
+            AgentFailureAction::Fail,
+            &error,
+        )?;
+        return Err(error);
+    }
+    if let Err(error) = validate_agent_stop(&node.id, stop, !tool_calls.is_empty()) {
+        record_tool_call_failures(
+            ctx,
+            node,
+            tool_calls,
+            &error,
+            None,
+            ToolCallPhase::InputValidation,
+            ToolCallErrorCode::InvalidArguments,
+        )?;
+        return Err(error);
+    }
+    if tool_calls.is_empty() {
+        let value = match parse_agent_final(&node.id, text, response_schema) {
+            Ok(value) => value,
+            Err(error) => {
+                record_llm_validation_failure(ctx, node, turn, &error)?;
+                append_agent_validation_retry(
+                    &node.id,
+                    messages,
+                    next_provider_state.take(),
+                    text,
+                    &error,
+                )?;
+                enforce_agent_transcript_limit(ctx, node, messages, None)?;
+                *last_validation_error = Some(error);
+                record_agent_checkpoint(
+                    ctx,
+                    node,
+                    turn,
+                    "validation_retry",
+                    &agent_checkpoint(
+                        messages.clone(),
+                        turn.saturating_add(1),
+                        state.tokens_total,
+                        state.tool_calls_total,
+                        &state.tool_call_counts,
+                        &state.used_calls,
+                        state.written_files.removed(),
+                        AgentPendingCalls::default(),
+                    ),
+                    &params.tools,
+                )?;
+                return Ok(AgentReplyRun::Retry);
+            }
+        };
+        let value = match enforce_out_of_contract_policy(ctx, node, value)? {
+            OutOfContractDecision::Continue(value) => value,
+            OutOfContractDecision::NeedsUser { question } => {
+                return Ok(AgentReplyRun::Finish(StepOutcome::NeedsUser {
+                    question,
+                    files: state.written_files.reported_present(ctx),
+                }));
+            }
+        };
+        apply_guardrails(
+            ctx,
+            node,
+            &params.guardrails,
+            GuardrailStage::Output,
+            None,
+            &value,
+        )
+        .await?;
+        return finish_agent_success(
+            ctx,
+            node,
+            params.output_file.as_deref(),
+            value,
+            &state.written_files,
+        )
+        .await
+        .map(AgentReplyRun::Finish);
+    }
+    Ok(AgentReplyRun::ToolCalls)
 }
 
 /// The turn's tool calls and the facts shared while handling them: the calls
