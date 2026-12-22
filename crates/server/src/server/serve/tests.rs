@@ -457,6 +457,11 @@ fn cors_origin_validation_is_strict_and_redacts_values() {
             // Without the feature the layer cannot be built, so every
             // configured origin is refused before semantic validation.
             let _ = (category, sentinels);
+            assert_eq!(
+                error,
+                "CORS origins are configured, but this build disables the `server-cors` cargo feature",
+                "without the feature every configured origin is refused by name"
+            );
         }
         #[cfg(feature = "server-cors")]
         {
