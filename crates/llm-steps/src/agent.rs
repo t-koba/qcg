@@ -372,78 +372,30 @@ impl StepExecutor for LlmAgentStep {
                     &params.tools,
                 )?;
             }
-            let mut offered_mcp = BTreeMap::new();
-            let (text_parts, tool_calls, stop, mut next_provider_state) =
-                if let Some(resumed_call) = resumed_call {
-                    // Execute the exact stored call without asking the model
-                    // to regenerate it (A06/A07/E08).
-                    (
-                        Vec::new(),
-                        vec![resumed_call],
-                        llm::StopReason::ToolUse,
-                        None,
-                    )
-                } else {
-                mcp_tools.refresh(node).await?;
-                let (tool_specs, revisions) = tool_specs.snapshot(&mcp_tools);
-                offered_mcp = revisions;
-                let request = build_request_with_messages(
-                    ctx,
-                    node,
-                    &self.runtime,
-                    messages.clone(),
-                    MessageRequestOptions {
-                        response_schema: response_schema.clone(),
-                        tools: &tool_specs,
-                        model: None,
-                        policy: None,
-                    },
-                )?;
-                // The first turn carries the pending reads into `complete_llm`
-                // so they are journaled only after the request-level context
-                // check succeeds; a resumed transcript already described its
-                // reads on the original attempt and carries none.
-                let pending = crate::completion::PendingPromptReads {
-                    reads: pending_opt.take().unwrap_or_default(),
+            let AgentModelReply {
+                text_parts,
+                tool_calls,
+                stop,
+                provider_state: mut next_provider_state,
+                offered_mcp,
+            } = complete_agent_turn(
+                ctx,
+                node,
+                &self.runtime,
+                &mut mcp_tools,
+                &tool_specs,
+                AgentModelTurn {
+                    number: turn,
+                    messages: &messages,
+                    response_schema: response_schema.as_ref(),
+                    pending: &mut pending_opt,
                     prompt: &prompt_text,
-                };
-                let (response, failed_usage) = complete_llm(
-                    ctx,
-                    node,
-                    request,
-                    pending,
-                    |usage| {
-                        let next_total = state.tokens_total
-                            .saturating_add(usage.input)
-                            .saturating_add(usage.output);
-                        json!({ "turn": turn, "tokens_total": next_total, "max_tokens_total": max_tokens_total })
-                    },
-                )
-                .await?;
-                let usage = response.usage.clone();
-                // Failed-attempt usage the gateway settled while reaching
-                // this turn counts toward the local ceiling before it can be
-                // accepted.
-                state.tokens_total = state.tokens_total
-                    .saturating_add(usage.input)
-                    .saturating_add(usage.output)
-                    .saturating_add(failed_usage.input)
-                    .saturating_add(failed_usage.output);
-
-                let stop = response.stop;
-                let next_provider_state = response.provider_state;
-                let mut text_parts = Vec::new();
-                let mut tool_calls = Vec::new();
-                for content in response.content {
-                    match content {
-                        ChatContent::Text(text) => text_parts.push(text),
-                        ChatContent::ToolCall { id, name, args } => {
-                            tool_calls.push(ChatToolCall { id, name, args });
-                        }
-                    }
-                }
-                (text_parts, tool_calls, stop, next_provider_state)
-            };
+                    max_tokens_total,
+                    tokens_total: &mut state.tokens_total,
+                    resumed_call,
+                },
+            )
+            .await?;
             let text = text_parts.join("\n");
             match handle_agent_reply(
                 ctx,
@@ -748,6 +700,132 @@ async fn handle_agent_reply(
         .map(AgentReplyRun::Finish);
     }
     Ok(AgentReplyRun::ToolCalls)
+}
+
+/// One model turn's request facts: the turn number, the transcript to send,
+/// the response schema, the pending prompt reads and the prompt they belong
+/// to, the token budget and running total, and the exact stored call to
+/// re-issue instead of asking the model.
+struct AgentModelTurn<'a> {
+    number: usize,
+    messages: &'a [ChatMessage],
+    response_schema: Option<&'a Value>,
+    pending: &'a mut Option<Vec<PendingSkillRead>>,
+    prompt: &'a str,
+    max_tokens_total: u64,
+    tokens_total: &'a mut u64,
+    resumed_call: Option<ChatToolCall>,
+}
+
+/// What one model turn produced: the reply's text parts and tool calls, its
+/// stop reason and provider state, and the MCP offers the request carried.
+struct AgentModelReply<'a> {
+    text_parts: Vec<String>,
+    tool_calls: Vec<ChatToolCall>,
+    stop: llm::StopReason,
+    provider_state: Option<Value>,
+    offered_mcp: BTreeMap<&'a str, McpToolOffer>,
+}
+
+/// Obtains one turn's reply: re-issues the exact stored call when resuming,
+/// otherwise refreshes the MCP catalog, builds the request, completes it under
+/// the token budget, and records its usage and content.
+async fn complete_agent_turn<'a>(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    runtime: &LlmRuntime,
+    mcp_tools: &mut McpAgentTools,
+    tool_specs: &AgentToolSpecs<'a>,
+    turn: AgentModelTurn<'_>,
+) -> Result<AgentModelReply<'a>, StepError> {
+    let AgentModelTurn {
+        number,
+        messages,
+        response_schema,
+        pending,
+        prompt,
+        max_tokens_total,
+        tokens_total,
+        resumed_call,
+    } = turn;
+    let mut offered_mcp = BTreeMap::new();
+    let (text_parts, tool_calls, stop, provider_state) = if let Some(resumed_call) = resumed_call {
+        // Execute the exact stored call without asking the model
+        // to regenerate it (A06/A07/E08).
+        (
+            Vec::new(),
+            vec![resumed_call],
+            llm::StopReason::ToolUse,
+            None,
+        )
+    } else {
+        mcp_tools.refresh(node).await?;
+        let (tool_specs, revisions) = tool_specs.snapshot(mcp_tools);
+        offered_mcp = revisions;
+        let request = build_request_with_messages(
+            ctx,
+            node,
+            runtime,
+            messages.to_vec(),
+            MessageRequestOptions {
+                response_schema: response_schema.cloned(),
+                tools: &tool_specs,
+                model: None,
+                policy: None,
+            },
+        )?;
+        // The first turn carries the pending reads into `complete_llm`
+        // so they are journaled only after the request-level context
+        // check succeeds; a resumed transcript already described its
+        // reads on the original attempt and carries none.
+        let pending = crate::completion::PendingPromptReads {
+            reads: pending.take().unwrap_or_default(),
+            prompt,
+        };
+        let (response, failed_usage) = complete_llm(
+            ctx,
+            node,
+            request,
+            pending,
+            |usage| {
+                let next_total = tokens_total
+                    .saturating_add(usage.input)
+                    .saturating_add(usage.output);
+                json!({ "turn": number, "tokens_total": next_total, "max_tokens_total": max_tokens_total })
+            },
+        )
+        .await?;
+        let usage = response.usage.clone();
+        // Failed-attempt usage the gateway settled while reaching
+        // this turn counts toward the local ceiling before it can be
+        // accepted.
+        *tokens_total = tokens_total
+            .saturating_add(usage.input)
+            .saturating_add(usage.output)
+            .saturating_add(failed_usage.input)
+            .saturating_add(failed_usage.output);
+
+        let stop = response.stop;
+        let provider_state = response.provider_state;
+        let mut text_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+        for content in response.content {
+            match content {
+                ChatContent::Text(text) => text_parts.push(text),
+                ChatContent::ToolCall { id, name, args } => {
+                    tool_calls.push(ChatToolCall { id, name, args });
+                }
+            }
+        }
+        (text_parts, tool_calls, stop, provider_state)
+    };
+    Ok(AgentModelReply {
+        text_parts,
+        tool_calls,
+        stop,
+        provider_state,
+        offered_mcp,
+    })
 }
 
 /// The turn's tool calls and the facts shared while handling them: the calls
