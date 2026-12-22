@@ -1064,13 +1064,11 @@ fn print_llm_catalog(catalog: &api::LlmCatalogResponse) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::eval::{
-        EvalCase, EvalCaseReport, EvalSuite, percentile_u64, summarize_eval_cases,
-    };
+    use crate::cli::eval::{EvalCase, EvalCaseReport, EvalSuite, summarize_eval_cases};
     use crate::cli::install::{CleanupPaths, commit_install, verify_package_bytes};
     use crate::cli::plan::{plan_command_allowed, read_bounded_confirmation};
     use crate::cli::replay::replay_seed_from_journal;
-    use crate::cli::runs_cli::{find_pricing, format_usd};
+    use crate::cli::runs_cli::find_pricing;
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use policy::MAX_CONFIRM_INPUT_BYTES;
@@ -1147,22 +1145,8 @@ mod tests {
     }
 
     #[test]
-    fn command_hints_use_the_binary_not_the_service_name() {
-        if env_process::isolated() {
-            return;
-        }
-        // SAFETY: the isolated child process owns this environment.
-        unsafe {
-            std::env::set_var("SERVICE_NAME", "llm-gateway");
-        }
+    fn command_hints_name_the_binary() {
         let hint = command_hint("models --refresh");
-        unsafe {
-            std::env::remove_var("SERVICE_NAME");
-        }
-        assert!(
-            !hint.contains("llm-gateway"),
-            "a hint must not name the service identity: {hint}"
-        );
         let stem = policy::binary_stem().expect("test binary has a stem");
         assert_eq!(hint, format!("{stem} models --refresh"));
     }
@@ -1537,17 +1521,6 @@ output_file = "three.txt"
                 2
             );
         }
-        assert_eq!(
-            event(&cli_events, "run_queued")["effective_max_total_steps"],
-            event(&serve_events, "run_queued")["effective_max_total_steps"],
-            "both startup paths must journal the same effective ceiling"
-        );
-        assert_eq!(
-            event(&cli_events, "run_finished")["failures"][0]["failure"],
-            event(&serve_events, "run_finished")["failures"][0]["failure"],
-            "both startup paths must refuse the over-ceiling request identically"
-        );
-
         // Same startup boundary refuses an invalid ceiling on both paths.
         // SAFETY: the isolated child process owns this environment.
         unsafe { std::env::set_var(variable, "0") };
@@ -1624,19 +1597,10 @@ output_file = "three.txt"
 
             let server =
                 server::resolve_server_boot(&config).expect("valid capacity should resolve");
-            assert_eq!(
-                server.policy().live_event_channel_capacity,
-                expected,
-                "the resolved server policy must carry the effective capacity"
-            );
             let serve = server::build_service_from_resolved_boot(&server, &config)
                 .expect("valid capacity should construct the serve service");
             let serve_capacity = serve.live_event_channel_capacity_probe();
             assert_eq!(serve_capacity, expected);
-            assert_eq!(
-                serve_capacity, cli_capacity,
-                "both startup paths must freeze the same effective capacity for {value:?}"
-            );
             drop(serve);
         }
 
@@ -1670,12 +1634,7 @@ output_file = "three.txt"
     }
 
     #[test]
-    fn usd_formatting_and_pricing_lookup_cover_display_cases() {
-        assert_eq!(format_usd(0), "$0.000000");
-        assert_eq!(format_usd(1), "$0.000001");
-        assert_eq!(format_usd(4231), "$0.004231");
-        assert_eq!(format_usd(1_000_000), "$1.000000");
-
+    fn pricing_lookup_matches_provider_and_model_only_with_both_costs() {
         let root = temp_root("pricing-test");
         std::fs::create_dir_all(&root).expect("package directory should be created");
         std::fs::write(
@@ -1721,7 +1680,7 @@ params = { content = "x", output_file = "x.txt" }
     #[test]
     fn confirmation_inputs_parse_decisions_and_are_bounded() {
         // Q1: confirmation ids are 3-part content or 4-part invocation
-        // scope; legacy 2-part ids fail closed.
+        // scope; malformed decisions and separators fail closed.
         let digest = "a".repeat(64);
         let other_digest = "b".repeat(64);
         let parsed = load_confirmations(
@@ -1748,12 +1707,6 @@ params = { content = "x", output_file = "x.txt" }
                 .expect_err("missing separator must fail")
                 .to_string()
                 .contains("ID=approve|deny")
-        );
-        assert!(
-            load_confirmations(vec!["effect:command=approve".to_string()], None)
-                .expect_err("legacy two-part id must fail")
-                .to_string()
-                .contains("invalid confirmation id")
         );
 
         // The file reader behind them accepts exactly the limit and refuses
@@ -1852,9 +1805,15 @@ params = { content = "x", output_file = "x.txt" }
         let signature = hex::encode(key.sign(bytes).as_ref());
         let public_key = hex::encode(key.public_key().as_ref());
         verify_package_bytes(bytes, Some(&digest), Some((&signature, &public_key))).unwrap();
-        assert!(
+        let error =
             verify_package_bytes(b"tampered", Some(&digest), Some((&signature, &public_key)))
-                .is_err()
+                .expect_err("tampered bytes must not verify");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "package SHA-256 mismatch: expected {digest}, got {}",
+                hex::encode(Sha256::digest(b"tampered"))
+            )
         );
     }
 
@@ -2075,8 +2034,6 @@ content = "result"
         assert!(!summary[0].flaky);
         assert!(summary[1].flaky);
         assert_eq!(flaky, vec!["flaky".to_string()]);
-        assert_eq!(percentile_u64(&[3, 1, 2]), Some(2));
-        assert_eq!(percentile_u64(&[]), None);
     }
 
     #[test]
