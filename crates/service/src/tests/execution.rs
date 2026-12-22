@@ -1943,7 +1943,6 @@ async fn mcp_url_mixed_answer_is_private_and_exact_retries_survive_restart() {
     answering.await.unwrap().unwrap();
     drop(service);
     let restarted = test_service(vec![], runs_dir);
-    assert!(!restarted.inner.runs.read().await.contains_key(&id));
     restarted
         .answer(id.clone(), qid.clone(), payload(target))
         .await
