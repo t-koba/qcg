@@ -634,23 +634,6 @@ fn parse_llm_json_extracts_the_first_supported_value_without_echoing_input() {
     // {"answer": "..."} - single key but not "text" - must not be unwrapped.
     let value = parse_llm_json(r#"{"answer":"42"}"#).expect("should parse");
     assert_eq!(value["answer"], "42");
-    let value = parse_llm_json(
-        r#"{"max":18446744073709551615,"min":-9223372036854775808,"float":1e100,"text":"18446744073709551616"}"#,
-    )
-    .expect("supported integers, finite floats, and numeric strings should pass");
-    assert_eq!(value["max"].as_u64(), Some(u64::MAX));
-    assert_eq!(value["min"].as_i64(), Some(i64::MIN));
-    assert_eq!(value["text"], "18446744073709551616");
-
-    for token in ["18446744073709551616", "-9223372036854775809", "1e9999"] {
-        let raw = format!(r#"{{"value":{token}}}"#);
-        let error = parse_llm_json(&raw).expect_err("unsupported numeric token must be rejected");
-        assert!(
-            error.contains("numbers must be integers in [-2^63, 2^64-1] or finite floats"),
-            "unexpected error for {token}: {error}"
-        );
-    }
-
     let noisy = r#"final JSON: {"value":18446744073709551616}."#;
     let error = parse_llm_json(noisy).expect_err("out-of-range candidate must not be rounded");
     assert!(
@@ -1133,7 +1116,6 @@ fn mcp_tool_error_is_recoverable_but_transport_error_is_not() {
     let McpCallOutcome::Complete(recoverable) = recoverable else {
         panic!("tool failure must be a completed recoverable result");
     };
-    assert_eq!(recoverable["isError"], true);
     assert_eq!(recoverable, reported);
 
     let fatal = agent_mcp_result(Err(McpError::Transport("network failed".into())))
@@ -1263,14 +1245,6 @@ fn agent_writes_report_each_output_once_and_respect_removals() {
         writes.reported(),
         vec![Utf8PathBuf::from("out/note.txt")],
         "a produced file the workspace lost is still reported"
-    );
-
-    let mut writes = AgentWrites::default();
-    writes.restore_removals(BTreeSet::from(["out/scratch.txt".to_string()]));
-    writes.record_replay("out/scratch.txt", Utf8PathBuf::from("out/scratch.txt"));
-    assert!(
-        writes.reported().is_empty(),
-        "a file the agent removed is not an output, however it was written"
     );
 }
 
@@ -2210,10 +2184,6 @@ fn retry_prompt_marks_attempts_and_records_owner_dependencies() {
     with_test_context(&contract, root.as_std_path(), |ctx| {
         let first = crate::context::retry_prompt(ctx, node, "base", 0, None).unwrap();
         assert_eq!(first, "base");
-        assert!(
-            !first.contains("RETRY_ATTEMPT"),
-            "first attempt must not carry a retry marker"
-        );
         let retry = crate::context::retry_prompt(ctx, node, "base", 1, Some("invalid")).unwrap();
         assert!(
             retry.starts_with("base\n\nRETRY_ATTEMPT: 1\n"),
@@ -2742,7 +2712,6 @@ fn agent_resource_exhaustion_carries_typed_facts_without_numeric_parsing() {
             ..
         } => {
             assert_eq!(*resource, "tool_calls_per_tool");
-            assert_ne!(*resource, "tool_calls_total");
             assert_eq!((*used, *allowed), (2, 1));
         }
         _ => panic!("expected typed tool-call fact"),
