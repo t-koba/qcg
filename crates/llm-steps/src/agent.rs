@@ -317,39 +317,7 @@ impl StepExecutor for LlmAgentStep {
                 sidecar.as_ref(),
             ))
         });
-        // E08d + E08 SENSITIVE two-field: the builtin suspension's question
-        // binding is verified before choosing resend. The stored REDACTED
-        // args cannot recompute the FULL identity, so verification uses the
-        // stored `content_hash`: the expected id derives from it and must
-        // equal the stored `question_id`. A mismatch (corrupt or tampered
-        // triple) fails closed instead of re-issuing a mismatched question.
-        // A builtin suspension without a content hash is corrupt (old
-        // checkpoints without the two-field binding refuse, never silently
-        // alias).
-        if let Some(suspended) = checkpoint
-            .as_ref()
-            .and_then(|stored| stored.pending_mcp_call.as_ref())
-            .filter(|suspended| suspended.builtin)
-        {
-            if suspended.content_hash.is_empty() {
-                return Err(StepError::failed(
-                    &node.id,
-                    "suspended builtin call has no content hash; refusing resume",
-                ));
-            }
-            let expected = crate::agent_runtime::ask_user_question_id_from_content_hash(
-                &node.id,
-                &suspended.name,
-                &suspended.id,
-                &suspended.content_hash,
-            );
-            if expected != suspended.question_id {
-                return Err(StepError::failed(
-                    &node.id,
-                    "suspended builtin call question does not match stored content hash; refusing resume",
-                ));
-            }
-        }
+        verify_suspended_builtin(node, checkpoint.as_ref())?;
         // Answered MCP call resumes without an LLM round-trip so the exact
         // suspended call (same call id) continues its journaled
         // continuation instead of regenerating a fresh remote call (A07).
@@ -1423,6 +1391,49 @@ fn resumed_transcript(
     };
     restore_anthropic_transcript(ctx, &mut messages)?;
     Ok((first_turn, messages))
+}
+
+/// Verifies a suspended builtin call's two-field question binding before it
+/// is re-issued: the stored `content_hash` must derive the stored
+/// `question_id`, and a missing hash is corrupt rather than silently aliased.
+fn verify_suspended_builtin(
+    node: &NodeDef,
+    checkpoint: Option<&AgentCheckpoint>,
+) -> Result<(), StepError> {
+    // E08d + E08 SENSITIVE two-field: the builtin suspension's question
+    // binding is verified before choosing resend. The stored REDACTED
+    // args cannot recompute the FULL identity, so verification uses the
+    // stored `content_hash`: the expected id derives from it and must
+    // equal the stored `question_id`. A mismatch (corrupt or tampered
+    // triple) fails closed instead of re-issuing a mismatched question.
+    // A builtin suspension without a content hash is corrupt (old
+    // checkpoints without the two-field binding refuse, never silently
+    // alias).
+    let Some(suspended) = checkpoint
+        .and_then(|stored| stored.pending_mcp_call.as_ref())
+        .filter(|suspended| suspended.builtin)
+    else {
+        return Ok(());
+    };
+    if suspended.content_hash.is_empty() {
+        return Err(StepError::failed(
+            &node.id,
+            "suspended builtin call has no content hash; refusing resume",
+        ));
+    }
+    let expected = crate::agent_runtime::ask_user_question_id_from_content_hash(
+        &node.id,
+        &suspended.name,
+        &suspended.id,
+        &suspended.content_hash,
+    );
+    if expected != suspended.question_id {
+        return Err(StepError::failed(
+            &node.id,
+            "suspended builtin call question does not match stored content hash; refusing resume",
+        ));
+    }
+    Ok(())
 }
 
 /// Pending-call fields of an agent checkpoint: everything that identifies
