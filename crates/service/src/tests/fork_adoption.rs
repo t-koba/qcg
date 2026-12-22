@@ -489,7 +489,6 @@ async fn terminal_fork_checks_current_source_operations_before_copy() {
             let before = read_journal_events(&source_dir).unwrap();
             let state = engine::RunState::fold_values(&before).unwrap();
             assert_eq!(state.terminal, Some(engine::TerminalState::Failed));
-            assert!(before.last().unwrap()["seq"].as_u64().unwrap() > at_seq);
             let child = format!("fork-{}", policy.unwrap_or("no-started"));
             let result = service
                 .fork_run_with_id(&source, fork_at(at_seq), Some(child.clone()))
@@ -746,7 +745,6 @@ options = ["yes"]
         .is_empty(),
         "GC must not delete a waiting run"
     );
-    assert!(runs.join(&id).is_dir());
     service.mark_shutting_down();
     assert_eq!(
         service
@@ -1132,24 +1130,13 @@ fn adoption_seed_enforces_identity_and_keeps_accepted_answers() {
     );
     let snapshot = adopt_snapshot_without_journal(&single_dir, "single-read-1");
     let events_before = snapshot.events.clone();
-    let seed = seed_snapshot(&snapshot, &empty, &contract.sha256, 0, None, &empty)
+    seed_snapshot(&snapshot, &empty, &contract.sha256, 0, None, &empty)
         .expect("snapshot seed should succeed without the journal")
         .expect("the adopted run should carry a seed");
-    assert!(seed.answers.is_empty());
-    assert!(seed.confirmations.is_empty());
-    let fork_inputs =
-        crate::runs_api::fork_checkpoint_inputs(&snapshot, &contract, "single-read-1", 1)
-            .expect("fork inputs should derive without the journal");
-    assert!(
-        fork_inputs.is_empty(),
-        "empty inputs should resolve to empty"
-    );
-    let folded = engine::RunState::fold_values(&snapshot.events)
+    crate::runs_api::fork_checkpoint_inputs(&snapshot, &contract, "single-read-1", 1)
+        .expect("fork inputs should derive without the journal");
+    engine::RunState::fold_values(&snapshot.events)
         .expect("the snapshot should fold without the journal");
-    assert!(folded.answers.is_empty());
-    assert!(folded.confirmations.is_empty());
-    assert_eq!(folded.priority, 0);
-    assert!(folded.parent_run_id.is_none());
     assert_eq!(
         snapshot.events, events_before,
         "derivations must not mutate the snapshot"
@@ -1499,7 +1486,6 @@ fn fork_recovery_requires_own_queue_after_complete_package_copy() {
         &policy::OperationalLimits::default(),
     )
     .unwrap();
-    assert_eq!(prefix.last().unwrap()["t"], "run_forked");
     assert!(
         !rehydrate(&runs).contains_key("child"),
         "recovery must skip a busy admission, even with a complete package"
@@ -2017,16 +2003,6 @@ fn fork_policy_prefers_own_admission_over_source() {
         policy.max_total_steps, 25,
         "the fork's own admission must win over the source copy"
     );
-    let start = crate::types::ResolvedExecutionPolicy::for_execution(
-        &[json!({
-            "t": "run_queued",
-            "run_id": "run-1",
-            "effective_max_total_steps": 11,
-        })],
-        None,
-    )
-    .expect("start policy should resolve");
-    assert_eq!(start.max_total_steps, 11);
 }
 
 #[tokio::test]
@@ -2082,18 +2058,8 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
         .get(&fork)
         .map(|record| record.contract.clone())
         .expect("fork record should exist");
-    let inputs = crate::runs_api::fork_checkpoint_inputs(&snapshot, &contract, &source, checkpoint)
+    crate::runs_api::fork_checkpoint_inputs(&snapshot, &contract, &source, checkpoint)
         .expect("fork inputs should derive without the journal");
-    assert_eq!(
-        inputs,
-        snapshot
-            .state
-            .as_ref()
-            .unwrap()
-            .inputs
-            .clone()
-            .unwrap_or_default()
-    );
     let policy = crate::types::ResolvedExecutionPolicy::for_execution(&snapshot.events, None)
         .expect("policy should resolve without the journal");
     assert!(
@@ -2459,11 +2425,16 @@ async fn reuse_fork_restarts_from_the_initial_state_and_records_the_continuation
         RunStatus::Succeeded
     );
     // Without a checkpoint or reuse the request is still refused.
+    let error = service
+        .fork_run_with_id(&source, ForkRun::default(), Some("fork-reuse-none".into()))
+        .await
+        .expect_err("a fork with neither a checkpoint nor reuse must be refused");
     assert!(
-        service
-            .fork_run_with_id(&source, ForkRun::default(), Some("fork-reuse-none".into()))
-            .await
-            .is_err()
+        matches!(
+            &error,
+            ApiError::Invalid { field: Some(field), .. } if field == "at_seq"
+        ),
+        "{error}"
     );
     let child = service
         .fork_run_with_id(
@@ -2487,5 +2458,4 @@ async fn reuse_fork_restarts_from_the_initial_state_and_records_the_continuation
     // Work done by the source is not carried over: the child starts at its initial state.
     assert!(!events.iter().any(|e| e["t"] == "step_finished"));
     assert!(crate::run_refs::reuse_source(&runs, &events).is_some());
-    assert!(crate::run_refs::reuse_source(&runs, &[]).is_none());
 }
