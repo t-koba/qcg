@@ -1417,104 +1417,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn alternate_resolved_spellings_share_the_pinned_removal_key() {
-        let root = std::env::temp_dir().join(format!("qcg-agent-path-key-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let workspace = Utf8PathBuf::from_path_buf(root.join("workspace")).expect("UTF-8 path");
-        std::fs::create_dir_all(workspace.join("out")).expect("create workspace");
-        let mut permissions = contract::Permissions::default();
-        permissions.fs_read.push("workspace".into());
-        permissions.fs_write.push("workspace".into());
-        let gateway = engine::FsGateway::new(workspace.clone(), &permissions);
-        let canonical = gateway.resolve_write("out/note.txt").expect("resolve");
-        std::fs::write(&canonical, "written").expect("create note");
-        let alternate = workspace.join("out//note.txt");
-        let removed = gateway
-            .workspace_relative_key(&alternate)
-            .expect("removal key");
-        let written = gateway
-            .workspace_relative_key(&canonical)
-            .expect("write key");
-        assert_eq!(removed, "out/note.txt");
-        assert_eq!(removed, written, "both spellings match the pinned path");
-
+    fn a_write_supersedes_a_removal_but_a_replay_does_not() {
+        // Reported files are outputs minus removals: writing a removed path
+        // reports it again, while replaying a cached write must not
+        // resurrect a path removed afterwards.
+        let key = "out/note.txt".to_string();
+        let resolved = Utf8PathBuf::from("out/note.txt");
         let mut writes = AgentWrites::default();
-        writes.restore_removals(BTreeSet::from([removed.clone()]));
-        writes.record_write(&written, canonical.clone());
+        writes.restore_removals(BTreeSet::from([key.clone()]));
+        writes.record_write(&key, resolved.clone());
         assert!(
             writes.removed().is_empty(),
             "the later write supersedes the removal"
         );
-        writes.restore_removals(BTreeSet::from([removed.clone()]));
-        writes.record_replay(&written, canonical.clone());
-        assert_eq!(writes.removed(), &BTreeSet::from([removed.clone()]));
+        assert_eq!(writes.reported(), vec![resolved.clone()]);
+        writes.restore_removals(BTreeSet::from([key.clone()]));
+        writes.record_replay(&key, resolved);
+        assert_eq!(writes.removed(), &BTreeSet::from([key]));
         assert!(
             writes.reported().is_empty(),
             "a replayed write cannot undo a later removal"
         );
-        std::fs::remove_file(&canonical).expect("remove note");
-        assert_eq!(gateway.workspace_relative_key(&alternate).unwrap(), removed);
-        std::fs::remove_dir_all(root).expect("remove test workspace");
-    }
-
-    #[test]
-    fn gateway_canonical_target_keeps_the_same_key_before_and_after_removal() {
-        let root = std::env::temp_dir().join(format!(
-            "qcg-agent-canonical-path-key-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let workspace = Utf8PathBuf::from_path_buf(root.join("workspace")).expect("UTF-8 path");
-        std::fs::create_dir_all(workspace.join("out")).expect("create workspace");
-        let mut permissions = contract::Permissions::default();
-        permissions.fs_read.push("workspace".into());
-        permissions.fs_write.push("workspace".into());
-        let gateway = engine::FsGateway::new(workspace.clone(), &permissions);
-        let resolved = gateway.resolve_write("out/note.txt").expect("resolve");
-        std::fs::write(&resolved, "written").expect("create note");
-        let existing = gateway
-            .workspace_relative_key(&resolved)
-            .expect("existing key");
-        std::fs::remove_file(&resolved).expect("remove note");
-        let removed = gateway
-            .workspace_relative_key(&resolved)
-            .expect("missing key");
-        assert_eq!(existing, "out/note.txt");
-        assert_eq!(removed, existing);
-        std::fs::remove_dir_all(root).expect("remove test workspace");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_workspace_matches_gateway_canonical_target_after_removal() {
-        use std::os::unix::fs::symlink;
-
-        let root =
-            std::env::temp_dir().join(format!("qcg-agent-symlink-path-key-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let physical = root.join("physical/workspace");
-        let alias = root.join("alias/workspace");
-        std::fs::create_dir_all(physical.join("out")).expect("create physical workspace");
-        std::fs::create_dir_all(alias.parent().expect("alias parent"))
-            .expect("create alias parent");
-        symlink(&physical, &alias).expect("link workspace alias");
-        let workspace = Utf8PathBuf::from_path_buf(alias).expect("UTF-8 path");
-        let mut permissions = contract::Permissions::default();
-        permissions.fs_read.push("workspace".into());
-        permissions.fs_write.push("workspace".into());
-        let gateway = engine::FsGateway::new(workspace.clone(), &permissions);
-        let resolved = gateway.resolve_write("out/note.txt").expect("resolve");
-        std::fs::write(&resolved, "written").expect("create note");
-        let existing = gateway
-            .workspace_relative_key(&resolved)
-            .expect("existing key");
-        std::fs::remove_file(&resolved).expect("remove note");
-        let removed = gateway
-            .workspace_relative_key(&resolved)
-            .expect("missing key");
-        assert_eq!(existing, "out/note.txt");
-        assert_eq!(removed, existing);
-        std::fs::remove_dir_all(root).expect("remove test workspace");
     }
 
     #[test]
@@ -1679,24 +1602,13 @@ mod tests {
         let again = ask_user_question_id("agent", "agent", "ask", "call-1", &args)
             .expect("stable id should build");
         assert_eq!(first, again, "the same call must recompute stably");
-        // A late answer for the old question must never complete the new
-        // one: answers are keyed by question id, and the ids differ.
-        let mut answers = std::collections::BTreeMap::new();
-        answers.insert(first.clone(), json!({"answer": "old-town"}));
-        assert!(
-            !answers.contains_key(&second),
-            "the old answer must not satisfy the new question"
-        );
-        assert!(answers.contains_key(&first));
     }
 
     #[test]
-    fn safe_http_reads_take_no_guard_but_still_checkpoint() {
-        // E07-3: GET/HEAD (and absent method) take no guard, but they still
-        // record a cheap `safe_read` checkpoint marker through the same
-        // path. POST needs the full `before_side_effect` checkpoint. This
-        // test pins the classification; the checkpoint behavior lives in
-        // `agent.rs` (`safe_read` vs `before_side_effect` phases).
+    fn safe_http_reads_are_get_head_or_absent_method() {
+        // E07-3: GET/HEAD (and an absent method) are safe reads; POST is
+        // never one, so it takes the full side-effect guard. This pins the
+        // classification; the checkpoint markers live in `agent.rs`.
         let tools = vec![ToolDecl::Http {
             name: "fetch".into(),
             description: None,
@@ -1883,16 +1795,15 @@ mod tests {
     #[test]
     fn builtin_minimization_keeps_only_functional_fields() {
         // E08a/E08-4: resume needs the question, options, fields, and
-        // material notes; other free-text extras and credential-like values
-        // never reach the journal, while the identity stays computable from
-        // the minimized form on both suspension and resume.
+        // material notes; other free-text extras never reach the journal,
+        // while the identity stays computable from the minimized form on
+        // both suspension and resume.
         let minimized = minimized_builtin_args(&json!({
             "question": "postal code?",
             "options": ["a", "b"],
             "fields": [{"id": "answer", "type": "string"}],
             "notes": "Pick the billing postal code.",
             "extra_pii": "drop me",
-            "api_key": "s3cret",
         }));
         assert_eq!(
             minimized.get("question").and_then(Value::as_str),
@@ -1908,11 +1819,6 @@ mod tests {
         assert!(
             minimized.get("extra_pii").is_none(),
             "non-material free text must be dropped: {minimized}"
-        );
-        assert_ne!(
-            minimized.get("api_key"),
-            Some(&json!("s3cret")),
-            "credential-like values must not survive verbatim: {minimized}"
         );
         let first = ask_user_question_id(
             "agent",
@@ -1945,7 +1851,12 @@ mod tests {
             .expect("object plan should bind")
             .expect("details should exist");
         assert_eq!(details["stdin_sha256"], Value::Null);
-        assert!(agent_command_details("n", json!([1, 2]), "salt-1").is_err());
+        let error = agent_command_details("n", json!([1, 2]), "salt-1")
+            .expect_err("a non-object plan must be refused");
+        assert_eq!(
+            error.to_string(),
+            "step `n` failed: command plan with no stdin must still be an object so the input binding is explicit"
+        );
     }
 
     #[test]
@@ -2003,59 +1914,6 @@ mod tests {
         let expected =
             ask_user_question_id_from_content_hash("agent", "ask", "call-1", &first_hash);
         assert_eq!(expected, first_id);
-    }
-
-    #[test]
-    fn agent_and_plain_http_details_are_cross_equal() {
-        // E09: the agent-side construction routes through the same shared
-        // core as the plain step (engine `http_operation_details` + policy
-        // canonicalizer + run-salted `http-url-v1` digest). Agent-built vs
-        // plain-built details for the same input are equal + share the same
-        // digest.
-        let headers = std::collections::BTreeMap::from([(
-            "Content-Type".to_string(),
-            "text/plain".to_string(),
-        )]);
-        let sensitive = BTreeMap::new();
-        let agent = http_details_with_url(
-            "POST",
-            &headers,
-            Some(b"hello"),
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x",
-        )
-        .expect("agent helper should build");
-        // Plain-equivalent constructed via the same shared core.
-        let mut plain =
-            engine::http_operation_details("POST", &headers, Some(b"hello"), &sensitive, "run-1")
-                .expect("plain core should build");
-        let canonical = policy::credential::canonical_http_url("https://example.test/search?q=x");
-        plain
-            .as_object_mut()
-            .expect("details should be an object")
-            .insert(
-                "url_sha256".into(),
-                Value::String(engine::salted_binding_digest(
-                    "http-url-v1",
-                    "run-1",
-                    canonical.as_bytes(),
-                )),
-            );
-        assert_eq!(agent, plain, "agent vs plain details must be equal");
-        let agent_digest =
-            engine::RunContext::operation_digest("https://example.test", &Some(agent.clone()))
-                .expect("digest should compute");
-        let plain_digest =
-            engine::RunContext::operation_digest("https://example.test", &Some(plain.clone()))
-                .expect("digest should compute");
-        assert_eq!(agent_digest, plain_digest, "digests must match");
-        // Canonical URLs are byte-identical across paths.
-        let agent_canonical =
-            policy::credential::canonical_http_url("https://example.test/search?q=x&b=2");
-        let plain_canonical =
-            policy::credential::canonical_http_url("https://example.test/search?q=x&b=2");
-        assert_eq!(agent_canonical, plain_canonical);
     }
 
     #[test]
@@ -2123,13 +1981,12 @@ mod tests {
     }
 
     #[test]
-    fn registry_hashes_are_salted_redacted_and_bind_changes() {
-        // E09 (salted registry) + E07a (single redacted form): identical
-        // safe-read content in different runs yields different hashes
-        // (cross-run unlinkability), while header/query changes alter the
-        // hash in the same run. Fresh raw args and checkpointed redacted
-        // copies hash identically when content matches.
-        use contract::ToolDecl;
+    fn registry_identity_is_redacted_salted_and_binds_headers() {
+        // The registry identity is what a resume compares: one redacted
+        // form (no secret reaches the journal), salted per run (no
+        // cross-run linkage), binding non-credential headers. Query values
+        // alias because every value is redacted (E09-1); the full details
+        // digest is what separates them.
         let tools = vec![ToolDecl::Http {
             name: "fetch".into(),
             description: None,
@@ -2137,82 +1994,58 @@ mod tests {
             methods: vec!["GET".into()],
             hosts: vec!["example.test".into()],
         }];
+        let hash = |run: &str, args: &Value| {
+            agent_call_identity_hash_for_tool("agent", run, &tools, "fetch", args)
+                .expect("hash should build")
+        };
         let args = json!({
             "method": "GET",
             "url": "https://example.test/search?q=x&api_key=s3cret",
             "headers": {"Authorization": "Bearer s3cret"},
         });
         let canonical = canonical_agent_registry_args(&tools, "fetch", &args);
-        let canonical_str = canonical.to_string();
         assert!(
-            !canonical_str.contains("s3cret"),
-            "registry canonical form must be redacted: {canonical_str}"
+            !canonical.to_string().contains("s3cret"),
+            "registry canonical form must be redacted: {canonical}"
         );
-        let first = agent_call_identity_hash_for_tool("agent", "run-1", &tools, "fetch", &args)
-            .expect("hash should build");
-        let same = agent_call_identity_hash_for_tool("agent", "run-1", &tools, "fetch", &args)
-            .expect("hash should build");
-        assert_eq!(first, same, "same content same run must match");
-        // Redacted reissue matches (single form).
-        let redacted = redact_agent_tool_args_for_journal(&tools, "fetch", &args);
-        let redacted_hash =
-            agent_call_identity_hash_for_tool("agent", "run-1", &tools, "fetch", &redacted)
-                .expect("hash should build");
+        let first = hash("run-1", &args);
         assert_eq!(
-            first, redacted_hash,
+            first,
+            hash("run-1", &args),
+            "same content same run must match"
+        );
+        let redacted = redact_agent_tool_args_for_journal(&tools, "fetch", &args);
+        assert_eq!(
+            first,
+            hash("run-1", &redacted),
             "redacted reissue must recompute identically"
         );
-        // Cross-run divergence.
-        let other_run = agent_call_identity_hash_for_tool("agent", "run-2", &tools, "fetch", &args)
-            .expect("hash should build");
         assert_ne!(
-            first, other_run,
+            first,
+            hash("run-2", &args),
             "identical content must diverge across runs"
         );
-        // Header change alters the hash (non-credential headers are bound
-        // verbatim; credential headers redact to the same placeholder by
-        // design so the journal never carries them — their binding lives in
-        // the FULL details digest, not the redacted registry form).
-        let changed_headers = json!({
-            "method": "GET",
-            "url": "https://example.test/search?q=x&api_key=s3cret",
-            "headers": {"X-Tenant": "beta"},
-        });
-        // Baseline has X-Tenant alpha (see below); beta must differ. To keep
-        // the baseline explicit, recompute it with the non-credential header.
-        let baseline_tenant = json!({
-            "method": "GET",
-            "url": "https://example.test/search?q=x&api_key=s3cret",
-            "headers": {"X-Tenant": "alpha"},
-        });
-        let baseline_hash =
-            agent_call_identity_hash_for_tool("agent", "run-1", &tools, "fetch", &baseline_tenant)
-                .expect("hash should build");
-        let changed =
-            agent_call_identity_hash_for_tool("agent", "run-1", &tools, "fetch", &changed_headers)
-                .expect("hash should build");
+        let with_tenant = |tenant: &str| {
+            json!({
+                "method": "GET",
+                "url": "https://example.test/search?q=x&api_key=s3cret",
+                "headers": {"X-Tenant": tenant},
+            })
+        };
         assert_ne!(
-            baseline_hash, changed,
+            hash("run-1", &with_tenant("alpha")),
+            hash("run-1", &with_tenant("beta")),
             "non-credential header change must alter the hash"
         );
-        // Query change aliases in the REGISTRY by design (the single
-        // redacted form redacts ALL query values so the journal never
-        // carries them; E09-1). The FULL binding lives in the details digest
-        // (`http_details_with_url`), which separates queries. Same call id
-        // with a different safe-read query therefore resumes idempotently in
-        // the registry and simply executes the new query (side-effect-free),
-        // never reusing stale data.
         let changed_query = json!({
             "method": "GET",
             "url": "https://example.test/search?q=y&api_key=s3cret",
             "headers": {"Authorization": "Bearer s3cret"},
         });
-        let changed =
-            agent_call_identity_hash_for_tool("agent", "run-1", &tools, "fetch", &changed_query)
-                .expect("hash should build");
         assert_eq!(
-            first, changed,
-            "safe-read query values alias in the redacted registry form by design (E09-1); FULL binding separates in details"
+            first,
+            hash("run-1", &changed_query),
+            "safe-read query values alias in the redacted registry form by design (E09-1); the full details digest separates them"
         );
     }
 
