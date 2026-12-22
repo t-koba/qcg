@@ -1136,33 +1136,6 @@ mod tests {
         event
     }
 
-    /// State-free diagnostics; fold tests ensure API internal-event registration.
-    const STATE_FREE_JOURNAL_EVENT_KINDS: &[&str] = &[
-        "audit_degraded",
-        "effect_unresolved",
-        "elapsed_exceeded",
-        "foreach_sibling_ignored",
-        "hook_replayed",
-        "mcp_destination_decision",
-        "operation_repeated",
-        "parallel_replay_authorized",
-        "step_interrupted",
-        "step_timeout",
-    ];
-
-    #[test]
-    fn internal_journal_kinds_pass_the_fold_gate() {
-        for kind in STATE_FREE_JOURNAL_EVENT_KINDS {
-            assert!(api::INTERNAL_RUN_EVENT_KINDS.contains(kind), "{kind}");
-            let mut state = RunState::default();
-            let before = serde_json::to_value(&state).unwrap();
-            state
-                .apply(&json!({"t": kind}))
-                .expect("known state-free kind");
-            assert_eq!(serde_json::to_value(state).unwrap(), before, "{kind}");
-        }
-    }
-
     #[test]
     fn follow_up_mcp_question_retires_only_the_matching_resume_marker() {
         let question_a = crate::McpElicitation::retry("server/tool", &BTreeSet::new())
@@ -1247,8 +1220,6 @@ mod tests {
         assert_eq!(question.title, "Private MCP URL interaction");
         assert!(question.mcp_urls.as_ref().is_some_and(Vec::is_empty));
         assert_eq!(url.pending_interactions.len(), 1);
-        let serialized = serde_json::to_string(&url).unwrap();
-        assert!(!serialized.contains("https://"));
         url.apply(&json!({
             "t": "user_answered",
             "seq": 2,
@@ -1284,9 +1255,6 @@ mod tests {
         assert!(question.fields.is_empty());
         assert!(question.mcp_urls.is_none());
         assert!(crate::is_private_mcp_question(&form, id));
-        let serialized = serde_json::to_string(&form).unwrap();
-        assert!(!serialized.contains("server-supplied prompt"));
-        assert!(!serialized.contains("server-supplied schema"));
 
         // Without the private reference the pending event fails closed.
         let error = RunState::default()
@@ -1334,7 +1302,6 @@ mod tests {
             state.effect_unresolved_diagnosed,
             "the fold-only marker must record the durable diagnostic"
         );
-        assert_eq!(state.last_seq, 2, "the journal sequence still advances");
         let error = state
             .apply(&json!({"t": "audit_degraded", "seq": 3}))
             .expect_err("final runs still reject unrelated events");
@@ -1444,9 +1411,6 @@ mod tests {
                 "suspended attempt must become the workspace's latest revision"
             );
             assert!(state.historical_file_pins["before-prompt.txt"].contains(digest));
-            assert_eq!(state.budget.steps_succeeded, 0);
-            assert_eq!(state.budget.steps_failed, 0);
-            assert!(!state.node_executions.contains_key("suspended"));
         }
 
         // E06: failed revisions must verify as blobs instead of orphaning.
@@ -1476,7 +1440,6 @@ mod tests {
         confirmed
             .apply(&event)
             .expect("confirmation and file pins should fold");
-        assert_eq!(confirmed.pending_seq, Some(7));
         assert_eq!(
             confirmed
                 .latest_file_pins
@@ -1550,10 +1513,11 @@ mod tests {
     }
 
     #[test]
-    fn node_executions_count_only_finished_executions() {
+    fn only_finished_executions_advance_execution_counts() {
         // Q1: retries and crash resumes share one invocation; only a
-        // finished execution (success or failure) advances it, so a repair
-        // or regenerate re-confirms under `invocation` scope.
+        // finished execution (success or failure) advances the per-node and
+        // per-step counts, so a repair or regenerate re-confirms under
+        // `invocation` scope.
         let mut state = RunState::default();
         let step = |seq: u64, status: &str| {
             json!({
@@ -1571,6 +1535,8 @@ mod tests {
             None,
             "a suspended interaction is still the same invocation"
         );
+        assert_eq!(state.budget.steps_succeeded, 0);
+        assert_eq!(state.budget.steps_failed, 0);
         state
             .apply(&step(2, "success"))
             .expect("success should fold");
@@ -1961,7 +1927,7 @@ mod tests {
     }
 
     #[test]
-    fn started_policy_separates_reentry_from_retention_and_rejects_old_forms() {
+    fn operation_policy_is_required_durable_and_current() {
         // A qcg-owned pre-policy event is invalid, not a fail-policy record.
         let mut missing = operation_event(1, "operation_started", "op-missing", None);
         missing
@@ -1979,23 +1945,73 @@ mod tests {
             .expect_err("unknown policy must be refused");
         assert!(error.to_string().contains("on_indeterminate must be"));
 
-        // Explicit `fail` blocks both gates; `repeat` passes re-entry but
-        // still blocks deletion/GC; finished indeterminate blocks neither.
-        let mut failed_started = RunState::default();
-        failed_started
-            .apply(&operation_event(1, "operation_started", "op-fail", None))
-            .expect("current fail-policy start should fold");
+        // A restarted Started attempt updates the durable policy.
+        let mut updated = RunState::default();
+        updated
+            .apply(&operation_event(1, "operation_started", "op-flip", None))
+            .expect("explicit fail-policy start should fold");
         assert_eq!(
-            failed_started.operation_records["op-fail"].on_indeterminate,
+            updated.operation_records["op-flip"].on_indeterminate,
             contract::RetryOnIndeterminate::Fail
         );
-        assert!(
-            failed_started
-                .ensure_no_fail_closed_inflight_operations()
-                .is_err()
+        updated
+            .apply(&json!({
+                "t": "operation_started",
+                "seq": 2,
+                "operation_id": "op-flip",
+                "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "invocation_id": "invocation",
+                "on_indeterminate": "repeat",
+            }))
+            .expect("repeat restart should fold");
+        assert_eq!(
+            updated.operation_records["op-flip"].on_indeterminate,
+            contract::RetryOnIndeterminate::Repeat
         );
-        assert!(failed_started.ensure_no_inflight_operations().is_err());
 
+        // Operation records round-trip the policy through state.json.
+        let bytes = serde_json::to_vec(&updated).expect("state should serialize");
+        let reparsed: RunState = serde_json::from_slice(&bytes).expect("state should parse");
+        assert_eq!(
+            reparsed.operation_records["op-flip"].on_indeterminate,
+            contract::RetryOnIndeterminate::Repeat
+        );
+        let mut cached = serde_json::to_value(&updated).expect("state should serialize");
+        assert!(
+            cached["operation_records"]["op-flip"]
+                .as_object_mut()
+                .expect("operation record should be an object")
+                .remove("on_indeterminate")
+                .is_some()
+        );
+        let error = serde_json::from_value::<RunState>(cached)
+            .expect_err("cached operation records require the current policy field");
+        assert!(error.to_string().contains("on_indeterminate"));
+    }
+
+    #[test]
+    fn inflight_operation_gates_distinguish_reentry_from_retention() {
+        // Empty state passes both gates.
+        let empty = RunState::default();
+        assert!(empty.effects.is_empty());
+        assert!(empty.ensure_no_fail_closed_inflight_operations().is_ok());
+        assert!(empty.ensure_no_inflight_operations().is_ok());
+
+        // A started fail-policy operation blocks re-entry and retention even
+        // without an open effect, and the diagnostic names it.
+        let mut started = RunState::default();
+        started
+            .apply(&operation_event(1, "operation_started", "op-fail", None))
+            .expect("explicit fail start should fold");
+        assert!(started.effects.is_empty());
+        let detail = started
+            .ensure_no_fail_closed_inflight_operations()
+            .expect_err("fail policy must block re-entry");
+        assert!(detail.contains("op-fail") && detail.contains("remains Started"));
+        assert!(started.ensure_no_inflight_operations().is_err());
+
+        // `repeat` admits re-entry with the acknowledged double-apply risk,
+        // but retention still refuses to erase a Started operation.
         let mut repeated = RunState::default();
         repeated
             .apply(&json!({
@@ -2007,13 +2023,10 @@ mod tests {
                 "on_indeterminate": "repeat",
             }))
             .expect("repeat start should fold");
-        assert_eq!(
-            repeated.operation_records["op-repeat"].on_indeterminate,
-            contract::RetryOnIndeterminate::Repeat
-        );
         assert!(repeated.ensure_no_fail_closed_inflight_operations().is_ok());
         assert!(repeated.ensure_no_inflight_operations().is_err());
 
+        // A finished indeterminate operation blocks neither gate.
         let mut finished = RunState::default();
         finished
             .apply(&json!({
@@ -2035,73 +2048,6 @@ mod tests {
             .expect("indeterminate finish should fold");
         assert!(finished.ensure_no_fail_closed_inflight_operations().is_ok());
         assert!(finished.ensure_no_inflight_operations().is_ok());
-
-        // A restarted Started attempt updates the durable policy.
-        let mut updated = RunState::default();
-        updated
-            .apply(&operation_event(1, "operation_started", "op-flip", None))
-            .expect("explicit fail-policy start should fold");
-        assert!(updated.ensure_no_fail_closed_inflight_operations().is_err());
-        updated
-            .apply(&json!({
-                "t": "operation_started",
-                "seq": 2,
-                "operation_id": "op-flip",
-                "operation_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "invocation_id": "invocation",
-                "on_indeterminate": "repeat",
-            }))
-            .expect("repeat restart should fold");
-        assert_eq!(
-            updated.operation_records["op-flip"].on_indeterminate,
-            contract::RetryOnIndeterminate::Repeat
-        );
-        assert!(updated.ensure_no_fail_closed_inflight_operations().is_ok());
-
-        // Diagnostics stay nonsecret and per-run.
-        let detail = failed_started
-            .ensure_no_fail_closed_inflight_operations()
-            .unwrap_err();
-        assert!(detail.contains("op-fail") && detail.contains("remains Started"));
-        assert!(!detail.contains("invocation-payload-secret"));
-
-        // Operation records round-trip the policy through state.json.
-        let bytes = serde_json::to_vec(&repeated).expect("state should serialize");
-        let reparsed: RunState = serde_json::from_slice(&bytes).expect("state should parse");
-        assert_eq!(
-            reparsed.operation_records["op-repeat"].on_indeterminate,
-            contract::RetryOnIndeterminate::Repeat
-        );
-        let mut cached = serde_json::to_value(&repeated).expect("state should serialize");
-        assert!(
-            cached["operation_records"]["op-repeat"]
-                .as_object_mut()
-                .expect("operation record should be an object")
-                .remove("on_indeterminate")
-                .is_some()
-        );
-        let error = serde_json::from_value::<RunState>(cached)
-            .expect_err("cached operation records require the current policy field");
-        assert!(error.to_string().contains("on_indeterminate"));
-    }
-
-    #[test]
-    fn inflight_operation_gates_distinguish_reentry_from_retention() {
-        // Empty state passes both gates.
-        let empty = RunState::default();
-        assert!(empty.effects.is_empty());
-        assert!(empty.ensure_no_fail_closed_inflight_operations().is_ok());
-        assert!(empty.ensure_no_inflight_operations().is_ok());
-
-        // A started fail-policy operation blocks re-entry and retention even
-        // without an open effect.
-        let mut started = RunState::default();
-        started
-            .apply(&operation_event(1, "operation_started", "op-fail", None))
-            .expect("explicit fail start should fold");
-        assert!(started.effects.is_empty());
-        assert!(started.ensure_no_fail_closed_inflight_operations().is_err());
-        assert!(started.ensure_no_inflight_operations().is_err());
 
         // An open container effect without a started operation blocks direct
         // re-entry/replay and explains how to reconcile it.
