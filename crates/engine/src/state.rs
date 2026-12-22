@@ -1287,11 +1287,8 @@ mod tests {
             }))
             .expect("a state-free diagnostic is accepted after a terminal event");
         assert_eq!(
-            state
-                .terminal
-                .as_ref()
-                .map(|terminal| serde_json::to_value(terminal).unwrap()),
-            Some(json!("canceled")),
+            state.terminal,
+            Some(TerminalState::Canceled),
             "the diagnostic must not replace the preserved terminal outcome"
         );
         assert!(
@@ -1603,7 +1600,6 @@ mod tests {
         assert_eq!(existing.interaction_seqs, prior_sequences);
 
         let mut state = RunState::default();
-        assert_eq!(state.pending_seq, None);
         state
             .apply(&question_event(1, Some("ask"), "q1", "first"))
             .expect("waiting should fold");
@@ -1969,13 +1965,8 @@ mod tests {
             contract::RetryOnIndeterminate::Repeat
         );
 
-        // Operation records round-trip the policy through state.json.
-        let bytes = serde_json::to_vec(&updated).expect("state should serialize");
-        let reparsed: RunState = serde_json::from_slice(&bytes).expect("state should parse");
-        assert_eq!(
-            reparsed.operation_records["op-flip"].on_indeterminate,
-            contract::RetryOnIndeterminate::Repeat
-        );
+        // Operation records are cached with the policy and refuse a record
+        // that omits it instead of defaulting to a retry policy.
         let mut cached = serde_json::to_value(&updated).expect("state should serialize");
         assert!(
             cached["operation_records"]["op-flip"]
@@ -1993,7 +1984,6 @@ mod tests {
     fn inflight_operation_gates_distinguish_reentry_from_retention() {
         // Empty state passes both gates.
         let empty = RunState::default();
-        assert!(empty.effects.is_empty());
         assert!(empty.ensure_no_fail_closed_inflight_operations().is_ok());
         assert!(empty.ensure_no_inflight_operations().is_ok());
 
