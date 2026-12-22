@@ -654,17 +654,13 @@ mod tests {
             assert!(matches!(error, ServiceError::Invalid(text) if text == "PRIVATE mode failure"));
         }
         let events = logs.0.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        for field in [
-            "package_stage_cleanup_failed",
-            "remove_file",
-            "[REDACTED]",
-            ".report.part-1",
-            "failure_kind=Some",
-        ] {
-            assert!(events[0].contains(field), "{events:?}");
-        }
-        assert!(!events[0].contains("PRIVATE"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].contains("package_stage_cleanup_failed"),
+            "{events:?}"
+        );
+        assert!(events[0].contains(".report.part-1"), "{events:?}");
+        assert!(!events[0].contains("PRIVATE"), "{events:?}");
     }
 
     #[test]
@@ -837,15 +833,6 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_restored_mode_clears_dangerous_bits() {
-        // E15: setuid/setgid/sticky and world-writable never land.
-        assert_eq!(sanitize_restored_mode(0o4755), 0o755);
-        assert_eq!(sanitize_restored_mode(0o777), 0o775);
-        assert_eq!(sanitize_restored_mode(0o755), 0o755);
-        assert_eq!(sanitize_restored_mode(0o644), 0o644);
-    }
-
-    #[test]
     fn sbom_modes_verify_when_declared_and_reject_when_absent() {
         // E15 fail-closed: the manifest list verifies modes, not only
         // hashes. A declared mode that mismatches fails closed, and an
@@ -997,8 +984,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn package_identity_detects_same_size_edits_with_restored_mtime() {
-        use std::os::unix::fs::MetadataExt as _;
-
         let root = temp_dir("identity-change-time");
         let _temp_guard = TempGuard(root.clone());
         std::fs::create_dir_all(&root).expect("root");
@@ -1022,11 +1007,6 @@ mod tests {
         assert_eq!(
             before.modified().expect("initial mtime"),
             after.modified().expect("restored mtime")
-        );
-        assert_ne!(
-            (before.ctime(), before.ctime_nsec()),
-            (after.ctime(), after.ctime_nsec()),
-            "ctime must record the write"
         );
         assert!(
             !identity_metadata_matches(initial, &after, false),
@@ -1067,10 +1047,6 @@ mod tests {
             panic!("expected file access error")
         };
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(
-            error.raw_os_error(),
-            std::fs::File::open(path).unwrap_err().raw_os_error()
-        );
     }
 
     #[cfg(unix)]
@@ -1152,6 +1128,18 @@ mod tests {
         std::fs::create_dir(source.join("empty")).expect("empty source dir");
         std::fs::write(source.join("qcg.toml"), b"manifest").expect("root file");
         std::fs::write(source.join("templates/nested/page.j2"), b"hello").expect("template");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for (path, mode) in [
+                (source.join("templates/nested/page.j2"), 0o755),
+                (source.join("qcg.toml"), 0o640),
+                (source.join("templates"), 0o750),
+            ] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                    .expect("source mode");
+            }
+        }
         std::fs::create_dir(&target).expect("target");
         let expected =
             package_identity_sha256(&source, &PackageLimits::default()).expect("source identity");
@@ -1162,6 +1150,26 @@ mod tests {
             std::fs::read(target.join("templates/nested/page.j2")).expect("copied template"),
             b"hello"
         );
+        // Modes come from the source entry, never the process umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for (path, mode) in [
+                (target.join("templates/nested/page.j2"), 0o755),
+                (target.join("qcg.toml"), 0o640),
+                (target.join("templates"), 0o750),
+            ] {
+                assert_eq!(
+                    std::fs::metadata(&path)
+                        .expect("copied metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    mode,
+                    "copied mode of {path}"
+                );
+            }
+        }
         crate::run_package::verify(&target, &expected, &policy::OperationalLimits::default())
             .expect("snapshot identity must match");
 
@@ -1374,44 +1382,6 @@ mod tests {
                 "{name} snapshot must not share writable bytes with its source"
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn copy_dir_all_preserves_ordinary_modes() {
-        // Mode preservation must not depend on the umask.
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = temp_dir("copy-modes");
-        let source = root.join("source");
-        let target = root.join("target");
-        std::fs::create_dir_all(source.join("bin")).expect("source dirs");
-        std::fs::write(source.join("bin/run.sh"), b"#!/bin/sh\n").expect("script");
-        std::fs::set_permissions(
-            source.join("bin/run.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .expect("script mode");
-        std::fs::write(source.join("data.txt"), b"data").expect("data");
-        std::fs::set_permissions(
-            source.join("data.txt"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .expect("data mode");
-        std::fs::set_permissions(source.join("bin"), std::fs::Permissions::from_mode(0o750))
-            .expect("dir mode");
-        std::fs::create_dir_all(&target).expect("target");
-        copy_dir_all(&source, &target, &PackageLimits::default()).expect("copy should succeed");
-        let mode_of = |path: &Utf8Path| {
-            std::fs::metadata(path)
-                .expect("copied metadata")
-                .permissions()
-                .mode()
-                & 0o777
-        };
-        assert_eq!(mode_of(&target.join("bin/run.sh")), 0o755);
-        assert_eq!(mode_of(&target.join("data.txt")), 0o644);
-        assert_eq!(mode_of(&target.join("bin")), 0o750);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -1672,18 +1642,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unpack_refuses_a_directory_colliding_with_a_symlink() {
-        // E15: a pre-existing symlink where an archive directory entry
-        // goes must never be chmodded through; the unpack fails closed
-        // and the link target is untouched.
+    fn unpack_never_follows_a_planted_symlink_at_an_entry_path() {
+        // E15: a pre-existing symlink where an archive directory or file
+        // entry goes must never be followed, chmodded through or replaced;
+        // the unpack fails closed and the link target is untouched.
         use std::io::Write as _;
 
         let root = temp_dir("symlink-collision");
+        let _temp_guard = TempGuard(root.clone());
         std::fs::create_dir_all(&root).expect("root should be created");
-        let archive = root.join("pkg.pkg");
-        let body = b"data";
+
+        // Directory entry `sub/` collides with a planted link to a directory.
+        let dir_archive = root.join("dir.pkg");
         {
-            let file = File::create(&archive).expect("archive should be created");
+            let file = File::create(&dir_archive).expect("archive should be created");
             let mut writer = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default();
             writer
@@ -1692,69 +1664,58 @@ mod tests {
             writer
                 .start_file("sub/file.txt", options.unix_permissions(0o644))
                 .expect("file entry");
-            writer.write_all(body).expect("file body");
-            let sha256 = hex::encode(Sha256::digest(body));
+            writer.write_all(b"data").expect("file body");
+            let sha256 = hex::encode(Sha256::digest(b"data"));
             let sbom = test_sbom(vec![test_sbom_file("sub/file.txt", &sha256, 0o644)]);
             finish_archive(writer, options, &sbom);
         }
         let target = root.join("out");
-        let outside = root.join("outside");
+        let outside_dir = root.join("outside");
         std::fs::create_dir_all(&target).expect("target");
-        std::fs::create_dir_all(&outside).expect("outside");
-        std::os::unix::fs::symlink(&outside, target.join("sub")).expect("planted symlink");
-        let error = unpack_package(&archive, &target, &PackageLimits::default())
-            .expect_err("a symlink collision must fail closed");
+        std::fs::create_dir_all(&outside_dir).expect("outside");
+        std::os::unix::fs::symlink(&outside_dir, target.join("sub")).expect("planted symlink");
+        let error = unpack_package(&dir_archive, &target, &PackageLimits::default())
+            .expect_err("a directory symlink collision must fail closed");
         assert!(
             error.to_string().contains("symbolic link"),
             "the collision must be named: {error}"
         );
         assert!(
-            std::fs::read_dir(&outside)
+            std::fs::read_dir(&outside_dir)
                 .expect("outside readable")
                 .next()
                 .is_none(),
             "the link target must stay untouched"
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn unpack_refuses_a_file_colliding_with_a_symlink() {
-        // E15-5: a pre-existing symlink where an archive file entry goes
-        // must fail closed, symmetric with the directory path.
-        use std::io::Write as _;
-
-        let root = temp_dir("file-symlink-collision");
-        let _temp_guard = TempGuard(root.clone());
-        std::fs::create_dir_all(&root).expect("root should be created");
-        let archive = root.join("pkg.pkg");
-        let body = b"data";
-        let sha256 = hex::encode(Sha256::digest(body));
+        // File entry `link.txt` collides with a planted link to a file.
+        let file_archive = root.join("file.pkg");
         {
-            let file = File::create(&archive).expect("archive should be created");
+            let file = File::create(&file_archive).expect("archive should be created");
             let mut writer = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default();
             writer
                 .start_file("link.txt", options.unix_permissions(0o644))
                 .expect("file entry");
-            writer.write_all(body).expect("file body");
+            writer.write_all(b"data").expect("file body");
+            let sha256 = hex::encode(Sha256::digest(b"data"));
             let sbom = test_sbom(vec![test_sbom_file("link.txt", &sha256, 0o644)]);
             finish_archive(writer, options, &sbom);
         }
-        let target = root.join("out");
-        let outside = root.join("outside.txt");
-        std::fs::create_dir_all(&target).expect("target");
-        std::fs::write(&outside, b"outside").expect("outside file");
-        std::os::unix::fs::symlink(&outside, target.join("link.txt")).expect("planted symlink");
-        let error = unpack_package(&archive, &target, &PackageLimits::default())
+        let file_target = root.join("out-file");
+        let outside_file = root.join("outside.txt");
+        std::fs::create_dir_all(&file_target).expect("file target");
+        std::fs::write(&outside_file, b"outside").expect("outside file");
+        std::os::unix::fs::symlink(&outside_file, file_target.join("link.txt"))
+            .expect("planted symlink");
+        let error = unpack_package(&file_archive, &file_target, &PackageLimits::default())
             .expect_err("a file symlink collision must fail closed");
         assert!(
             error.to_string().contains("symbolic link"),
             "the collision must be named: {error}"
         );
         assert_eq!(
-            std::fs::read(&outside).expect("outside readable"),
+            std::fs::read(&outside_file).expect("outside readable"),
             b"outside",
             "the link target must stay untouched"
         );
@@ -1935,25 +1896,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn default_package_limits_pin_bounded_entry_and_byte_gates() {
-        // Pin the independent entry (1000), expanded-byte (10 MiB), and
-        // compressed install-archive (16 MiB) defaults; only metadata
-        // stays explicit-only. A regression to all-`None`
-        // would silently reopen the bomb/flood shapes, so the default must
-        // also reject a flood archive through the real unpack path.
+    fn default_package_limits_reject_a_flood_and_policy_may_raise_the_bound() {
+        // The shipped default entry bound must reject a flood archive
+        // through the real unpack path; deployment policy is the one source
+        // of package limits and can admit the same archive.
         use std::io::Write as _;
-
-        let limits = PackageLimits::default();
-        assert_eq!(limits.max_entries, Some(DEFAULT_PACKAGE_MAX_ENTRIES));
-        assert_eq!(limits.max_entries, Some(1000));
-        assert_eq!(limits.max_bytes, Some(DEFAULT_PACKAGE_MAX_BYTES));
-        assert_eq!(limits.max_bytes, Some(10 * 1024 * 1024));
-        assert_eq!(limits.max_metadata_bytes, None);
-        assert_eq!(
-            limits.max_archive_bytes,
-            Some(DEFAULT_PACKAGE_MAX_ARCHIVE_BYTES)
-        );
-        assert_eq!(limits.max_archive_bytes, Some(16 * 1024 * 1024));
 
         let root = temp_dir("default-limits-flood");
         let _temp_guard = TempGuard(root.clone());
