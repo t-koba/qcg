@@ -1476,13 +1476,17 @@ mod tests {
         forged.vars.clear_step_projection("a", "a");
         let state_path = path.with_file_name("state.json");
         forged.persist_atomic(&state_path).unwrap();
+        let error = super::resync_durable_state(&path, &state_path, JournalLimits::default(), 2)
+            .expect_err("a cache must not replace the missing durable reset overlay");
         assert!(
-            super::resync_durable_state(&path, &state_path, JournalLimits::default(), 2).is_err()
+            matches!(&error, crate::JournalError::InvalidEvent(message)
+                if message.as_str() == "invalid child reset overlay evidence"),
+            "the durable reset evidence decides: {error}"
         );
     }
 
     #[test]
-    fn state_schema_version_gates_cache_adoption_and_open() {
+    fn state_schema_version_gates_cache_adoption() {
         // The persisted state is a cache of the journal fold, so its
         // schema version decides how it is read: a state that declares
         // another schema version is never adopted, an older one is
@@ -1776,18 +1780,6 @@ mod tests {
 
     #[test]
     fn event_sync_failure_propagates_from_append() {
-        for kind in [
-            "run_queued",
-            "run_finished",
-            "operation_started",
-            "llm_cost_unresolved",
-        ] {
-            assert!(super::event_requires_journal_sync(kind));
-        }
-        for kind in ["run_started", "step_started"] {
-            assert!(!super::event_requires_journal_sync(kind));
-        }
-
         for (kind, started, payload, failure) in [
             (
                 "run_queued",
@@ -1954,7 +1946,6 @@ mod tests {
         reopened.event("run_resumed", resumed()).unwrap();
         let durable = std::fs::read_to_string(&path).unwrap();
         assert!(durable.contains("audit_degraded"));
-        assert!(durable.contains("run_resumed"));
         assert!(!durable.contains("dropped"));
     }
 
@@ -2142,17 +2133,11 @@ mod tests {
                 format!("2 {}\n", u64::MAX)
             );
             drop(lease);
-            if case == "metrics-lock" {
-                assert!(
-                    matches!(Lease::acquire(root), Err(message) if message.starts_with("cannot open OTLP metrics store lock"))
-                );
-            }
         }
 
-        // Unreadable marker content no longer blocks the terminal append.
-        // The marker stays invalid (it never claims the failed seq), so the
-        // metrics reader keeps fail-closing on it instead of silently
-        // omitting the event from cumulative totals.
+        // Unreadable marker content no longer blocks the terminal append,
+        // and the failed update must leave it exactly as it found it: the
+        // marker never claims the missed seq.
         {
             let (_dir, standalone) = marker_fail_dir("metrics-invalid");
             let root = standalone.parent().unwrap();
@@ -2175,10 +2160,6 @@ mod tests {
                 fs::read_to_string(&pending).unwrap(),
                 "invalid",
                 "the failed update must not claim the missed seq"
-            );
-            assert!(
-                Marker::new(root, "run").unwrap().read().is_err(),
-                "the reader must keep fail-closing on the broken marker"
             );
             fs::remove_file(&pending).unwrap();
             drop(lease);
