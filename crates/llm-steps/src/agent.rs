@@ -227,17 +227,15 @@ impl StepExecutor for LlmAgentStep {
             .max_tokens_total
             .ok_or_else(|| StepError::failed(&node.id, "agent max_tokens_total is required"))?;
         let max_tool_calls_total = params.max_tool_calls_total.unwrap_or(32);
-        let checkpoint = match resume_checkpoint(ctx, node)? {
-            CheckpointResume::Resume(checkpoint) => checkpoint,
-            CheckpointResume::NeedsConfirm(confirm) => {
-                return Ok(StepOutcome::NeedsConfirm {
-                    confirm,
-                    // The stored side effect carries no write of this attempt:
-                    // the attempt that wrote has its own suspension record.
-                    files: Vec::new(),
-                });
-            }
-        };
+        let checkpoint = load_checkpoint(ctx, node)?;
+        if let Some(confirm) = pending_confirmation(ctx, node, checkpoint.as_ref())? {
+            return Ok(StepOutcome::NeedsConfirm {
+                confirm,
+                // The stored side effect carries no write of this attempt:
+                // the attempt that wrote has its own suspension record.
+                files: Vec::new(),
+            });
+        }
         // A stored side effect without a confirmation was interrupted
         // mid-execution. The exact call is re-issued below and the
         // operation guard decides from the durable record: a cached
@@ -1355,17 +1353,11 @@ async fn authorize_mcp_tools(
     Ok(None)
 }
 
-/// How the node continues from its stored checkpoint: with the state to
-/// resume, or with a confirmation question that must be re-emitted.
-enum CheckpointResume {
-    Resume(Option<AgentCheckpoint>),
-    NeedsConfirm(api::ConfirmSpec),
-}
-
-/// Loads and validates the node's checkpoint, then applies the confirmation
-/// gate to a pending side effect: an approved call resumes, a rejected one
-/// refuses, and an undecided one re-emits the exact stored operation.
-fn resume_checkpoint(ctx: &StepContext<'_>, node: &NodeDef) -> Result<CheckpointResume, StepError> {
+/// Loads and validates the node's stored checkpoint, if any.
+fn load_checkpoint(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+) -> Result<Option<AgentCheckpoint>, StepError> {
     let checkpoint = ctx
         .journal
         .state()
@@ -1378,38 +1370,44 @@ fn resume_checkpoint(ctx: &StepContext<'_>, node: &NodeDef) -> Result<Checkpoint
             StepError::failed(&node.id, format!("invalid agent checkpoint: {error}"))
         })?;
     validate_agent_checkpoint(&node.id, checkpoint.as_ref())?;
-    if let Some(confirm) = checkpoint
-        .as_ref()
-        .and_then(|stored| stored.pending_confirm.as_ref())
-    {
-        // Waiting-for-confirmation resume: re-emit the exact stored
-        // operation when still undecided, so the model never
-        // substitutes a different target under the same approval.
-        // Approved resumes fall through to execute the stored call
-        // below instead of regenerating via the LLM (A06). Staleness
-        // is fail-closed: the stored id binds the digest computed
-        // under the old scope/details, so a changed manifest simply
-        // never matches a fresh confirmation (E07/Q1).
-        // E07f: Rejected stays rejected (fail-closed refusal), never
-        // re-emitted as undecided. Only an explicit approval resumes;
-        // a missing decision re-emits as undecided.
-        match ctx.run.confirmations.get(&confirm.id) {
-            // Approved: execute the stored pending call below without
-            // an LLM round-trip; the turn loop handles it first.
-            Some(true) => {}
-            Some(false) => {
-                return Err(StepError::Refused {
-                    node: node.id.clone(),
-                    message: format!(
-                        "side effect for node `{}` was rejected; refusing resume",
-                        node.id
-                    ),
-                });
-            }
-            None => return Ok(CheckpointResume::NeedsConfirm(confirm.clone())),
-        }
+    Ok(checkpoint)
+}
+
+/// Applies the confirmation gate to a pending side effect: an approved call
+/// resumes, a rejected one refuses, and an undecided one returns the exact
+/// stored operation to re-emit.
+fn pending_confirmation(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    checkpoint: Option<&AgentCheckpoint>,
+) -> Result<Option<api::ConfirmSpec>, StepError> {
+    let Some(confirm) = checkpoint.and_then(|stored| stored.pending_confirm.as_ref()) else {
+        return Ok(None);
+    };
+    // Waiting-for-confirmation resume: re-emit the exact stored
+    // operation when still undecided, so the model never
+    // substitutes a different target under the same approval.
+    // Approved resumes fall through to execute the stored call
+    // below instead of regenerating via the LLM (A06). Staleness
+    // is fail-closed: the stored id binds the digest computed
+    // under the old scope/details, so a changed manifest simply
+    // never matches a fresh confirmation (E07/Q1).
+    // E07f: Rejected stays rejected (fail-closed refusal), never
+    // re-emitted as undecided. Only an explicit approval resumes;
+    // a missing decision re-emits as undecided.
+    match ctx.run.confirmations.get(&confirm.id) {
+        // Approved: execute the stored pending call below without
+        // an LLM round-trip; the turn loop handles it first.
+        Some(true) => Ok(None),
+        Some(false) => Err(StepError::Refused {
+            node: node.id.clone(),
+            message: format!(
+                "side effect for node `{}` was rejected; refusing resume",
+                node.id
+            ),
+        }),
+        None => Ok(Some(confirm.clone())),
     }
-    Ok(CheckpointResume::Resume(checkpoint))
 }
 
 /// Pending-call fields of an agent checkpoint: everything that identifies
