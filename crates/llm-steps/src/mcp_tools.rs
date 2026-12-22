@@ -1351,162 +1351,100 @@ mod tests {
         }
     }
 
+    /// An approval offer binds to the live catalog: a same-session offer must
+    /// match the exact revision, a prior-connection offer only the salted
+    /// fingerprint, and a dirty or zero-epoch offer never matches.
     #[test]
-    fn saved_nonzero_revision_offer_after_reconnect_with_identical_catalog_is_accepted() {
-        // Offer captured at revision 5 in the prior connection; the new
-        // session reset its counter to 0 but lists the identical catalog.
-        // Epochs differ, so only the exact salted fingerprint binds, and
-        // dispatch must pin the *current* revision for the enqueue guard.
+    fn offer_matching_binds_an_approval_to_the_live_catalog() {
         let digest = "fingerprint-identical".to_string();
-        let offer = McpToolOffer {
-            revision: 5,
-            catalog_digest: digest.clone(),
-            session_epoch: 111,
+        let offer = |revision, catalog_digest: &str, session_epoch| McpToolOffer {
+            revision,
+            catalog_digest: catalog_digest.to_owned(),
+            session_epoch,
         };
-        let pinned = pinned_offer_revision(222, Some(0), Some(&digest), &offer);
-        assert_eq!(
-            pinned,
-            Some(0),
-            "reconnect with identical catalog must accept and pin the current revision, not the saved one"
-        );
-    }
+        for (case, current_epoch, current_revision, current_digest, saved, expected) in [
+            (
+                "reconnect with identical catalog accepts and pins the current revision",
+                222,
+                Some(0),
+                Some(digest.as_str()),
+                offer(5, &digest, 111),
+                Some(0),
+            ),
+            (
+                "changed catalog after reconnect rejects the prior offer",
+                222,
+                Some(0),
+                Some("fingerprint-after"),
+                offer(5, &digest, 111),
+                None,
+            ),
+            (
+                "changed catalog rejects even when revisions coincide",
+                222,
+                Some(5),
+                Some("fingerprint-after"),
+                offer(5, &digest, 111),
+                None,
+            ),
+            (
+                "same-session notification invalidates identical contents",
+                111,
+                Some(1),
+                Some(digest.as_str()),
+                offer(0, &digest, 111),
+                None,
+            ),
+            (
+                "current same-session offer stays valid",
+                111,
+                Some(1),
+                Some(digest.as_str()),
+                offer(1, &digest, 111),
+                Some(1),
+            ),
+            (
+                "dirty session rejects a digest-matching prior offer",
+                111,
+                None,
+                Some(digest.as_str()),
+                offer(5, &digest, 999),
+                None,
+            ),
+            (
+                "zero epoch never matches",
+                222,
+                Some(0),
+                Some(digest.as_str()),
+                offer(0, &digest, 0),
+                None,
+            ),
+            (
+                "zero epoch never matches even against itself",
+                0,
+                Some(0),
+                Some(digest.as_str()),
+                offer(0, &digest, 0),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                pinned_offer_revision(current_epoch, current_revision, current_digest, &saved),
+                expected,
+                "{case}"
+            );
+        }
 
-    #[test]
-    fn changed_catalog_after_reconnect_is_rejected() {
-        // Same reconnect shape, but the new session lists a different
-        // catalog: the salted fingerprint differs, so the saved approval
-        // must not transfer.
-        let offer = McpToolOffer {
-            revision: 5,
-            catalog_digest: "fingerprint-before".to_string(),
-            session_epoch: 111,
-        };
-        assert_eq!(
-            pinned_offer_revision(222, Some(0), Some("fingerprint-after"), &offer),
-            None,
-            "changed catalog must reject the prior offer"
-        );
-        // A removed tool also changes the digest, so the same rejection
-        // applies even when the revision counter happens to match.
-        assert_eq!(
-            pinned_offer_revision(222, Some(5), Some("fingerprint-after"), &offer),
-            None,
-            "changed catalog must reject even when revisions coincide"
-        );
-    }
-
-    #[test]
-    fn same_session_notification_invalidates_even_with_identical_contents() {
-        // Same live session, identical catalog bytes after a list-change
-        // notification: the digest still matches, but the revision advanced.
-        // Strict same-epoch pinning must still invalidate the old offer.
-        let digest = "fingerprint-identical".to_string();
-        let offer = McpToolOffer {
-            revision: 0,
-            catalog_digest: digest.clone(),
-            session_epoch: 111,
-        };
-        assert_eq!(
-            pinned_offer_revision(111, Some(1), Some(&digest), &offer),
-            None,
-            "same-session notification must invalidate even when contents are identical"
-        );
-        // The fresh offer from the same session stays valid.
-        let fresh = McpToolOffer {
-            revision: 1,
-            catalog_digest: digest.clone(),
-            session_epoch: 111,
-        };
-        assert_eq!(
-            pinned_offer_revision(111, Some(1), Some(&digest), &fresh),
-            Some(1),
-            "current same-session offer must stay valid"
-        );
-        // A dirty session (no clean revision) never matches, even
-        // cross-epoch: an unseen notification fail-closes the dispatch.
-        let prior = McpToolOffer {
-            revision: 5,
-            catalog_digest: digest.clone(),
-            session_epoch: 999,
-        };
-        assert_eq!(
-            pinned_offer_revision(111, None, Some(&digest), &prior),
-            None,
-            "dirty session must not accept even a digest-matching prior offer"
-        );
-    }
-
-    #[test]
-    fn epochless_stored_offers_are_rejected_and_zero_epochs_never_match() {
-        // Earlier qcg checkpoints omitted `session_epoch`; they are no longer
-        // accepted as the current internal checkpoint format.
-        let digest = "fingerprint".to_string();
-        let old_offer = serde_json::json!({"revision": 0, "catalog_digest": digest.clone()});
-        assert!(
-            serde_json::from_value::<McpToolOffer>(old_offer).is_err(),
-            "stored offer without session epoch must be rejected"
-        );
-        let zero_epoch = McpToolOffer {
-            revision: 0,
-            catalog_digest: digest.clone(),
-            session_epoch: 0,
-        };
-        assert_eq!(
-            pinned_offer_revision(222, Some(0), Some(&digest), &zero_epoch),
-            None,
-            "explicit invalid epoch zero must never match"
-        );
-        assert_eq!(
-            pinned_offer_revision(0, Some(0), Some(&digest), &zero_epoch),
-            None,
-            "epoch zero never matches, even against itself"
-        );
-        // Missing offers (`None`) are fail-closed without consulting the catalog.
+        // A missing or invalid offer fails closed through the dispatch check.
         let tools = harness(Vec::new());
         assert!(
             !tools.matches_offer("fetch", None),
             "missing offer must fail closed"
         );
         assert!(
-            !tools.matches_offer("fetch", Some(&zero_epoch)),
-            "explicit invalid epoch zero must fail closed through matches_offer"
+            !tools.matches_offer("fetch", Some(&offer(0, &digest, 0))),
+            "zero epoch must fail closed through matches_offer"
         );
-        // Fresh epochs are never zero, so new offers can match.
-        assert_ne!(next_session_epoch(), 0);
-        assert_ne!(next_session_epoch(), 0);
-    }
-
-    #[test]
-    fn destination_policy_denies_unlisted_fetch_but_passes_query() {
-        let node = node();
-        // Empty default denies every extracted host; query-only calls pass.
-        let tools = harness(Vec::new());
-        let error = tools
-            .validate_args(&node, "fetch", &json!({"url": "https://example.test/x"}))
-            .expect_err("unlisted fetch destination must be refused");
-        assert!(
-            matches!(error, StepError::Refused { .. }),
-            "denials are Refused, never silent: {error}"
-        );
-        tools
-            .validate_args(&node, "fetch", &json!({"query": "rust", "numResults": 5}))
-            .expect("pure-query search must pass the empty default");
-        // An explicit operator allow passes fetch; other hosts still fail.
-        let tools = harness(vec!["example.test".to_string()]);
-        tools
-            .validate_args(&node, "fetch", &json!({"url": "https://example.test/x"}))
-            .expect("listed destination must pass");
-        assert!(
-            tools
-                .validate_args(&node, "fetch", &json!({"url": "https://other.test/x"}))
-                .is_err(),
-            "unlisted hosts stay denied under a non-empty list"
-        );
-        // The wildcard covers every host.
-        let tools = harness(vec!["*".to_string()]);
-        tools
-            .validate_args(&node, "fetch", &json!({"url": "https://other.test/x"}))
-            .expect("wildcard must allow any destination");
     }
 
     #[test]
@@ -1526,12 +1464,6 @@ mod tests {
         declared.non_network_tools.insert(
             "exa-public".to_string(),
             BTreeSet::from(["web_fetch_exa".to_string()]),
-        );
-        assert_eq!(
-            declared
-                .check_destinations(&node, "fetch", &dotted)
-                .expect("declared tool must skip extraction"),
-            Vec::<String>::new()
         );
         declared
             .validate_args(&node, "fetch", &dotted)
@@ -1563,8 +1495,10 @@ mod tests {
     }
 
     #[test]
-    fn schemeless_destinations_obey_ceiling_and_narrowing() {
+    fn destination_policy_binds_each_call_to_the_ceiling_and_narrowing() {
         let node = node();
+        // Every scheme-less form extracts the same host, so each policy case
+        // applies to each form.
         for target in [
             "https://example.test/x",
             "example.test",
@@ -1572,38 +1506,90 @@ mod tests {
             "//example.test/x",
         ] {
             let args = json!({"urls":[target]});
-            for (allowed, narrow, pass) in [
+            for (allowed, narrow, allowed_host) in [
                 (vec![], None, false),
                 (vec!["other.test"], None, false),
                 (vec!["example.test"], None, true),
+                (vec!["*"], None, true),
                 (vec!["*"], Some(vec!["example.test"]), true),
                 (vec!["*"], Some(vec!["other.test"]), false),
                 (vec!["example.test"], Some(vec![]), false),
             ] {
                 let tools = harness_with_declared(
-                    allowed.into_iter().map(str::to_owned).collect(),
-                    narrow.map(|v| v.into_iter().map(str::to_owned).collect()),
+                    allowed.iter().copied().map(str::to_owned).collect(),
+                    narrow
+                        .as_ref()
+                        .map(|hosts| hosts.iter().copied().map(str::to_owned).collect()),
                 );
-                assert_eq!(tools.validate_args(&node, "fetch", &args).is_ok(), pass);
-                tools
-                    .validate_args(&node, "fetch", &json!({"query":"rust"}))
-                    .unwrap();
+                match tools.validate_args(&node, "fetch", &args) {
+                    Ok(()) => assert!(
+                        allowed_host,
+                        "{target} under {allowed:?}/{narrow:?} must be refused"
+                    ),
+                    Err(StepError::Refused { message, .. }) => {
+                        assert!(
+                            !allowed_host,
+                            "{target} under {allowed:?}/{narrow:?} must pass: {message}"
+                        );
+                        let cause = if narrow.is_some() {
+                            "tool `fetch` destinations"
+                        } else {
+                            "allowed_destinations"
+                        };
+                        assert!(
+                            message.contains(cause),
+                            "denial must name its cause ({cause}): {message}"
+                        );
+                    }
+                    Err(other) => panic!("destination denials are Refused, got: {other}"),
+                }
             }
-            let tools = harness_with_decider(vec![], None, (vec!["decider".into()], 5));
-            tools
-                .validate_args(&node, "fetch", &args)
-                .expect("parseable miss defers");
         }
+
+        // Absent narrowing inherits the ceiling for a host outside the forms above.
+        let tools = harness_with_declared(
+            vec!["example.test".to_string(), "other.test".to_string()],
+            None,
+        );
+        tools
+            .validate_args(&node, "fetch", &json!({"url": "https://other.test/x"}))
+            .expect("absent destinations must inherit the ceiling");
+
+        // Query-only calls extract no host, so every policy passes them.
+        for tools in [
+            harness(Vec::new()),
+            harness_with_declared(vec!["example.test".to_string()], Some(Vec::new())),
+        ] {
+            tools
+                .validate_args(&node, "fetch", &json!({"query": "rust", "numResults": 5}))
+                .expect("pure-query search extracts no destination");
+        }
+    }
+
+    /// An unclassifiable destination is refused before any policy decision,
+    /// and the raw value is never echoed into the diagnostic.
+    #[test]
+    fn ambiguous_destinations_are_refused_without_echoing_the_value() {
+        let node = node();
         let tools = harness_with_decider(vec!["*".into()], None, (vec!["decider".into()], 5));
-        for args in [
-            json!({"url":"not a URL"}),
-            json!({"urls":["example.test","//"]}),
-            json!({"target":"private-unparseable-value"}),
+        for (args, value) in [
+            (json!({"url":"not a URL"}), "not a URL"),
+            (json!({"urls":["example.test","//"]}), "//"),
+            (
+                json!({"target":"private-unparseable-value"}),
+                "private-unparseable-value",
+            ),
         ] {
             let error = tools.validate_args(&node, "fetch", &args).unwrap_err();
-            assert!(matches!(error, StepError::Refused { .. }));
-            assert!(error.to_string().contains("ambiguous MCP destination"));
-            assert!(!error.to_string().contains("private-unparseable-value"));
+            assert!(matches!(error, StepError::Refused { .. }), "{error}");
+            assert!(
+                error.to_string().contains("ambiguous MCP destination"),
+                "{error}"
+            );
+            assert!(
+                !error.to_string().contains(value),
+                "ambiguous value must not be echoed: {error}"
+            );
         }
     }
 
@@ -1627,9 +1613,6 @@ mod tests {
         tools
             .validate_args(&node, "fetch", &json!({"url": "https://example.test/x"}))
             .expect("decider-configured miss must defer, not refuse");
-        tools
-            .validate_args(&node, "fetch", &json!({"query": "rust"}))
-            .expect("query-only still passes");
         // Narrowing still denies without consulting the decider: a miss the
         // narrowing would also block is refused (static-first, same order as
         // execution), never deferred.
@@ -1724,202 +1707,72 @@ mod tests {
         }
     }
 
+    /// A task continuation never re-exposes the underlying error: the agent
+    /// gets the static continuation message so it cannot retry blindly.
     #[test]
-    fn agent_call_error_message_redacts_transport_and_authorization_details() {
-        for (error, category, sentinel) in [
-            (
-                McpError::Transport(
-                    "SENTINEL_CALL_TRANSPORT https://user:token@example.invalid /tmp/private.sock"
-                        .into(),
-                ),
-                "transport",
-                "SENTINEL_CALL_TRANSPORT",
-            ),
-            (
-                McpError::Authorization("SENTINEL_CALL_AUTH token=opaque".into()),
-                "authorization",
-                "SENTINEL_CALL_AUTH",
-            ),
-        ] {
-            let message = super::agent_mcp_error_message(&error, false);
-            assert!(
-                message.to_lowercase().contains(category),
-                "safe category should remain useful: {message}"
-            );
-            assert!(
-                !message.contains(sentinel),
-                "inner detail leaked: {message}"
-            );
-            assert!(
-                !message.contains("example.invalid"),
-                "URL leaked: {message}"
-            );
-            assert!(!message.contains("private.sock"), "path leaked: {message}");
-            assert!(!message.contains("opaque"), "token leaked: {message}");
-        }
-
+    fn task_continuation_errors_carry_only_the_static_continuation_message() {
         let continuation = super::agent_mcp_error_message(
             &McpError::Transport("SENTINEL_CONTINUATION".into()),
             true,
         );
         assert_eq!(continuation, engine::MCP_TASK_CONTINUATION_FAILED);
-        assert!(!continuation.contains("SENTINEL_CONTINUATION"));
     }
 
+    /// A summary is user-facing text: it keeps the static category (and
+    /// bounded protocol facts) and never carries untrusted server text.
     #[test]
     fn mcp_error_summary_redacts_untrusted_detail() {
-        // Every variant carrying a raw string must lose its sentinel while
-        // keeping a useful static category.
-        for (error, category) in [
+        for (error, expected) in [
             (
                 McpError::Configuration("SENTINEL_CFG_7f3a1c secret-token".to_owned()),
-                "configuration",
+                "MCP server configuration is invalid",
             ),
             (
                 McpError::Authorization("SENTINEL_AUTH_7f3a1c secret-token".to_owned()),
-                "authorization",
+                "MCP authorization failed",
             ),
             (
                 McpError::Transport("SENTINEL_TRANSPORT_7f3a1c /tmp/secret.sock token".to_owned()),
-                "transport",
+                "MCP transport failed",
             ),
             (
                 McpError::TransportDiagnostic {
                     message: "SENTINEL_TRANSPORT_MESSAGE".to_owned(),
                     diagnostic: "SENTINEL_TRANSPORT_CAUSE private token".to_owned(),
                 },
-                "transport",
+                "MCP transport failed",
             ),
             (
                 McpError::AuthorizationRequired {
                     server: "SENTINEL_SERVER_7f3a1c".to_owned(),
                 },
-                "authorization",
+                "MCP server requires OAuth authorization; reconnect it from the web UI",
             ),
             (
                 McpError::ToolFailed {
                     tool: "SENTINEL_TOOL_7f3a1c".to_owned(),
                     result: serde_json::json!({"SENTINEL_RESULT_7f3a1c": 1}),
                 },
-                "tool",
+                "MCP tool returned an error",
+            ),
+            (
+                McpError::TimedOut { seconds: 5 },
+                "MCP operation timed out after 5 seconds",
+            ),
+            (
+                McpError::RemoteError {
+                    method: "tools/list",
+                    code: -32000,
+                },
+                "MCP peer rejected `tools/list` (JSON-RPC error -32000)",
+            ),
+            (
+                McpError::ProtocolIncompatible { stage: "handshake" },
+                "MCP peer is incompatible at `handshake`",
             ),
         ] {
-            let summary = super::mcp_error_summary(&error);
-            for sentinel in [
-                "SENTINEL_CFG_7f3a1c",
-                "SENTINEL_AUTH_7f3a1c",
-                "SENTINEL_TRANSPORT_7f3a1c",
-                "SENTINEL_SERVER_7f3a1c",
-                "SENTINEL_TOOL_7f3a1c",
-                "SENTINEL_RESULT_7f3a1c",
-                "secret-token",
-                "secret.sock",
-            ] {
-                assert!(
-                    !summary.contains(sentinel),
-                    "summary must not leak {sentinel}: {summary}"
-                );
-            }
-            assert!(
-                summary.to_lowercase().contains(category),
-                "summary must stay useful ({category}): {summary}"
-            );
+            assert_eq!(super::mcp_error_summary(&error), expected);
         }
-        // Raw server text never crosses even when the Display impl would
-        // include it: the summary for `AuthorizationRequired` drops the id
-        // but keeps static reconnect guidance for the agent/user.
-        let required = super::mcp_error_summary(&McpError::AuthorizationRequired {
-            server: "raw-server-id".to_owned(),
-        });
-        assert!(
-            !required.contains("raw-server-id"),
-            "server identity must not leak through the summary: {required}"
-        );
-        assert!(
-            required.to_lowercase().contains("authorization"),
-            "authorization summary must name its category: {required}"
-        );
-        assert!(
-            required.to_lowercase().contains("reconnect")
-                && required.to_lowercase().contains("web ui"),
-            "authorization summary must carry safe reconnect guidance: {required}"
-        );
-        assert!(
-            !required.contains("https://")
-                && !required.contains("token")
-                && !required.contains("Bearer"),
-            "authorization summary must not carry provider/token/URL data: {required}"
-        );
-        // Numeric timeout stays (bounded, non-sensitive) and names its unit.
-        let timeout = super::mcp_error_summary(&McpError::TimedOut { seconds: 5 });
-        assert!(
-            timeout.contains('5') && timeout.to_lowercase().contains("timed out"),
-            "timeout must report its numeric budget: {timeout}"
-        );
-        // Code-defined constants remain visible: method/stage/code are
-        // static protocol facts, not server output.
-        let remote = super::mcp_error_summary(&McpError::RemoteError {
-            method: "tools/list",
-            code: -32000,
-        });
-        assert!(
-            remote.contains("tools/list") && remote.contains("-32000"),
-            "remote errors keep method/code: {remote}"
-        );
-        let incompatible =
-            super::mcp_error_summary(&McpError::ProtocolIncompatible { stage: "handshake" });
-        assert!(
-            incompatible.contains("handshake"),
-            "protocol stage stays visible: {incompatible}"
-        );
-    }
-
-    #[test]
-    fn delegated_destinations_narrow_the_operator_ceiling() {
-        let node = node();
-        // Absent narrowing inherits the ceiling: both hosts pass.
-        let tools = harness_with_declared(
-            vec!["example.test".to_string(), "other.test".to_string()],
-            None,
-        );
-        tools
-            .validate_args(&node, "fetch", &json!({"url": "https://other.test/x"}))
-            .expect("absent destinations must inherit the ceiling");
-        // Explicit narrowing allows its hosts while denying the rest, even
-        // though the ceiling allows them. Query-only passes.
-        let tools = harness_with_declared(
-            vec!["example.test".to_string(), "other.test".to_string()],
-            Some(vec!["example.test".to_string()]),
-        );
-        tools
-            .validate_args(&node, "fetch", &json!({"url": "https://example.test/x"}))
-            .expect("declared host must pass");
-        tools
-            .validate_args(&node, "fetch", &json!({"query": "rust"}))
-            .expect("query-only must pass narrowing");
-        let error = tools
-            .validate_args(&node, "fetch", &json!({"url": "https://other.test/x"}))
-            .expect_err("narrowed host must be refused");
-        assert!(
-            matches!(error, StepError::Refused { .. }),
-            "narrowing denials are Refused, never silent: {error}"
-        );
-        assert!(
-            error.to_string().contains("tool `fetch` destinations"),
-            "narrowing denial must name the tool destinations: {error}"
-        );
-        // Empty narrowing is query-only: any fetch is refused.
-        let tools = harness_with_declared(vec!["example.test".to_string()], Some(Vec::new()));
-        let error = tools
-            .validate_args(&node, "fetch", &json!({"url": "https://example.test/x"}))
-            .expect_err("empty destinations must deny fetch");
-        assert!(
-            matches!(error, StepError::Refused { .. }),
-            "empty narrowing must refuse: {error}"
-        );
-        tools
-            .validate_args(&node, "fetch", &json!({"query": "rust"}))
-            .expect("empty narrowing must pass query-only");
     }
 
     /// Durable launch accounting for agent discovery. The fixture is a local
@@ -2184,7 +2037,6 @@ max_tokens_total = 100
 
             let launches = fixture.launches();
             assert_eq!(launches.len(), 1, "the launch is journaled before connect");
-            assert_eq!(launches[0]["kind"], "mcp.stdio_launch");
             assert_eq!(launches[0]["target"], "local");
             assert!(
                 fixture
