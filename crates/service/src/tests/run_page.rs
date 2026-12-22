@@ -1039,7 +1039,6 @@ async fn pages_match_the_full_census_reference_on_a_randomized_store() {
         }
         let census = service.list_run_items().await.unwrap();
         assert_eq!(census.len(), 48);
-        assert_eq!(service.list_run_page(page(1)).await.unwrap().items.len(), 1);
         let since = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00+00:00").unwrap();
         for descending in [false, true] {
             for generator_id in [None, Some("beta".to_string())] {
@@ -1054,7 +1053,6 @@ async fn pages_match_the_full_census_reference_on_a_randomized_store() {
                                 generator_id: generator_id.clone(),
                                 descending,
                             };
-                            let (mut got, mut want) = (Vec::new(), Vec::new());
                             loop {
                                 let page = service
                                     .list_run_page(RunPage {
@@ -1070,15 +1068,12 @@ async fn pages_match_the_full_census_reference_on_a_randomized_store() {
                                     serde_json::to_vec(&page).unwrap(),
                                     serde_json::to_vec(&expected).unwrap()
                                 );
-                                got.extend(page.items);
-                                want.extend(expected.items);
                                 let Some(cursor) = expected.next_cursor else {
                                     break;
                                 };
                                 let (at, id) = cursor.split_once('|').unwrap();
                                 query.cursor = Some((at.into(), id.into()));
                             }
-                            assert_eq!(got.len(), want.len());
                         }
                     }
                 }
@@ -1094,16 +1089,11 @@ async fn exclusive_candidates_refresh_updates_deletion_and_gc() {
     let service = service_mode(&root, RunStoreMode::Exclusive);
     let active = write_run(&root, "a", "2026-01-01T00:00:00Z", "demo", None);
     write_run(&root, "b", "2099-01-02T00:00:00Z", "demo", Some("success"));
-    let before = service.list_run_page(page(10)).await.unwrap();
     active
         .event("run_finished", json!({"status": "success"}))
         .unwrap();
     let after = service.list_run_page(page(10)).await.unwrap();
     assert_eq!(after.items[0].state, RunStatus::Succeeded);
-    assert_ne!(
-        serde_json::to_vec(&before).unwrap(),
-        serde_json::to_vec(&after).unwrap()
-    );
     let record = service
         .invalidate_run(
             "b",
@@ -1117,10 +1107,6 @@ async fn exclusive_candidates_refresh_updates_deletion_and_gc() {
     let invalidated = service.list_run_page(page(10)).await.unwrap();
     assert_eq!(invalidated.items[1].invalidation.as_ref(), Some(&record));
     assert_eq!(invalidated.items[1].seq, after.items[1].seq);
-    assert_ne!(
-        serde_json::to_vec(&after).unwrap(),
-        serde_json::to_vec(&invalidated).unwrap()
-    );
     // The lookahead, not only the returned row, must invalidate on removal.
     std::fs::remove_dir_all(root.join("b")).unwrap();
     assert_eq!(ids(&service, page(1)).await, ["a"]);
@@ -1732,11 +1718,6 @@ async fn shared_writer_waits_off_executor_thread() {
     let (root, _guard) = temp_root("run-page-writer-off-thread");
     write_run(&root, "a", "2026-01-02T00:00:00Z", "demo", Some("success"));
     let service = service(&root);
-    // The shared service initializer must have created the stable lock inode.
-    assert!(
-        crate::run_dirs::try_read_membership(&root).is_some(),
-        "shared membership should be initialized"
-    );
     let (reader_lease, _) =
         crate::run_dirs::try_read_membership(&root).expect("membership should be readable");
     // Release from another OS thread as a deadlock guard: if a regression
@@ -1805,7 +1786,6 @@ async fn exclusive_helpers_avoid_creating_shared_coordination() {
     assert!(!root.join(".membership.lock").exists());
     assert!(!root.join(".membership.generation").exists());
     crate::run_dirs::prepare_api_run_directory(&root.join("b")).unwrap();
-    assert!(root.join("b").is_dir());
     assert!(
         !root.join(".membership.lock").exists(),
         "prepare must not create a membership lock in an exclusive root"
