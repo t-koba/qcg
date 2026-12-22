@@ -2457,6 +2457,44 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeMap;
 
+    /// E07-3: a safe HTTP read records the cheap `safe_read` checkpoint
+    /// marker (no durable effect, re-executes freely), while every other
+    /// call records a real side effect. A regression here would let a
+    /// mid-turn stop silently resend unrecorded work.
+    #[test]
+    fn safe_http_reads_checkpoint_as_safe_reads_and_other_calls_as_side_effects() {
+        let tools = vec![ToolDecl::Http {
+            name: "fetch".into(),
+            description: None,
+            input_schema: None,
+            methods: vec!["GET".into(), "POST".into()],
+            hosts: vec!["example.test".into()],
+        }];
+        let call = |args: Value| ChatToolCall {
+            id: "call-1".into(),
+            name: "fetch".into(),
+            args,
+        };
+        for args in [
+            json!({"url": "https://example.test"}),
+            json!({"method": "HEAD", "url": "https://example.test"}),
+            json!({"method": "get", "url": "https://example.test"}),
+        ] {
+            assert_eq!(
+                EffectCheckpoint::for_call(&tools, &call(args)).phase(),
+                "safe_read"
+            );
+        }
+        assert_eq!(
+            EffectCheckpoint::for_call(
+                &tools,
+                &call(json!({"method": "POST", "url": "https://example.test"}))
+            )
+            .phase(),
+            "before_side_effect"
+        );
+    }
+
     fn suspended_call(question_id: &str) -> AgentCheckpoint {
         AgentCheckpoint {
             messages: Vec::new(),

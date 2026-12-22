@@ -1608,7 +1608,8 @@ mod tests {
     fn safe_http_reads_are_get_head_or_absent_method() {
         // E07-3: GET/HEAD (and an absent method) are safe reads; POST is
         // never one, so it takes the full side-effect guard. This pins the
-        // classification; the checkpoint markers live in `agent.rs`.
+        // classification; the checkpoint marker is pinned by `agent.rs`'s
+        // `safe_http_reads_checkpoint_as_safe_reads_and_other_calls_as_side_effects`.
         let tools = vec![ToolDecl::Http {
             name: "fetch".into(),
             description: None,
