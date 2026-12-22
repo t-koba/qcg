@@ -269,28 +269,17 @@ impl StepExecutor for LlmAgentStep {
             .manifest
             .audit
             .tool_event_value_limit_bytes_with(&ctx.run.contract.operational_limits);
-        let mut tokens_total = stored.map_or(0, |checkpoint| checkpoint.tokens_total);
-        let mut tool_calls_total = stored.map_or(0, |checkpoint| checkpoint.tool_calls_total);
-        let mut tool_call_counts = stored
-            .map(|checkpoint| checkpoint.tool_call_counts.clone())
-            .unwrap_or_default();
+        let mut state = AgentLoopState::restore(stored, ctx.journal.state().removed_files);
         // E08-1: the used-call registry persists across turns in the
         // checkpoint. Every executed call registers its identity hash
         // before running; a resumed re-issue with the same hash passes
         // idempotently, while the same call id with different args fails
         // closed in the turn loop below.
-        let mut used_calls = stored
-            .map(|checkpoint| checkpoint.used_calls.clone())
-            .unwrap_or_default();
         // Skills activated in this agent run. The set lives for the whole
         // node execution (not the checkpoint) so a repeated activation in a
         // later turn skips re-injecting identical instructions.
-        let mut activated_skills = BTreeSet::new();
         // Tracks attempt outputs; RunState carries removals across retries.
         // Unreported writes cannot be restored from pins.
-        let mut written_files = AgentWrites::default();
-        // RunState folds run-wide per-call changes here.
-        written_files.restore_removals(ctx.journal.state().removed_files);
         // A stored side effect resumes without an LLM round-trip so the
         // exact operation is re-guarded: an approved call executes, an
         // interrupted call is settled by its durable record (E07).
@@ -317,8 +306,8 @@ impl StepExecutor for LlmAgentStep {
         for turn in first_turn..max_turns {
             enforce_agent_transcript_limit(ctx, node, &mut messages, None)?;
             let turn_start_messages = messages.clone();
-            let turn_start_tool_calls_total = tool_calls_total;
-            let turn_start_tool_call_counts = tool_call_counts.clone();
+            let turn_start_tool_calls_total = state.tool_calls_total;
+            let turn_start_tool_call_counts = state.tool_call_counts.clone();
             // When resuming an approved pending call, execute it directly.
             let resumed_this_turn = turn == first_turn && resumed_pending.is_some();
             // When resuming an answered MCP call, re-issue it directly.
@@ -370,11 +359,11 @@ impl StepExecutor for LlmAgentStep {
                     &agent_checkpoint(
                         turn_start_messages.clone(),
                         turn,
-                        tokens_total,
+                        state.tokens_total,
                         turn_start_tool_calls_total,
                         &turn_start_tool_call_counts,
-                        &used_calls,
-                        written_files.removed(),
+                        &state.used_calls,
+                        state.written_files.removed(),
                         AgentPendingCalls {
                             mcp_call: pending_mcp_call,
                             ..Default::default()
@@ -424,7 +413,7 @@ impl StepExecutor for LlmAgentStep {
                     request,
                     pending,
                     |usage| {
-                        let next_total = tokens_total
+                        let next_total = state.tokens_total
                             .saturating_add(usage.input)
                             .saturating_add(usage.output);
                         json!({ "turn": turn, "tokens_total": next_total, "max_tokens_total": max_tokens_total })
@@ -435,7 +424,7 @@ impl StepExecutor for LlmAgentStep {
                 // Failed-attempt usage the gateway settled while reaching
                 // this turn counts toward the local ceiling before it can be
                 // accepted.
-                tokens_total = tokens_total
+                state.tokens_total = state.tokens_total
                     .saturating_add(usage.input)
                     .saturating_add(usage.output)
                     .saturating_add(failed_usage.input)
@@ -457,11 +446,11 @@ impl StepExecutor for LlmAgentStep {
             };
             // Non-resumed turns validated stop below; resumed turns skip it
             // because they execute a previously validated approved call.
-            if tokens_total > max_tokens_total {
+            if state.tokens_total > max_tokens_total {
                 let error = local_exhaustion(
                     &node.id,
                     "llm.agent token budget exceeded",
-                    ("tokens_total", tokens_total, max_tokens_total),
+                    ("tokens_total", state.tokens_total, max_tokens_total),
                 );
                 record_tool_call_failures(
                     ctx,
@@ -518,11 +507,11 @@ impl StepExecutor for LlmAgentStep {
                             &agent_checkpoint(
                                 messages.clone(),
                                 turn.saturating_add(1),
-                                tokens_total,
-                                tool_calls_total,
-                                &tool_call_counts,
-                                &used_calls,
-                                written_files.removed(),
+                                state.tokens_total,
+                                state.tool_calls_total,
+                                &state.tool_call_counts,
+                                &state.used_calls,
+                                state.written_files.removed(),
                                 AgentPendingCalls::default(),
                             ),
                             &params.tools,
@@ -535,7 +524,7 @@ impl StepExecutor for LlmAgentStep {
                     OutOfContractDecision::NeedsUser { question } => {
                         return Ok(StepOutcome::NeedsUser {
                             question,
-                            files: written_files.reported_present(ctx),
+                            files: state.written_files.reported_present(ctx),
                         });
                     }
                 };
@@ -553,7 +542,7 @@ impl StepExecutor for LlmAgentStep {
                     node,
                     params.output_file.as_deref(),
                     value,
-                    &written_files,
+                    &state.written_files,
                 )
                 .await;
             }
@@ -609,13 +598,13 @@ impl StepExecutor for LlmAgentStep {
                     "llm.agent",
                     &params.tools,
                     &call.name,
-                    &mut tool_calls_total,
+                    &mut state.tool_calls_total,
                     max_tool_calls_total,
-                    &mut tool_call_counts,
+                    &mut state.tool_call_counts,
                 ) {
                     Ok(call_number) => call_number,
                     Err(error) => {
-                        let call_number = tool_call_counts[&call.name];
+                        let call_number = state.tool_call_counts[&call.name];
                         let code = agent_failure_code(&error);
                         recover_tool_call(
                             ctx,
@@ -652,7 +641,7 @@ impl StepExecutor for LlmAgentStep {
                     &call.name,
                     &call.args,
                 )
-                .and_then(|hash| check_used_call_id(&node.id, &mut used_calls, &call.id, &hash))
+                .and_then(|hash| check_used_call_id(&node.id, &mut state.used_calls, &call.id, &hash))
                 {
                     record_tool_call_failure(
                         ctx,
@@ -781,11 +770,11 @@ impl StepExecutor for LlmAgentStep {
                         &agent_checkpoint(
                             messages.clone(),
                             turn,
-                            tokens_total,
-                            tool_calls_total,
-                            &tool_call_counts,
-                            &used_calls,
-                            written_files.removed(),
+                            state.tokens_total,
+                            state.tool_calls_total,
+                            &state.tool_call_counts,
+                            &state.used_calls,
+                            state.written_files.removed(),
                             AgentPendingCalls {
                                 side_effect: Some(call.clone()),
                                 mcp_offer: offered_revision.cloned(),
@@ -818,8 +807,8 @@ impl StepExecutor for LlmAgentStep {
                         offered_mcp: offered_revision,
                         call_number,
                         args: &call.args,
-                        activated_skills: &mut activated_skills,
-                        writes: &mut written_files,
+                        activated_skills: &mut state.activated_skills,
+                        writes: &mut state.written_files,
                     },
                 )
                 .await
@@ -910,7 +899,7 @@ impl StepExecutor for LlmAgentStep {
                             node,
                             params.output_file.as_deref(),
                             value,
-                            &written_files,
+                            &state.written_files,
                         )
                         .await;
                     }
@@ -975,11 +964,11 @@ impl StepExecutor for LlmAgentStep {
                             &agent_checkpoint(
                                 suspended_messages(&messages, &turn_start_messages),
                                 turn,
-                                tokens_total,
+                                state.tokens_total,
                                 turn_start_tool_calls_total,
                                 &turn_start_tool_call_counts,
-                                &used_calls,
-                                written_files.removed(),
+                                &state.used_calls,
+                                state.written_files.removed(),
                                 AgentPendingCalls {
                                     mcp_call: pending_mcp_call,
                                     ..Default::default()
@@ -990,7 +979,7 @@ impl StepExecutor for LlmAgentStep {
                         ctx.journal.event("tool_call", event).step_err(&node.id)?;
                         return Ok(StepOutcome::NeedsUser {
                             question,
-                            files: written_files.reported_present(ctx),
+                            files: state.written_files.reported_present(ctx),
                         });
                     }
                     AgentToolOutcome::NeedsConfirm(confirm) => {
@@ -1018,11 +1007,11 @@ impl StepExecutor for LlmAgentStep {
                             &agent_checkpoint(
                                 suspended_messages(&messages, &turn_start_messages),
                                 turn,
-                                tokens_total,
+                                state.tokens_total,
                                 turn_start_tool_calls_total,
                                 &turn_start_tool_call_counts,
-                                &used_calls,
-                                written_files.removed(),
+                                &state.used_calls,
+                                state.written_files.removed(),
                                 AgentPendingCalls {
                                     side_effect: Some(call.clone()),
                                     mcp_offer: offered_revision.cloned(),
@@ -1035,7 +1024,7 @@ impl StepExecutor for LlmAgentStep {
                         ctx.journal.event("tool_call", event).step_err(&node.id)?;
                         return Ok(StepOutcome::NeedsConfirm {
                             confirm,
-                            files: written_files.reported_present(ctx),
+                            files: state.written_files.reported_present(ctx),
                         });
                     }
                 };
@@ -1169,11 +1158,11 @@ impl StepExecutor for LlmAgentStep {
                 &agent_checkpoint(
                     messages.clone(),
                     turn.saturating_add(1),
-                    tokens_total,
-                    tool_calls_total,
-                    &tool_call_counts,
-                    &used_calls,
-                    written_files.removed(),
+                    state.tokens_total,
+                    state.tool_calls_total,
+                    &state.tool_call_counts,
+                    &state.used_calls,
+                    state.written_files.removed(),
                     AgentPendingCalls::default(),
                 ),
                 &params.tools,
@@ -1455,6 +1444,37 @@ fn verify_resumed_mcp(
         )?;
     }
     Ok(())
+}
+
+/// Mutable turn-loop state of one agent execution: run progress restored
+/// from the checkpoint plus the attempt-local registries the loop updates.
+#[derive(Default)]
+struct AgentLoopState {
+    tokens_total: u64,
+    tool_calls_total: usize,
+    tool_call_counts: BTreeMap<String, usize>,
+    used_calls: BTreeMap<String, String>,
+    activated_skills: BTreeSet<String>,
+    written_files: AgentWrites,
+}
+
+impl AgentLoopState {
+    fn restore(checkpoint: Option<&AgentCheckpoint>, removed_files: BTreeSet<String>) -> Self {
+        let mut state = Self {
+            tokens_total: checkpoint.map_or(0, |checkpoint| checkpoint.tokens_total),
+            tool_calls_total: checkpoint.map_or(0, |checkpoint| checkpoint.tool_calls_total),
+            tool_call_counts: checkpoint
+                .map(|checkpoint| checkpoint.tool_call_counts.clone())
+                .unwrap_or_default(),
+            used_calls: checkpoint
+                .map(|checkpoint| checkpoint.used_calls.clone())
+                .unwrap_or_default(),
+            activated_skills: BTreeSet::new(),
+            written_files: AgentWrites::default(),
+        };
+        state.written_files.restore_removals(removed_files);
+        state
+    }
 }
 
 /// Pending-call fields of an agent checkpoint: everything that identifies
