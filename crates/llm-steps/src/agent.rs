@@ -591,178 +591,35 @@ impl StepExecutor for LlmAgentStep {
             {
                 messages.push(ChatMessage::assistant_tool_calls(text, tool_calls.clone()));
             }
-            for call in tool_calls {
-                let tool_started = Instant::now();
-                let call_number = match charge_agent_tool_call(
-                    &node.id,
-                    "llm.agent",
-                    &params.tools,
-                    &call.name,
-                    &mut state.tool_calls_total,
+            match execute_turn_tool_calls(
+                ctx,
+                node,
+                services,
+                AgentTurnCalls {
+                    calls: tool_calls,
+                    messages: &mut messages,
+                    offered_mcp: &offered_mcp,
+                    resumed_pending: resumed_this_turn,
+                    resumed_mcp: resumed_mcp_this_turn,
+                    checkpoint: checkpoint.as_ref(),
+                },
+                AgentCallLoop {
+                    number: turn,
+                    start_messages: &turn_start_messages,
+                    start_tool_calls: turn_start_tool_calls_total,
+                    start_tool_call_counts: &turn_start_tool_call_counts,
+                    tools: &params.tools,
+                    output_file: params.output_file.as_deref(),
                     max_tool_calls_total,
-                    &mut state.tool_call_counts,
-                ) {
-                    Ok(call_number) => call_number,
-                    Err(error) => {
-                        let call_number = state.tool_call_counts[&call.name];
-                        let code = agent_failure_code(&error);
-                        recover_tool_call(
-                            ctx,
-                            node,
-                            &params.tools,
-                            &call,
-                            error,
-                            AgentToolCallFailure {
-                                code,
-                                phase: ToolCallPhase::InputValidation,
-                                tool_error_code: ToolCallErrorCode::BudgetExceeded,
-                                call_number,
-                                retryable: false,
-                                started: tool_started,
-                            },
-                            &mut messages,
-                        )?;
-                        continue;
-                    }
-                };
-                // E07a/E08-1 (+ E09 salted): every call registers its salted
-                // canonical identity hash; a replayed call id with different
-                // args fails closed.
-                register_used_call(
-                    ctx,
-                    node,
-                    &params.tools,
-                    &mut state.used_calls,
-                    &call,
-                    tool_started,
-                )?;
-                let resumed = resumed_this_turn || resumed_mcp_this_turn;
-                let offered_revision = if resumed_this_turn {
-                    checkpoint.as_ref().and_then(|stored| stored.pending_mcp_offer.as_ref())
-                } else {
-                    offered_mcp.get(call.name.as_str())
-                };
-                let is_mcp =
-                    matches!(agent_tool(&params.tools, &call.name), Some(ToolDecl::Mcp { .. }));
-                let dispatched = is_mcp && mcp_call_has_dispatch_state(
-                    ctx, node, &call.id
-                );
-                if is_mcp
-                    && !dispatched
-                    && let Some(message) = check_mcp_offer(
-                        ctx,
-                        node,
-                        &call,
-                        &mcp_tools,
-                        offered_revision,
-                        resumed,
-                        tool_started,
-                    )?
-                {
-                    messages.push(message);
-                    continue;
-                }
-                if let CallValidation::Recovered = validate_or_recover_call(
-                    ctx,
-                    node,
-                    &params.tools,
-                    &mcp_tools,
-                    AgentCallAttempt {
-                        call: &call,
-                        call_number,
-                        started: tool_started,
-                        dispatched,
-                    },
-                    &mut messages,
-                )? {
-                    continue;
-                }
-                if let Err(error) = ctx.step_checkpoint(node).await {
-                    record_tool_call_failure(
-                        ctx,
-                        node,
-                        &call,
-                        None,
-                        ToolCallPhase::InputValidation,
-                        tool_started,
-                        tool_call_error(ToolCallErrorCode::ExecutionFailed, &error),
-                    )?;
-                    return Err(error);
-                }
-                let tool_input_error = match apply_guardrails(
-                    ctx,
-                    node,
-                    &params.guardrails,
-                    GuardrailStage::ToolInput,
-                    Some(&call.name),
-                    &call.args,
-                )
-                .await
-                {
-                    Ok(()) => scan_llm_text(ctx, node, &serde_json::to_string(&call.args)?).err(),
-                    Err(error) => Some(error),
-                };
-                if let Some(error) = tool_input_error {
-                    recover_tool_call(
-                        ctx,
-                        node,
-                        &params.tools,
-                        &call,
-                        error,
-                        AgentToolCallFailure {
-                            code: AgentFailureCode::GuardrailRejected,
-                            phase: ToolCallPhase::InputGuardrail,
-                            tool_error_code: ToolCallErrorCode::GuardrailRejected,
-                            call_number,
-                            retryable: true,
-                            started: tool_started,
-                        },
-                        &mut messages,
-                    )?;
-                    continue;
-                }
-                record_call_before_effect(
-                    ctx,
-                    node,
-                    turn,
-                    &messages,
-                    &state,
-                    AgentEffectCall {
-                        call: &call,
-                        tools: &params.tools,
-                        offered_mcp: offered_revision,
-                        started: tool_started,
-                    },
-                )?;
-                match execute_and_settle_tool_call(
-                    ctx,
-                    node,
-                    services,
-                    AgentCallScope {
-                        number: turn,
-                        start_messages: &turn_start_messages,
-                        state: &mut state,
-                        start_tool_calls: turn_start_tool_calls_total,
-                        start_tool_call_counts: &turn_start_tool_call_counts,
-                        tools: &params.tools,
-                        output_file: params.output_file.as_deref(),
-                        mcp_tools: &mut mcp_tools,
-                        tool_event_limit,
-                    },
-                    AgentCallExecution {
-                        call,
-                        number: call_number,
-                        started: tool_started,
-                        offered_mcp: offered_revision,
-                        resumed,
-                    },
-                    &mut messages,
-                )
-                .await?
-                {
-                    ToolCallRun::Continue => {}
-                    ToolCallRun::Finish(outcome) => return Ok(outcome),
-                }
+                    mcp_tools: &mut mcp_tools,
+                    tool_event_limit,
+                    state: &mut state,
+                },
+            )
+            .await?
+            {
+                ToolCallRun::Continue => {}
+                ToolCallRun::Finish(outcome) => return Ok(outcome),
             }
             enforce_agent_transcript_limit(ctx, node, &mut messages, None)?;
             record_agent_checkpoint(
@@ -812,6 +669,232 @@ impl StepExecutor for LlmAgentStep {
             (Ok(_), Some(error)) | (Err(error), _) => Err(error),
         }
     }
+}
+
+/// The turn's tool calls and the facts shared while handling them: the calls
+/// themselves, the live transcript, the MCP offers received this turn, the
+/// resume facts, and the stored checkpoint.
+struct AgentTurnCalls<'a> {
+    calls: Vec<ChatToolCall>,
+    messages: &'a mut Vec<ChatMessage>,
+    offered_mcp: &'a BTreeMap<&'a str, McpToolOffer>,
+    resumed_pending: bool,
+    resumed_mcp: bool,
+    checkpoint: Option<&'a AgentCheckpoint>,
+}
+
+/// The loop resources a turn's calls run against: the turn number and its
+/// starting transcript and counters, the node's toolkit and output file, the
+/// total call budget, the MCP sessions, the journaled tool event value limit,
+/// and the mutable loop state.
+struct AgentCallLoop<'a> {
+    number: usize,
+    start_messages: &'a [ChatMessage],
+    start_tool_calls: usize,
+    start_tool_call_counts: &'a BTreeMap<String, usize>,
+    tools: &'a [ToolDecl],
+    output_file: Option<&'a str>,
+    max_tool_calls_total: usize,
+    mcp_tools: &'a mut McpAgentTools,
+    tool_event_limit: usize,
+    state: &'a mut AgentLoopState,
+}
+
+/// Executes every call of one turn: charges and registers the call, checks its
+/// MCP offer, validates or recovers its arguments, applies the tool input
+/// guardrails, records the pre-effect checkpoint, and executes and settles it.
+/// Returns whether the turn loop continues or the node finishes.
+async fn execute_turn_tool_calls(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    services: AgentToolServices<'_>,
+    turn: AgentTurnCalls<'_>,
+    run: AgentCallLoop<'_>,
+) -> Result<ToolCallRun, StepError> {
+    let AgentTurnCalls {
+        calls: tool_calls,
+        messages,
+        offered_mcp,
+        resumed_pending: resumed_this_turn,
+        resumed_mcp: resumed_mcp_this_turn,
+        checkpoint,
+    } = turn;
+    let AgentCallLoop {
+        number: turn,
+        start_messages: turn_start_messages,
+        start_tool_calls: turn_start_tool_calls_total,
+        start_tool_call_counts: turn_start_tool_call_counts,
+        tools,
+        output_file,
+        max_tool_calls_total,
+        mcp_tools,
+        tool_event_limit,
+        state,
+    } = run;
+    for call in tool_calls {
+        let tool_started = Instant::now();
+        let call_number = match charge_agent_tool_call(
+            &node.id,
+            "llm.agent",
+            tools,
+            &call.name,
+            &mut state.tool_calls_total,
+            max_tool_calls_total,
+            &mut state.tool_call_counts,
+        ) {
+            Ok(call_number) => call_number,
+            Err(error) => {
+                let call_number = state.tool_call_counts[&call.name];
+                let code = agent_failure_code(&error);
+                recover_tool_call(
+                    ctx,
+                    node,
+                    tools,
+                    &call,
+                    error,
+                    AgentToolCallFailure {
+                        code,
+                        phase: ToolCallPhase::InputValidation,
+                        tool_error_code: ToolCallErrorCode::BudgetExceeded,
+                        call_number,
+                        retryable: false,
+                        started: tool_started,
+                    },
+                    &mut *messages,
+                )?;
+                continue;
+            }
+        };
+        // E07a/E08-1 (+ E09 salted): every call registers its salted
+        // canonical identity hash; a replayed call id with different
+        // args fails closed.
+        register_used_call(ctx, node, tools, &mut state.used_calls, &call, tool_started)?;
+        let resumed = resumed_this_turn || resumed_mcp_this_turn;
+        let offered_revision = if resumed_this_turn {
+            checkpoint.and_then(|stored| stored.pending_mcp_offer.as_ref())
+        } else {
+            offered_mcp.get(call.name.as_str())
+        };
+        let is_mcp = matches!(agent_tool(tools, &call.name), Some(ToolDecl::Mcp { .. }));
+        let dispatched = is_mcp && mcp_call_has_dispatch_state(ctx, node, &call.id);
+        if is_mcp
+            && !dispatched
+            && let Some(message) = check_mcp_offer(
+                ctx,
+                node,
+                &call,
+                &*mcp_tools,
+                offered_revision,
+                resumed,
+                tool_started,
+            )?
+        {
+            messages.push(message);
+            continue;
+        }
+        if let CallValidation::Recovered = validate_or_recover_call(
+            ctx,
+            node,
+            tools,
+            &*mcp_tools,
+            AgentCallAttempt {
+                call: &call,
+                call_number,
+                started: tool_started,
+                dispatched,
+            },
+            &mut *messages,
+        )? {
+            continue;
+        }
+        if let Err(error) = ctx.step_checkpoint(node).await {
+            record_tool_call_failure(
+                ctx,
+                node,
+                &call,
+                None,
+                ToolCallPhase::InputValidation,
+                tool_started,
+                tool_call_error(ToolCallErrorCode::ExecutionFailed, &error),
+            )?;
+            return Err(error);
+        }
+        let tool_input_error = match apply_guardrails(
+            ctx,
+            node,
+            services.guardrails,
+            GuardrailStage::ToolInput,
+            Some(&call.name),
+            &call.args,
+        )
+        .await
+        {
+            Ok(()) => scan_llm_text(ctx, node, &serde_json::to_string(&call.args)?).err(),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = tool_input_error {
+            recover_tool_call(
+                ctx,
+                node,
+                tools,
+                &call,
+                error,
+                AgentToolCallFailure {
+                    code: AgentFailureCode::GuardrailRejected,
+                    phase: ToolCallPhase::InputGuardrail,
+                    tool_error_code: ToolCallErrorCode::GuardrailRejected,
+                    call_number,
+                    retryable: true,
+                    started: tool_started,
+                },
+                &mut *messages,
+            )?;
+            continue;
+        }
+        record_call_before_effect(
+            ctx,
+            node,
+            turn,
+            &*messages,
+            &*state,
+            AgentEffectCall {
+                call: &call,
+                tools,
+                offered_mcp: offered_revision,
+                started: tool_started,
+            },
+        )?;
+        match execute_and_settle_tool_call(
+            ctx,
+            node,
+            services,
+            AgentCallScope {
+                number: turn,
+                start_messages: turn_start_messages,
+                state: &mut *state,
+                start_tool_calls: turn_start_tool_calls_total,
+                start_tool_call_counts: turn_start_tool_call_counts,
+                tools,
+                output_file,
+                mcp_tools: &mut *mcp_tools,
+                tool_event_limit,
+            },
+            AgentCallExecution {
+                call,
+                number: call_number,
+                started: tool_started,
+                offered_mcp: offered_revision,
+                resumed,
+            },
+            &mut *messages,
+        )
+        .await?
+        {
+            ToolCallRun::Continue => {}
+            ToolCallRun::Finish(outcome) => return Ok(ToolCallRun::Finish(outcome)),
+        }
+    }
+    Ok(ToolCallRun::Continue)
 }
 
 /// What executing one call left for the turn loop.
