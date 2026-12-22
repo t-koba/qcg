@@ -721,55 +721,19 @@ impl StepExecutor for LlmAgentStep {
                     )?;
                     continue;
                 }
-                // E07-3: every side-effectful call — including safe HTTP
-                // reads, which take no guard and leave no durable record —
-                // is recorded in the checkpoint through the same path, so a
-                // mid-turn stop never silently resends unrecorded work. Safe
-                // reads use the cheap `safe_read` marker phase (same
-                // pending-call content, re-execution is side-effect free);
-                // durable tools use `before_side_effect`.
-                if agent_tool_has_side_effects(&params.tools, &call.name)
-                    && let Err(error) = record_agent_checkpoint(
-                        ctx,
-                        node,
-                        turn,
-                        if crate::agent_runtime::is_safe_http_tool_call(
-                            &params.tools,
-                            &call.name,
-                            &call.args,
-                        ) {
-                            "safe_read"
-                        } else {
-                            "before_side_effect"
-                        },
-                        &agent_checkpoint(
-                            messages.clone(),
-                            turn,
-                            state.tokens_total,
-                            state.tool_calls_total,
-                            &state.tool_call_counts,
-                            &state.used_calls,
-                            state.written_files.removed(),
-                            AgentPendingCalls {
-                                side_effect: Some(call.clone()),
-                                mcp_offer: offered_revision.cloned(),
-                                ..Default::default()
-                            },
-                        ),
-                        &params.tools,
-                    )
-                {
-                    record_tool_call_failure(
-                        ctx,
-                        node,
-                        &call,
-                        None,
-                        ToolCallPhase::InputValidation,
-                        tool_started,
-                        tool_call_error(ToolCallErrorCode::ExecutionFailed, &error),
-                    )?;
-                    return Err(error);
-                }
+                record_call_before_effect(
+                    ctx,
+                    node,
+                    turn,
+                    &messages,
+                    &state,
+                    AgentEffectCall {
+                        call: &call,
+                        tools: &params.tools,
+                        offered_mcp: offered_revision,
+                        started: tool_started,
+                    },
+                )?;
                 let outcome = match execute_agent_tool(
                     ctx,
                     node,
@@ -1669,6 +1633,93 @@ fn validate_or_recover_call(
         return Ok(CallValidation::Recovered);
     }
     Ok(CallValidation::Proceed)
+}
+
+/// One side-effectful call about to run: the call, the tools that declare it,
+/// the MCP offer it resumes, and its start instant for failure journaling.
+struct AgentEffectCall<'a> {
+    call: &'a ChatToolCall,
+    tools: &'a [ToolDecl],
+    offered_mcp: Option<&'a McpToolOffer>,
+    started: Instant,
+}
+
+/// The checkpoint marker recorded for a call before it runs: a safe HTTP read
+/// has no durable effect and re-executes freely, every other tool records a
+/// real side effect.
+enum EffectCheckpoint {
+    SafeRead,
+    BeforeSideEffect,
+}
+
+impl EffectCheckpoint {
+    fn for_call(tools: &[ToolDecl], call: &ChatToolCall) -> Self {
+        if crate::agent_runtime::is_safe_http_tool_call(tools, &call.name, &call.args) {
+            Self::SafeRead
+        } else {
+            Self::BeforeSideEffect
+        }
+    }
+
+    fn phase(self) -> &'static str {
+        match self {
+            Self::SafeRead => "safe_read",
+            Self::BeforeSideEffect => "before_side_effect",
+        }
+    }
+}
+
+/// E07-3: every side-effectful call — including safe HTTP reads, which take no
+/// guard and leave no durable record — is recorded in the checkpoint through
+/// the same path before it runs, so a mid-turn stop never silently resends
+/// unrecorded work. Safe reads use the cheap `safe_read` marker phase (same
+/// pending-call content, re-execution is side-effect free); durable tools use
+/// `before_side_effect`. A failed record is journaled as a tool failure and
+/// returned.
+fn record_call_before_effect(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    turn: usize,
+    messages: &[ChatMessage],
+    state: &AgentLoopState,
+    effect: AgentEffectCall<'_>,
+) -> Result<(), StepError> {
+    if !agent_tool_has_side_effects(effect.tools, &effect.call.name) {
+        return Ok(());
+    }
+    if let Err(error) = record_agent_checkpoint(
+        ctx,
+        node,
+        turn,
+        EffectCheckpoint::for_call(effect.tools, effect.call).phase(),
+        &agent_checkpoint(
+            messages.to_vec(),
+            turn,
+            state.tokens_total,
+            state.tool_calls_total,
+            &state.tool_call_counts,
+            &state.used_calls,
+            state.written_files.removed(),
+            AgentPendingCalls {
+                side_effect: Some(effect.call.clone()),
+                mcp_offer: effect.offered_mcp.cloned(),
+                ..Default::default()
+            },
+        ),
+        effect.tools,
+    ) {
+        record_tool_call_failure(
+            ctx,
+            node,
+            effect.call,
+            None,
+            ToolCallPhase::InputValidation,
+            effect.started,
+            tool_call_error(ToolCallErrorCode::ExecutionFailed, &error),
+        )?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(crate) fn agent_tool_has_side_effects(tools: &[ToolDecl], name: &str) -> bool {
