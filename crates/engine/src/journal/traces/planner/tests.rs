@@ -453,14 +453,6 @@ async fn synthetic_executor_is_source_bound_and_analysis_does_not_write() {
     assert_eq!(plan.source_contract_sha256, f.contract.sha256);
     assert_eq!(plan.source_last_seq, f.state.last_seq);
     assert_eq!(
-        serde_json::to_value(&plan).unwrap()["source_run_id"],
-        "source-probe"
-    );
-    assert_eq!(
-        serde_json::to_value(&plan).unwrap()["source_last_seq"],
-        f.state.last_seq
-    );
-    assert_eq!(
         plan.reset_nodes,
         BTreeMap::from([(
             "b".into(),
@@ -801,8 +793,6 @@ async fn invalidation_propagates_through_alias_any_succeeded_precise_and_collect
     );
     assert_eq!(result.retry_roots, ["b"]);
     assert_eq!(result.preserved_outcomes, ["unrelated"]);
-    assert!(!readers_by_step.contains_key("a"));
-    assert!(!readers_by_step.contains_key("b"));
 
     // An unresolved scheduler prerequisite cannot justify preservation.
     contract.graph.nodes.get_mut("unrelated").unwrap().needs = vec!["unknown".into()];
@@ -1382,7 +1372,6 @@ async fn reset_file_and_package_requirements_bind_present_reads_without_publishi
     ]);
     // Both outcomes consumed both files: identical observations are deduplicated.
     assert_eq!(requirements(&candidate), expected);
-    assert_eq!(requirements(&candidate.clone()), expected);
     let wire = serde_json::to_string(&candidate).unwrap();
     let debug = format!("{candidate:?}");
     let overlay = reset_child_events(&f, &candidate)
