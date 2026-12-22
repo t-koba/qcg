@@ -307,21 +307,7 @@ impl StepExecutor for LlmAgentStep {
         // continuation instead of regenerating a fresh remote call (A07).
         // Without an answer the model flow stays in charge.
         let resumed_mcp = resumed_mcp_call(checkpoint.as_ref(), &ctx.run.answers);
-        // E08 recompute-and-compare for MCP saved questions (unlike the
-        // bare `contains_key` selection above): the stored question id must
-        // equal the journaled descriptor's question id for the recomputed
-        // continuation key, and the stored args must canonicalize to the
-        // descriptor's arguments. A tampered triple fails closed here,
-        // never resuming a foreign continuation.
-        if let Some(suspended) = resumed_mcp.as_ref() {
-            verify_resumed_mcp_call(
-                node,
-                &mcp_tools,
-                &ctx.journal.state(),
-                &ctx.run.answers,
-                suspended,
-            )?;
-        }
+        verify_resumed_mcp(ctx, node, &mcp_tools, resumed_mcp.as_ref())?;
         let resumed_user = resumed_builtin_call(checkpoint.as_ref());
         let mut last_validation_error = None;
         let services = AgentToolServices {
@@ -1446,6 +1432,29 @@ fn resumed_pending_call(
         stored.pending_confirm.as_ref(),
         sidecar.as_ref(),
     ))
+}
+
+/// E08 recompute-and-compare for MCP saved questions (unlike the bare
+/// `contains_key` selection): the stored question id must equal the journaled
+/// descriptor's question id for the recomputed continuation key, and the
+/// stored args must canonicalize to the descriptor's arguments. A tampered
+/// triple fails closed here, never resuming a foreign continuation.
+fn verify_resumed_mcp(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    mcp_tools: &McpAgentTools,
+    resumed: Option<&McpSuspendedCall>,
+) -> Result<(), StepError> {
+    if let Some(suspended) = resumed {
+        verify_resumed_mcp_call(
+            node,
+            mcp_tools,
+            &ctx.journal.state(),
+            &ctx.run.answers,
+            suspended,
+        )?;
+    }
+    Ok(())
 }
 
 /// Pending-call fields of an agent checkpoint: everything that identifies
