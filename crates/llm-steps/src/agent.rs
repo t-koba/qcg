@@ -734,281 +734,35 @@ impl StepExecutor for LlmAgentStep {
                         started: tool_started,
                     },
                 )?;
-                let outcome = match execute_agent_tool(
+                match execute_and_settle_tool_call(
                     ctx,
                     node,
                     services,
-                    AgentToolInvocation {
-                        mcp: &mut mcp_tools,
+                    AgentCallScope {
+                        number: turn,
+                        start_messages: &turn_start_messages,
+                        state: &mut state,
+                        start_tool_calls: turn_start_tool_calls_total,
+                        start_tool_call_counts: &turn_start_tool_call_counts,
                         tools: &params.tools,
-                        name: &call.name,
-                        call_id: &call.id,
-                        offered_mcp: offered_revision,
-                        call_number,
-                        args: &call.args,
-                        activated_skills: &mut state.activated_skills,
-                        writes: &mut state.written_files,
+                        output_file: params.output_file.as_deref(),
+                        mcp_tools: &mut mcp_tools,
+                        tool_event_limit,
                     },
+                    AgentCallExecution {
+                        call,
+                        number: call_number,
+                        started: tool_started,
+                        offered_mcp: offered_revision,
+                        resumed,
+                    },
+                    &mut messages,
                 )
-                .await
+                .await?
                 {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        record_tool_call_failure(
-                            ctx,
-                            node,
-                            &call,
-                            None,
-                            ToolCallPhase::Execution,
-                            tool_started,
-                            tool_call_error(ToolCallErrorCode::ExecutionFailed, &error),
-                        )?;
-                        return Err(error);
-                    }
-                };
-                let (result, returned_agent_error, mut pending_operation) = match outcome {
-                    AgentToolOutcome::Result(value) => (value, false, None),
-                    AgentToolOutcome::OperationResult {
-                        value,
-                        operation_id,
-                    } => (value, false, Some(operation_id)),
-                    AgentToolOutcome::Error(value) => (value, true, None),
-                    AgentToolOutcome::McpToolUnavailable => {
-                        let message = record_mcp_tool_unavailable(ctx, node, &call, None, tool_started)?;
-                        if resumed {
-                            return Err(StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE));
-                        }
-                        messages.push(message);
-                        continue;
-                    }
-                    AgentToolOutcome::Handoff(value) => {
-                        for (stage, tool) in [
-                            (GuardrailStage::ToolOutput, Some(call.name.as_str())),
-                            (GuardrailStage::Output, None),
-                        ] {
-                            if let Err(error) = apply_guardrails(
-                                ctx,
-                                node,
-                                &params.guardrails,
-                                stage,
-                                tool,
-                                &value,
-                            )
-                            .await
-                            {
-                                record_tool_call_failure(
-                                    ctx,
-                                    node,
-                                    &call,
-                                    None,
-                                    ToolCallPhase::OutputGuardrail,
-                                    tool_started,
-                                    tool_call_error(ToolCallErrorCode::OutputRejected, &error),
-                                )?;
-                                return Err(error);
-                            }
-                        }
-                        let event = tool_call_event(
-                            &node.id,
-                            None,
-                            mcp_tools.server_for(&call.name),
-                            &call,
-                            &value,
-                            tool_call_outcome(
-                                ToolCallStatus::Succeeded,
-                                ToolCallPhase::Completed,
-                                None,
-                                tool_started,
-                            ),
-                            tool_event_limit,
-                        )?;
-                        ctx.journal.event("tool_call", event).step_err(&node.id)?;
-                        ctx.journal
-                            .event(
-                                "agent_handoff",
-                                json!({
-                                    "node": node.id,
-                                    "agent": call.name,
-                                    "tool_call_id": call.id,
-                                }),
-                            )
-                            .step_err(&node.id)?;
-                        return finish_agent_success(
-                            ctx,
-                            node,
-                            params.output_file.as_deref(),
-                            value,
-                            &state.written_files,
-                        )
-                        .await;
-                    }
-                    AgentToolOutcome::NeedsUser(question) => {
-                        return suspend_tool_call(
-                            ctx,
-                            node,
-                            AgentTurnSnapshot {
-                                number: turn,
-                                messages: &messages,
-                                start_messages: &turn_start_messages,
-                                state: &state,
-                                start_tool_calls: turn_start_tool_calls_total,
-                                start_tool_call_counts: &turn_start_tool_call_counts,
-                                tools: &params.tools,
-                                tool_event_limit,
-                            },
-                            AgentSuspensionCall {
-                                call: &call,
-                                server: mcp_tools.server_for(&call.name),
-                                offered_mcp: offered_revision,
-                                started: tool_started,
-                            },
-                            ToolSuspension::Answer(question),
-                        );
-                    }
-                    AgentToolOutcome::NeedsConfirm(confirm) => {
-                        return suspend_tool_call(
-                            ctx,
-                            node,
-                            AgentTurnSnapshot {
-                                number: turn,
-                                messages: &messages,
-                                start_messages: &turn_start_messages,
-                                state: &state,
-                                start_tool_calls: turn_start_tool_calls_total,
-                                start_tool_call_counts: &turn_start_tool_call_counts,
-                                tools: &params.tools,
-                                tool_event_limit,
-                            },
-                            AgentSuspensionCall {
-                                call: &call,
-                                server: mcp_tools.server_for(&call.name),
-                                offered_mcp: offered_revision,
-                                started: tool_started,
-                            },
-                            ToolSuspension::Confirmation(confirm),
-                        );
-                    }
-                };
-                if !returned_agent_error
-                    && let Err(error) = apply_guardrails(
-                        ctx,
-                        node,
-                        &params.guardrails,
-                        GuardrailStage::ToolOutput,
-                        Some(&call.name),
-                        &result,
-                    )
-                    .await
-                {
-                    // The external effect already happened; record it as a
-                    // success without a reusable result before surfacing
-                    // the rejection (D03).
-                    finish_rejected_external_operation(ctx, node, pending_operation.take());
-                    recover_tool_call(
-                        ctx,
-                        node,
-                        &params.tools,
-                        &call,
-                        error,
-                        AgentToolCallFailure {
-                            code: AgentFailureCode::GuardrailRejected,
-                            phase: ToolCallPhase::OutputGuardrail,
-                            tool_error_code: ToolCallErrorCode::OutputRejected,
-                            call_number,
-                            retryable: true,
-                            started: tool_started,
-                        },
-                        &mut messages,
-                    )?;
-                    continue;
+                    ToolCallRun::Continue => {}
+                    ToolCallRun::Finish(outcome) => return Ok(outcome),
                 }
-                if let Err(error) = ctx.step_checkpoint(node).await {
-                    finish_rejected_external_operation(ctx, node, pending_operation.take());
-                    record_tool_call_failure(
-                        ctx,
-                        node,
-                        &call,
-                        None,
-                        ToolCallPhase::OutputGuardrail,
-                        tool_started,
-                        tool_call_error(ToolCallErrorCode::ExecutionFailed, &error),
-                    )?;
-                    return Err(error);
-                }
-                let tool_failed = result.get("isError").and_then(Value::as_bool) == Some(true);
-                let event = tool_call_event(
-                    &node.id,
-                    None,
-                    mcp_tools.server_for(&call.name),
-                    &call,
-                    &result,
-                    tool_call_outcome(
-                        if tool_failed {
-                            ToolCallStatus::Failed
-                        } else {
-                            ToolCallStatus::Succeeded
-                        },
-                        ToolCallPhase::Completed,
-                        tool_failed.then(|| tool_reported_error(&result)),
-                        tool_started,
-                    ),
-                    tool_event_limit,
-                )?;
-                let encoded = serde_json::to_string(&result)?;
-                if let Err(error) = scan_llm_text(ctx, node, &encoded) {
-                    finish_rejected_external_operation(ctx, node, pending_operation.take());
-                    if !returned_agent_error
-                        && let Some(message) = recover_agent_tool_call_failure(
-                            ctx,
-                            node,
-                            &params.tools,
-                            &call,
-                            &error,
-                            AgentToolCallFailure {
-                                code: AgentFailureCode::GuardrailRejected,
-                                phase: ToolCallPhase::OutputGuardrail,
-                                tool_error_code: ToolCallErrorCode::OutputRejected,
-                                call_number,
-                                retryable: true,
-                                started: tool_started,
-                            },
-                        )?
-                    {
-                        messages.push(message);
-                        continue;
-                    }
-                    if returned_agent_error {
-                        record_tool_call_failure(
-                            ctx,
-                            node,
-                            &call,
-                            None,
-                            ToolCallPhase::OutputGuardrail,
-                            tool_started,
-                            tool_call_error(ToolCallErrorCode::OutputRejected, &error),
-                        )?;
-                    }
-                    return Err(error);
-                }
-                // Every output check has passed: the operation may now be
-                // finished with its result available for resend (D03).
-                // Fs writes finish inside their executor (nothing downstream
-                // can reject), while command/HTTP finish here after output
-                // checks: both finish exactly once, at the earliest point
-                // where the result is final (E07).
-                if let Some(operation_id) = pending_operation.take() {
-                    ctx.run.finish_external_operation(
-                        ctx.journal,
-                        node,
-                        &operation_id,
-                        Some(result.clone()),
-                    )?;
-                    // Settlement cleanup (F02): the pending payload sidecar
-                    // is no longer needed once the operation finished.
-                    ctx.run.clear_pending_tool_payload(&operation_id);
-                }
-                ctx.journal.event("tool_call", event).step_err(&node.id)?;
-                messages.push(ChatMessage::tool_result(call.id, encoded));
             }
             enforce_agent_transcript_limit(ctx, node, &mut messages, None)?;
             record_agent_checkpoint(
@@ -1058,6 +812,332 @@ impl StepExecutor for LlmAgentStep {
             (Ok(_), Some(error)) | (Err(error), _) => Err(error),
         }
     }
+}
+
+/// What executing one call left for the turn loop.
+enum ToolCallRun {
+    /// The call was recorded and the turn continues with the next call.
+    Continue,
+    /// The node finishes with this outcome.
+    Finish(StepOutcome),
+}
+
+/// The turn-loop scope one call executes in: the turn number and its starting
+/// transcript and counters, the loop state the call mutates and records, the
+/// node's toolkit and output file, the MCP sessions, and the journaled tool
+/// event value limit.
+struct AgentCallScope<'a> {
+    number: usize,
+    start_messages: &'a [ChatMessage],
+    state: &'a mut AgentLoopState,
+    start_tool_calls: usize,
+    start_tool_call_counts: &'a BTreeMap<String, usize>,
+    tools: &'a [ToolDecl],
+    output_file: Option<&'a str>,
+    mcp_tools: &'a mut McpAgentTools,
+    tool_event_limit: usize,
+}
+
+/// One call executing in the turn loop: the call itself, consumed when its
+/// result is recorded, its charged sequence number and start instant for
+/// failure journaling, the MCP offer it resumes, and whether it re-issues a
+/// suspended call.
+struct AgentCallExecution<'a> {
+    call: ChatToolCall,
+    number: usize,
+    started: Instant,
+    offered_mcp: Option<&'a McpToolOffer>,
+    resumed: bool,
+}
+
+/// Executes one call and records its result: the executor invocation, the
+/// suspension and handoff outcomes, the output guardrails, the tool event,
+/// the transcript scan, and the settlement of any external operation.
+/// Returns whether the turn loop continues or the node finishes.
+async fn execute_and_settle_tool_call(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    services: AgentToolServices<'_>,
+    turn: AgentCallScope<'_>,
+    execution: AgentCallExecution<'_>,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<ToolCallRun, StepError> {
+    let outcome = match execute_agent_tool(
+        ctx,
+        node,
+        services,
+        AgentToolInvocation {
+            mcp: &mut *turn.mcp_tools,
+            tools: turn.tools,
+            name: &execution.call.name,
+            call_id: &execution.call.id,
+            offered_mcp: execution.offered_mcp,
+            call_number: execution.number,
+            args: &execution.call.args,
+            activated_skills: &mut turn.state.activated_skills,
+            writes: &mut turn.state.written_files,
+        },
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            record_tool_call_failure(
+                ctx,
+                node,
+                &execution.call,
+                None,
+                ToolCallPhase::Execution,
+                execution.started,
+                tool_call_error(ToolCallErrorCode::ExecutionFailed, &error),
+            )?;
+            return Err(error);
+        }
+    };
+    let (result, returned_agent_error, mut pending_operation) = match outcome {
+        AgentToolOutcome::Result(value) => (value, false, None),
+        AgentToolOutcome::OperationResult {
+            value,
+            operation_id,
+        } => (value, false, Some(operation_id)),
+        AgentToolOutcome::Error(value) => (value, true, None),
+        AgentToolOutcome::McpToolUnavailable => {
+            let message =
+                record_mcp_tool_unavailable(ctx, node, &execution.call, None, execution.started)?;
+            if execution.resumed {
+                return Err(StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE));
+            }
+            messages.push(message);
+            return Ok(ToolCallRun::Continue);
+        }
+        AgentToolOutcome::Handoff(value) => {
+            for (stage, tool) in [
+                (
+                    GuardrailStage::ToolOutput,
+                    Some(execution.call.name.as_str()),
+                ),
+                (GuardrailStage::Output, None),
+            ] {
+                if let Err(error) =
+                    apply_guardrails(ctx, node, services.guardrails, stage, tool, &value).await
+                {
+                    record_tool_call_failure(
+                        ctx,
+                        node,
+                        &execution.call,
+                        None,
+                        ToolCallPhase::OutputGuardrail,
+                        execution.started,
+                        tool_call_error(ToolCallErrorCode::OutputRejected, &error),
+                    )?;
+                    return Err(error);
+                }
+            }
+            let event = tool_call_event(
+                &node.id,
+                None,
+                turn.mcp_tools.server_for(&execution.call.name),
+                &execution.call,
+                &value,
+                tool_call_outcome(
+                    ToolCallStatus::Succeeded,
+                    ToolCallPhase::Completed,
+                    None,
+                    execution.started,
+                ),
+                turn.tool_event_limit,
+            )?;
+            ctx.journal.event("tool_call", event).step_err(&node.id)?;
+            ctx.journal
+                .event(
+                    "agent_handoff",
+                    json!({
+                        "node": node.id,
+                        "agent": execution.call.name,
+                        "tool_call_id": execution.call.id,
+                    }),
+                )
+                .step_err(&node.id)?;
+            return finish_agent_success(
+                ctx,
+                node,
+                turn.output_file,
+                value,
+                &turn.state.written_files,
+            )
+            .await
+            .map(ToolCallRun::Finish);
+        }
+        AgentToolOutcome::NeedsUser(question) => {
+            return suspend_tool_call(
+                ctx,
+                node,
+                AgentTurnSnapshot {
+                    number: turn.number,
+                    messages: &*messages,
+                    start_messages: turn.start_messages,
+                    state: &*turn.state,
+                    start_tool_calls: turn.start_tool_calls,
+                    start_tool_call_counts: turn.start_tool_call_counts,
+                    tools: turn.tools,
+                    tool_event_limit: turn.tool_event_limit,
+                },
+                AgentSuspensionCall {
+                    call: &execution.call,
+                    server: turn.mcp_tools.server_for(&execution.call.name),
+                    offered_mcp: execution.offered_mcp,
+                    started: execution.started,
+                },
+                ToolSuspension::Answer(question),
+            )
+            .map(ToolCallRun::Finish);
+        }
+        AgentToolOutcome::NeedsConfirm(confirm) => {
+            return suspend_tool_call(
+                ctx,
+                node,
+                AgentTurnSnapshot {
+                    number: turn.number,
+                    messages: &*messages,
+                    start_messages: turn.start_messages,
+                    state: &*turn.state,
+                    start_tool_calls: turn.start_tool_calls,
+                    start_tool_call_counts: turn.start_tool_call_counts,
+                    tools: turn.tools,
+                    tool_event_limit: turn.tool_event_limit,
+                },
+                AgentSuspensionCall {
+                    call: &execution.call,
+                    server: turn.mcp_tools.server_for(&execution.call.name),
+                    offered_mcp: execution.offered_mcp,
+                    started: execution.started,
+                },
+                ToolSuspension::Confirmation(confirm),
+            )
+            .map(ToolCallRun::Finish);
+        }
+    };
+    if !returned_agent_error
+        && let Err(error) = apply_guardrails(
+            ctx,
+            node,
+            services.guardrails,
+            GuardrailStage::ToolOutput,
+            Some(&execution.call.name),
+            &result,
+        )
+        .await
+    {
+        // The external effect already happened; record it as a
+        // success without a reusable result before surfacing
+        // the rejection (D03).
+        finish_rejected_external_operation(ctx, node, pending_operation.take());
+        recover_tool_call(
+            ctx,
+            node,
+            turn.tools,
+            &execution.call,
+            error,
+            AgentToolCallFailure {
+                code: AgentFailureCode::GuardrailRejected,
+                phase: ToolCallPhase::OutputGuardrail,
+                tool_error_code: ToolCallErrorCode::OutputRejected,
+                call_number: execution.number,
+                retryable: true,
+                started: execution.started,
+            },
+            &mut *messages,
+        )?;
+        return Ok(ToolCallRun::Continue);
+    }
+    if let Err(error) = ctx.step_checkpoint(node).await {
+        finish_rejected_external_operation(ctx, node, pending_operation.take());
+        record_tool_call_failure(
+            ctx,
+            node,
+            &execution.call,
+            None,
+            ToolCallPhase::OutputGuardrail,
+            execution.started,
+            tool_call_error(ToolCallErrorCode::ExecutionFailed, &error),
+        )?;
+        return Err(error);
+    }
+    let tool_failed = result.get("isError").and_then(Value::as_bool) == Some(true);
+    let event = tool_call_event(
+        &node.id,
+        None,
+        turn.mcp_tools.server_for(&execution.call.name),
+        &execution.call,
+        &result,
+        tool_call_outcome(
+            if tool_failed {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Succeeded
+            },
+            ToolCallPhase::Completed,
+            tool_failed.then(|| tool_reported_error(&result)),
+            execution.started,
+        ),
+        turn.tool_event_limit,
+    )?;
+    let encoded = serde_json::to_string(&result)?;
+    if let Err(error) = scan_llm_text(ctx, node, &encoded) {
+        finish_rejected_external_operation(ctx, node, pending_operation.take());
+        if !returned_agent_error
+            && let Some(message) = recover_agent_tool_call_failure(
+                ctx,
+                node,
+                turn.tools,
+                &execution.call,
+                &error,
+                AgentToolCallFailure {
+                    code: AgentFailureCode::GuardrailRejected,
+                    phase: ToolCallPhase::OutputGuardrail,
+                    tool_error_code: ToolCallErrorCode::OutputRejected,
+                    call_number: execution.number,
+                    retryable: true,
+                    started: execution.started,
+                },
+            )?
+        {
+            messages.push(message);
+            return Ok(ToolCallRun::Continue);
+        }
+        if returned_agent_error {
+            record_tool_call_failure(
+                ctx,
+                node,
+                &execution.call,
+                None,
+                ToolCallPhase::OutputGuardrail,
+                execution.started,
+                tool_call_error(ToolCallErrorCode::OutputRejected, &error),
+            )?;
+        }
+        return Err(error);
+    }
+    // Every output check has passed: the operation may now be
+    // finished with its result available for resend (D03).
+    // Fs writes finish inside their executor (nothing downstream
+    // can reject), while command/HTTP finish here after output
+    // checks: both finish exactly once, at the earliest point
+    // where the result is final (E07).
+    if let Some(operation_id) = pending_operation.take() {
+        ctx.run.finish_external_operation(
+            ctx.journal,
+            node,
+            &operation_id,
+            Some(result.clone()),
+        )?;
+        // Settlement cleanup (F02): the pending payload sidecar
+        // is no longer needed once the operation finished.
+        ctx.run.clear_pending_tool_payload(&operation_id);
+    }
+    ctx.journal.event("tool_call", event).step_err(&node.id)?;
+    messages.push(ChatMessage::tool_result(execution.call.id, encoded));
+    Ok(ToolCallRun::Continue)
 }
 
 /// Applies the node's authorization action to MCP servers that need
