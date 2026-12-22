@@ -170,21 +170,22 @@ impl LocalService {
 
     pub async fn describe(&self, id: &str) -> Result<GeneratorDetail, ApiError> {
         let contract = self.load_generator(id)?;
-        let package_sha256 = identity_with_context(&contract.root, &PackageLimits::default())
-            .map_err(|e| {
-                let operation = e.operation;
-                generator_error(
-                    e.path,
-                    Failure::Identity(Box::new(match e.cause {
-                        IdentityCause::Io(error, _) => {
-                            api::IdentityFailure::Io { operation, error }
-                        }
-                        IdentityCause::Invalid(reason, _) => {
-                            api::IdentityFailure::Invalid { operation, reason }
-                        }
-                    })),
-                )
-            })?;
+        let package_sha256 = identity_with_context(
+            &contract.root,
+            &PackageLimits::from_operational(&self.inner.llm_runtime.operational_limits),
+        )
+        .map_err(|e| {
+            let operation = e.operation;
+            generator_error(
+                e.path,
+                Failure::Identity(Box::new(match e.cause {
+                    IdentityCause::Io(error, _) => api::IdentityFailure::Io { operation, error },
+                    IdentityCause::Invalid(reason, _) => {
+                        api::IdentityFailure::Invalid { operation, reason }
+                    }
+                })),
+            )
+        })?;
         Ok(GeneratorDetail {
             generator: contract.manifest.generator,
             package_sha256,
@@ -523,5 +524,68 @@ mod tests {
             provider.models[0].warning.as_deref(),
             Some(warning.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn describe_honors_the_deployment_package_limits() {
+        let dir =
+            std::env::temp_dir().join(format!("qcg-catalog-package-{}", uuid::Uuid::now_v7()));
+        let root = dir.join("generators");
+        let runs = dir.join("runs");
+        let generator = root.join("limited");
+        std::fs::create_dir_all(&generator).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(
+            generator.join(contract::MANIFEST_FILE),
+            "[generator]\nid = \"limited\"\nname = \"Limited\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(generator.join(name), name).unwrap();
+        }
+        // The package holds three entries (qcg.toml plus two files); the
+        // deployment admits at most two.
+        let runtime = std::sync::Arc::new(
+            llm::LlmRouter::parse_text("[operational_limits]\npackage_max_entries = 2\n")
+                .expect("providers registry with a lowered package entry limit")
+                .into_runtime(),
+        );
+        let generator_root = camino::Utf8PathBuf::from_path_buf(root).unwrap();
+        let service = LocalService::with_generator_roots_policy_and_store_mode_and_runtime(
+            vec![generator_root.clone()],
+            camino::Utf8PathBuf::from_path_buf(runs).unwrap(),
+            runtime,
+            policy::DEFAULT_MAX_ACTIVE_RUNS,
+            policy::DEFAULT_MAX_TRACKED_RUNS,
+            RunStoreMode::Exclusive,
+            ServiceDeploymentPolicy::default(),
+        )
+        .unwrap();
+        let error = service
+            .describe("limited")
+            .await
+            .expect_err("describe must enforce the deployment package entry limit");
+        match error {
+            ApiError::Generator {
+                path,
+                failure: Failure::Identity(cause),
+            } => {
+                assert_eq!(
+                    camino::Utf8Path::new(&path).parent(),
+                    Some(generator_root.join("limited").as_path()),
+                    "the refused entry must belong to the generator package"
+                );
+                match *cause {
+                    api::IdentityFailure::Invalid { operation, reason } => {
+                        assert_eq!(operation, "count_entries");
+                        assert_eq!(reason, "entry limit exceeded");
+                    }
+                    other => panic!("expected an invalid identity failure, got {other:?}"),
+                }
+            }
+            other => panic!("expected a generator identity failure, got {other:?}"),
+        }
+        drop(service);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
