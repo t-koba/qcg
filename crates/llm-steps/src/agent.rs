@@ -843,128 +843,50 @@ impl StepExecutor for LlmAgentStep {
                         .await;
                     }
                     AgentToolOutcome::NeedsUser(question) => {
-                        let event = tool_call_event(
-                            &node.id,
-                            None,
-                            mcp_tools.server_for(&call.name),
-                            &call,
-                            &crate::tool_events::question_event_result(&question)?,
-                            tool_call_outcome(
-                                ToolCallStatus::NeedsUser,
-                                ToolCallPhase::Execution,
-                                None,
-                                tool_started,
-                            ),
-                            tool_event_limit,
-                        )?;
-                        // Persist the suspended call before the informational
-                        // tool_call event: a crash between the two must not
-                        // lose the call identity and force the model to
-                        // regenerate a different question id (E08).
-                        // E08-4 + E08 SENSITIVE two-field: builtin AskUser
-                        // suspensions keep only the minimized REDACTED form
-                        // (question/options/fields/notes, credential + URL
-                        // redacted) for display/journaling, plus the FULL
-                        // `content_hash` binding the unredacted minimized
-                        // bytes for identity. Secrets never journaled;
-                        // identity still exact via `question_id` derived from
-                        // `content_hash`. MCP suspensions keep the canonical
-                        // redacted args via `record_agent_checkpoint` below.
-                        // Either way the stored copy re-issues the identical
-                        // question identity without journaling dropped
-                        // free-text/PII.
-                        let is_builtin = mcp_tools.server_for(&call.name).is_none();
-                        let content_hash = if is_builtin {
-                            crate::agent_runtime::builtin_content_hash(
-                                &node.id,
-                                &ctx.run.run_id,
-                                &call.args,
-                            )?
-                        } else {
-                            String::new()
-                        };
-                        let pending_mcp_call = Some(McpSuspendedCall {
-                            name: call.name.clone(),
-                            id: call.id.clone(),
-                            args: if is_builtin {
-                                crate::agent_runtime::minimized_builtin_args(&call.args)
-                            } else {
-                                call.args.clone()
-                            },
-                            question_id: question.id.clone(),
-                            builtin: is_builtin,
-                            content_hash,
-                        });
-                        record_agent_checkpoint(
+                        return suspend_tool_call(
                             ctx,
                             node,
-                            turn,
-                            "waiting_for_user",
-                            &agent_checkpoint(
-                                suspended_messages(&messages, &turn_start_messages),
-                                turn,
-                                state.tokens_total,
-                                turn_start_tool_calls_total,
-                                &turn_start_tool_call_counts,
-                                &state.used_calls,
-                                state.written_files.removed(),
-                                AgentPendingCalls {
-                                    mcp_call: pending_mcp_call,
-                                    ..Default::default()
-                                },
-                            ),
-                            &params.tools,
-                        )?;
-                        ctx.journal.event("tool_call", event).step_err(&node.id)?;
-                        return Ok(StepOutcome::NeedsUser {
-                            question,
-                            files: state.written_files.reported_present(ctx),
-                        });
+                            AgentTurnSnapshot {
+                                number: turn,
+                                messages: &messages,
+                                start_messages: &turn_start_messages,
+                                state: &state,
+                                start_tool_calls: turn_start_tool_calls_total,
+                                start_tool_call_counts: &turn_start_tool_call_counts,
+                                tools: &params.tools,
+                                tool_event_limit,
+                            },
+                            AgentSuspensionCall {
+                                call: &call,
+                                server: mcp_tools.server_for(&call.name),
+                                offered_mcp: offered_revision,
+                                started: tool_started,
+                            },
+                            ToolSuspension::Answer(question),
+                        );
                     }
                     AgentToolOutcome::NeedsConfirm(confirm) => {
-                        let event = tool_call_event(
-                            &node.id,
-                            None,
-                            mcp_tools.server_for(&call.name),
-                            &call,
-                            &serde_json::to_value(&confirm)?,
-                            tool_call_outcome(
-                                ToolCallStatus::NeedsConfirmation,
-                                ToolCallPhase::Execution,
-                                None,
-                                tool_started,
-                            ),
-                            tool_event_limit,
-                        )?;
-                        // Same ordering as NeedsUser: checkpoint first so an
-                        // interrupted turn resumes the exact approved call.
-                        record_agent_checkpoint(
+                        return suspend_tool_call(
                             ctx,
                             node,
-                            turn,
-                            "waiting_for_confirmation",
-                            &agent_checkpoint(
-                                suspended_messages(&messages, &turn_start_messages),
-                                turn,
-                                state.tokens_total,
-                                turn_start_tool_calls_total,
-                                &turn_start_tool_call_counts,
-                                &state.used_calls,
-                                state.written_files.removed(),
-                                AgentPendingCalls {
-                                    side_effect: Some(call.clone()),
-                                    mcp_offer: offered_revision.cloned(),
-                                    confirm: Some(confirm.clone()),
-                                    ..Default::default()
-                                },
-                            ),
-                            &params.tools,
-                        )?;
-                        ctx.journal.event("tool_call", event).step_err(&node.id)?;
-                        return Ok(StepOutcome::NeedsConfirm {
-                            confirm,
-                            files: state.written_files.reported_present(ctx),
-                        });
+                            AgentTurnSnapshot {
+                                number: turn,
+                                messages: &messages,
+                                start_messages: &turn_start_messages,
+                                state: &state,
+                                start_tool_calls: turn_start_tool_calls_total,
+                                start_tool_call_counts: &turn_start_tool_call_counts,
+                                tools: &params.tools,
+                                tool_event_limit,
+                            },
+                            AgentSuspensionCall {
+                                call: &call,
+                                server: mcp_tools.server_for(&call.name),
+                                offered_mcp: offered_revision,
+                                started: tool_started,
+                            },
+                            ToolSuspension::Confirmation(confirm),
+                        );
                     }
                 };
                 if !returned_agent_error
@@ -1720,6 +1642,175 @@ fn record_call_before_effect(
         return Err(error);
     }
     Ok(())
+}
+
+/// The turn-loop facts a suspension records: the live transcript, the turn's
+/// starting transcript and counters, the loop state, the tools, and the
+/// journaled event value limit.
+struct AgentTurnSnapshot<'a> {
+    number: usize,
+    messages: &'a [ChatMessage],
+    start_messages: &'a [ChatMessage],
+    state: &'a AgentLoopState,
+    start_tool_calls: usize,
+    start_tool_call_counts: &'a BTreeMap<String, usize>,
+    tools: &'a [ToolDecl],
+    tool_event_limit: usize,
+}
+
+/// One call that suspends the turn: the call, the MCP server offering it,
+/// the offer it resumes, and its start instant for the informational event.
+struct AgentSuspensionCall<'a> {
+    call: &'a ChatToolCall,
+    server: Option<&'a str>,
+    offered_mcp: Option<&'a McpToolOffer>,
+    started: Instant,
+}
+
+/// What a suspended call waits for: the user's answer to a question, or a
+/// confirmation of the side effect it is about to run.
+enum ToolSuspension {
+    Answer(api::FormSpec),
+    Confirmation(api::ConfirmSpec),
+}
+
+/// Persists a suspended call before journaling its informational tool_call
+/// event, then returns the outcome that waits for the user. A crash between
+/// the two must not lose the call identity and force the model to regenerate
+/// a different question id or approved call (E08).
+fn suspend_tool_call(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    turn: AgentTurnSnapshot<'_>,
+    suspended: AgentSuspensionCall<'_>,
+    suspension: ToolSuspension,
+) -> Result<StepOutcome, StepError> {
+    match suspension {
+        ToolSuspension::Answer(question) => {
+            let event = tool_call_event(
+                &node.id,
+                None,
+                suspended.server,
+                suspended.call,
+                &crate::tool_events::question_event_result(&question)?,
+                tool_call_outcome(
+                    ToolCallStatus::NeedsUser,
+                    ToolCallPhase::Execution,
+                    None,
+                    suspended.started,
+                ),
+                turn.tool_event_limit,
+            )?;
+            // Persist the suspended call before the informational
+            // tool_call event: a crash between the two must not
+            // lose the call identity and force the model to
+            // regenerate a different question id (E08).
+            // E08-4 + E08 SENSITIVE two-field: builtin AskUser
+            // suspensions keep only the minimized REDACTED form
+            // (question/options/fields/notes, credential + URL
+            // redacted) for display/journaling, plus the FULL
+            // `content_hash` binding the unredacted minimized
+            // bytes for identity. Secrets never journaled;
+            // identity still exact via `question_id` derived from
+            // `content_hash`. MCP suspensions keep the canonical
+            // redacted args via `record_agent_checkpoint` below.
+            // Either way the stored copy re-issues the identical
+            // question identity without journaling dropped
+            // free-text/PII.
+            let is_builtin = suspended.server.is_none();
+            let content_hash = if is_builtin {
+                crate::agent_runtime::builtin_content_hash(
+                    &node.id,
+                    &ctx.run.run_id,
+                    &suspended.call.args,
+                )?
+            } else {
+                String::new()
+            };
+            let pending_mcp_call = Some(McpSuspendedCall {
+                name: suspended.call.name.clone(),
+                id: suspended.call.id.clone(),
+                args: if is_builtin {
+                    crate::agent_runtime::minimized_builtin_args(&suspended.call.args)
+                } else {
+                    suspended.call.args.clone()
+                },
+                question_id: question.id.clone(),
+                builtin: is_builtin,
+                content_hash,
+            });
+            record_agent_checkpoint(
+                ctx,
+                node,
+                turn.number,
+                "waiting_for_user",
+                &agent_checkpoint(
+                    suspended_messages(turn.messages, turn.start_messages),
+                    turn.number,
+                    turn.state.tokens_total,
+                    turn.start_tool_calls,
+                    turn.start_tool_call_counts,
+                    &turn.state.used_calls,
+                    turn.state.written_files.removed(),
+                    AgentPendingCalls {
+                        mcp_call: pending_mcp_call,
+                        ..Default::default()
+                    },
+                ),
+                turn.tools,
+            )?;
+            ctx.journal.event("tool_call", event).step_err(&node.id)?;
+            Ok(StepOutcome::NeedsUser {
+                question,
+                files: turn.state.written_files.reported_present(ctx),
+            })
+        }
+        ToolSuspension::Confirmation(confirm) => {
+            let event = tool_call_event(
+                &node.id,
+                None,
+                suspended.server,
+                suspended.call,
+                &serde_json::to_value(&confirm)?,
+                tool_call_outcome(
+                    ToolCallStatus::NeedsConfirmation,
+                    ToolCallPhase::Execution,
+                    None,
+                    suspended.started,
+                ),
+                turn.tool_event_limit,
+            )?;
+            // Same ordering as NeedsUser: checkpoint first so an
+            // interrupted turn resumes the exact approved call.
+            record_agent_checkpoint(
+                ctx,
+                node,
+                turn.number,
+                "waiting_for_confirmation",
+                &agent_checkpoint(
+                    suspended_messages(turn.messages, turn.start_messages),
+                    turn.number,
+                    turn.state.tokens_total,
+                    turn.start_tool_calls,
+                    turn.start_tool_call_counts,
+                    &turn.state.used_calls,
+                    turn.state.written_files.removed(),
+                    AgentPendingCalls {
+                        side_effect: Some(suspended.call.clone()),
+                        mcp_offer: suspended.offered_mcp.cloned(),
+                        confirm: Some(confirm.clone()),
+                        ..Default::default()
+                    },
+                ),
+                turn.tools,
+            )?;
+            ctx.journal.event("tool_call", event).step_err(&node.id)?;
+            Ok(StepOutcome::NeedsConfirm {
+                confirm,
+                files: turn.state.written_files.reported_present(ctx),
+            })
+        }
+    }
 }
 
 pub(crate) fn agent_tool_has_side_effects(tools: &[ToolDecl], name: &str) -> bool {
