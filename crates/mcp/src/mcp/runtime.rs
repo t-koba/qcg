@@ -1481,7 +1481,6 @@ fn host_stdio_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
 
     #[test]
     fn reservation_returns_count_on_drop() {
@@ -1492,6 +1491,57 @@ mod tests {
             // Dropping the future (or failing to connect) must not leak the count.
         }
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    // A spec for the HTTPS MCP server at agent.example.com; `extra` appends TOML fields.
+    fn agent_spec(id: &str, allowed_hosts: &[&str], extra: &str) -> McpServerSpec {
+        let allowed_hosts = allowed_hosts
+            .iter()
+            .map(|host| format!("\"{host}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        toml::from_str(&format!(
+            r#"
+                id = "{id}"
+                url = "https://agent.example.com/mcp"
+                allowed_hosts = [{allowed_hosts}]
+                {extra}
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    fn oauth_spec(id: &str, allowed_hosts: &[&str], extra: &str) -> McpServerSpec {
+        agent_spec(
+            id,
+            allowed_hosts,
+            &format!("auth = \"oauth\"\noauth_store = \"memory\"\n{extra}"),
+        )
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    fn oauth_runtime(id: &str, allowed_hosts: &[&str], extra: &str) -> McpRuntime {
+        McpRuntime::from_specs(vec![oauth_spec(id, allowed_hosts, extra)]).unwrap()
+    }
+
+    #[cfg(feature = "mcp-oauth")]
+    fn with_store(mut runtime: McpRuntime, id: &str, store: ProfileCredentialStore) -> McpRuntime {
+        Arc::get_mut(&mut runtime.inner)
+            .unwrap()
+            .stores
+            .insert(id.into(), store);
+        runtime
+    }
+
+    fn agent_access() -> McpAccess {
+        McpAccess {
+            network_hosts: BTreeSet::from(["agent.example.com".to_string()]),
+            commands: Vec::new(),
+            workspace: std::path::PathBuf::new(),
+            host_cgroup: None,
+            effects: None,
+        }
     }
 
     #[tokio::test]
@@ -1516,15 +1566,11 @@ mod tests {
         // A timeout beyond the monotonic range stays pending instead of
         // panicking or expiring early.
         let seconds = u64::MAX;
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "huge-timeout"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                timeout_seconds = 18446744073709551615
-            "#,
-        )
-        .unwrap();
+        let spec = agent_spec(
+            "huge-timeout",
+            &["agent.example.com"],
+            "timeout_seconds = 18446744073709551615",
+        );
         let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
         let profile = runtime.resolve("huge-timeout").unwrap();
         mcp_http_client(profile).expect("the configured timeout remains accepted");
@@ -1563,41 +1609,20 @@ mod tests {
 
     #[cfg(feature = "mcp-oauth")]
     fn pending_store_runtime(id: &str) -> McpRuntime {
-        let spec: McpServerSpec = toml::from_str(&format!(
-            r#"
-                id = "{id}"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-                timeout_seconds = 1
-            "#
-        ))
-        .unwrap();
-        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
-        Arc::get_mut(&mut runtime.inner)
-            .unwrap()
-            .stores
-            .insert(id.into(), ProfileCredentialStore::PendingForTest);
-        runtime
+        with_store(
+            oauth_runtime(id, &["agent.example.com"], "timeout_seconds = 1"),
+            id,
+            ProfileCredentialStore::PendingForTest,
+        )
     }
 
     #[cfg(feature = "mcp-oauth")]
     #[tokio::test]
     async fn pending_oauth_store_operations_are_bounded_by_profile_timeout() {
-        use std::collections::BTreeSet;
-        use std::path::PathBuf;
-
         let start_runtime = pending_store_runtime("pending-start-store");
         let status_runtime = pending_store_runtime("pending-status-store");
         let connect_runtime = pending_store_runtime("pending-oauth-store");
-        let access = McpAccess {
-            network_hosts: BTreeSet::from(["agent.example.com".to_string()]),
-            commands: Vec::new(),
-            workspace: PathBuf::new(),
-            host_cgroup: None,
-            effects: None,
-        };
+        let access = agent_access();
 
         let (start, status, connection) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(
@@ -1636,20 +1661,13 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let completed = Arc::new(tokio::sync::Notify::new());
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "delayed-clear-store"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-                timeout_seconds = 1
-            "#,
-        )
-        .unwrap();
-        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
-        Arc::get_mut(&mut runtime.inner).unwrap().stores.insert(
-            "delayed-clear-store".into(),
+        let runtime = with_store(
+            oauth_runtime(
+                "delayed-clear-store",
+                &["agent.example.com"],
+                "timeout_seconds = 1",
+            ),
+            "delayed-clear-store",
             ProfileCredentialStore::DelayedClearForTest {
                 started: started.clone(),
                 release: release.clone(),
@@ -1720,18 +1738,6 @@ mod tests {
         let issuer = "https://auth.example.com";
         let redirect = "http://127.0.0.1/callback";
         let watchdog = Duration::from_secs(3);
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "delayed-save-store"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com", "auth.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-                timeout_seconds = 1
-            "#,
-        )
-        .unwrap();
-        let mut runtime = McpRuntime::from_specs(vec![spec]).unwrap();
         let backing = InMemoryCredentialStore::new();
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -1740,10 +1746,15 @@ mod tests {
             started: started.clone(),
             release: release.clone(),
         };
-        Arc::get_mut(&mut runtime.inner)
-            .unwrap()
-            .stores
-            .insert(server_id.into(), store.clone());
+        let runtime = with_store(
+            oauth_runtime(
+                server_id,
+                &["agent.example.com", "auth.example.com"],
+                "timeout_seconds = 1",
+            ),
+            server_id,
+            store.clone(),
+        );
 
         let mut manager = AuthorizationManager::new_with_oauth_http_client(
             "https://agent.example.com/mcp",
@@ -1857,29 +1868,15 @@ mod tests {
 
     #[tokio::test]
     async fn connect_timeout_bounds_lifecycle_gate_wait_and_keeps_cancellation_first() {
-        use std::collections::BTreeSet;
-        use std::path::PathBuf;
-        use std::time::Duration;
-
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "gate-timeout"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                timeout_seconds = 1
-            "#,
-        )
-        .unwrap();
+        let spec = agent_spec(
+            "gate-timeout",
+            &["agent.example.com"],
+            "timeout_seconds = 1",
+        );
         let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
         let gate = runtime.lifecycle_gate("gate-timeout").unwrap();
         let _held = gate.lock().await;
-        let access = McpAccess {
-            network_hosts: BTreeSet::from(["agent.example.com".to_string()]),
-            commands: Vec::new(),
-            workspace: PathBuf::new(),
-            host_cgroup: None,
-            effects: None,
-        };
+        let access = agent_access();
 
         let canceled = CancellationToken::new();
         canceled.cancel();
@@ -1900,18 +1897,11 @@ mod tests {
     #[cfg(feature = "mcp-oauth")]
     #[tokio::test]
     async fn oauth_gate_waits_obey_profile_timeout() {
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "oauth-gate-timeout"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-                timeout_seconds = 1
-            "#,
-        )
-        .unwrap();
-        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let runtime = oauth_runtime(
+            "oauth-gate-timeout",
+            &["agent.example.com"],
+            "timeout_seconds = 1",
+        );
         let profile = runtime.resolve("oauth-gate-timeout").unwrap().clone();
         let state = match runtime
             .authorization_manager(&profile, false)
@@ -2047,17 +2037,7 @@ mod tests {
     #[cfg(feature = "mcp-oauth")]
     #[tokio::test]
     async fn oauth_status_is_false_for_portable_client_without_a_token() {
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "oauth"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-            "#,
-        )
-        .unwrap();
-        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
+        let runtime = oauth_runtime("oauth", &["agent.example.com"], "");
         let profile = runtime.resolve("oauth").unwrap();
         runtime
             .store(profile)
@@ -2080,17 +2060,11 @@ mod tests {
     #[cfg(feature = "mcp-oauth")]
     #[test]
     fn oauth_request_uses_configured_client_metadata_url() {
-        let spec: McpServerSpec = toml::from_str(
-            r#"
-                id = "oauth"
-                url = "https://agent.example.com/mcp"
-                allowed_hosts = ["agent.example.com"]
-                auth = "oauth"
-                oauth_store = "memory"
-                oauth_client_metadata_url = "https://client.example.com/oauth/client.json?token=cimd-private-canary"
-            "#,
-        )
-        .unwrap();
+        let spec = oauth_spec(
+            "oauth",
+            &["agent.example.com"],
+            "oauth_client_metadata_url = \"https://client.example.com/oauth/client.json?token=cimd-private-canary\"",
+        );
         spec.validate().unwrap();
         let profile = McpProfile {
             spec: Arc::new(spec),
