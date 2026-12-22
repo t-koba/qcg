@@ -206,45 +206,23 @@ impl StepExecutor for LlmAgentStep {
         ctx: &mut StepContext<'_>,
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
-        let rendered = render_prompt(ctx, node)?;
-        let prompt_text = rendered.text;
-        let mut pending_opt = Some(rendered.pending);
-        let mut params = llm_params(node)?;
-        let response_schema = load_schema(ctx, node)?;
-        apply_guardrails(
-            ctx,
-            node,
-            &params.guardrails,
-            GuardrailStage::Input,
-            None,
-            &json!({ "prompt": &prompt_text }),
-        )
-        .await?;
-        let max_turns = params
-            .max_iterations
-            .ok_or_else(|| StepError::failed(&node.id, "agent max_iterations is required"))?;
-        let max_tokens_total = params
-            .max_tokens_total
-            .ok_or_else(|| StepError::failed(&node.id, "agent max_tokens_total is required"))?;
-        let max_tool_calls_total = params.max_tool_calls_total.unwrap_or(32);
-        let checkpoint = load_checkpoint(ctx, node)?;
-        if let Some(confirm) = pending_confirmation(ctx, node, checkpoint.as_ref())? {
-            return Ok(StepOutcome::NeedsConfirm {
-                confirm,
-                // The stored side effect carries no write of this attempt:
-                // the attempt that wrote has its own suspension record.
-                files: Vec::new(),
-            });
-        }
-        // A stored side effect without a confirmation was interrupted
-        // mid-execution. The exact call is re-issued below and the
-        // operation guard decides from the durable record: a cached
-        // success is reused, a clean failure retries, and only a true
-        // indeterminate result follows the node's policy (E07).
+        let AgentRunSetup {
+            prompt_text,
+            pending: mut pending_opt,
+            mut params,
+            response_schema,
+            max_turns,
+            max_tokens_total,
+            max_tool_calls_total,
+            checkpoint,
+            first_turn,
+            mut messages,
+            mut mcp_tools,
+        } = match prepare_agent_run(ctx, node, &self.runtime).await? {
+            AgentRunStart::Confirm(outcome) => return Ok(outcome),
+            AgentRunStart::Run(setup) => *setup,
+        };
         let stored = checkpoint.as_ref();
-        let (first_turn, mut messages) =
-            resumed_transcript(ctx, node, &prompt_text, &mut pending_opt, stored)?;
-        let mut mcp_tools = McpAgentTools::prepare(ctx, node, &self.runtime, &params.tools).await?;
         // Keep discovery sessions owned outside the body: every exit,
         // including interaction pauses and early errors, drains and settles
         // them exactly once below. Partial prepare failures clean up their
@@ -458,6 +436,93 @@ impl StepExecutor for LlmAgentStep {
             (Ok(_), Some(error)) | (Err(error), _) => Err(error),
         }
     }
+}
+
+/// The agent run opened before its first turn: the rendered prompt and its
+/// still-unemitted skill reads, the node parameters, the response schema, the
+/// iteration and token budgets, the stored checkpoint, the resumed transcript
+/// and the MCP sessions.
+struct AgentRunSetup {
+    prompt_text: String,
+    pending: Option<Vec<PendingSkillRead>>,
+    params: LlmParams,
+    response_schema: Option<Value>,
+    max_turns: usize,
+    max_tokens_total: u64,
+    max_tool_calls_total: usize,
+    checkpoint: Option<AgentCheckpoint>,
+    first_turn: usize,
+    messages: Vec<ChatMessage>,
+    mcp_tools: McpAgentTools,
+}
+
+/// How the agent run starts: either a stored side effect still awaiting its
+/// confirmation, which ends the node, or the loop's prepared state.
+enum AgentRunStart {
+    Confirm(StepOutcome),
+    Run(Box<AgentRunSetup>),
+}
+
+/// Opens the agent run: renders the prompt, applies the input guardrails,
+/// parses the budgets, loads the checkpoint, resumes the transcript and
+/// prepares the MCP sessions. A stored side effect awaiting its confirmation
+/// ends the node instead.
+async fn prepare_agent_run(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    runtime: &LlmRuntime,
+) -> Result<AgentRunStart, StepError> {
+    let rendered = render_prompt(ctx, node)?;
+    let prompt_text = rendered.text;
+    let mut pending = Some(rendered.pending);
+    let params = llm_params(node)?;
+    let response_schema = load_schema(ctx, node)?;
+    apply_guardrails(
+        ctx,
+        node,
+        &params.guardrails,
+        GuardrailStage::Input,
+        None,
+        &json!({ "prompt": &prompt_text }),
+    )
+    .await?;
+    let max_turns = params
+        .max_iterations
+        .ok_or_else(|| StepError::failed(&node.id, "agent max_iterations is required"))?;
+    let max_tokens_total = params
+        .max_tokens_total
+        .ok_or_else(|| StepError::failed(&node.id, "agent max_tokens_total is required"))?;
+    let max_tool_calls_total = params.max_tool_calls_total.unwrap_or(32);
+    let checkpoint = load_checkpoint(ctx, node)?;
+    if let Some(confirm) = pending_confirmation(ctx, node, checkpoint.as_ref())? {
+        return Ok(AgentRunStart::Confirm(StepOutcome::NeedsConfirm {
+            confirm,
+            // The stored side effect carries no write of this attempt:
+            // the attempt that wrote has its own suspension record.
+            files: Vec::new(),
+        }));
+    }
+    // A stored side effect without a confirmation was interrupted
+    // mid-execution. The exact call is re-issued below and the
+    // operation guard decides from the durable record: a cached
+    // success is reused, a clean failure retries, and only a true
+    // indeterminate result follows the node's policy (E07).
+    let stored = checkpoint.as_ref();
+    let (first_turn, messages) = resumed_transcript(ctx, node, &prompt_text, &mut pending, stored)?;
+    let mcp_tools = McpAgentTools::prepare(ctx, node, runtime, &params.tools).await?;
+    Ok(AgentRunStart::Run(Box::new(AgentRunSetup {
+        prompt_text,
+        pending,
+        params,
+        response_schema,
+        max_turns,
+        max_tokens_total,
+        max_tool_calls_total,
+        checkpoint,
+        first_turn,
+        messages,
+        mcp_tools,
+    })))
 }
 
 /// The turn being opened and the suspended calls it may re-issue.
