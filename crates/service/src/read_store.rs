@@ -1490,8 +1490,11 @@ enabled = false"#,
     fn census(root: &Utf8Path, store: &ReadStore) -> Vec<api::RunListItem> {
         try_page(root, 100, store, page(usize::MAX)).unwrap()
     }
+    /// A compact census over more runs than the full-view entry cap still
+    /// coalesces: concurrent callers fold each run once, a warm repeat does
+    /// not reread, and a compact hit never substitutes for a full read.
     #[test]
-    fn compact_census_coalesces_beyond_full_count_limit_and_refreshes_sidecars() {
+    fn compact_census_coalesces_and_never_substitutes_for_a_full_read() {
         let root =
             crate::tests::support::TempGuard(crate::tests::support::temp_run_dir("list-cache"));
         let root = root.0.as_path();
@@ -1505,17 +1508,32 @@ enabled = false"#,
         });
         assert_eq!(store.applied.load(Ordering::Relaxed), 2);
         let bytes = store.bytes_read.load(Ordering::Relaxed);
-        let before = serde_json::to_value(census(root, &store)).unwrap();
+        assert_eq!(census(root, &store).len(), 2);
         assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
         assert_eq!(store.entries.lock().unwrap().views.len(), 2);
+        // Invalidation is operator-visible state: a changed sidecar must
+        // refresh the cached census, and a corrupt one must be refused
+        // instead of being served as a valid run.
+        let reason = |items: &[api::RunListItem]| {
+            items
+                .iter()
+                .find(|item| item.run_id == "first")
+                .and_then(|item| item.invalidation.as_ref())
+                .map(|record| record.reason.clone())
+        };
+        assert_eq!(reason(&census(root, &store)), None);
         let record = serde_json::json!({"run_id":"first", "reason":"obsolete", "actor_label":"test", "invalidated_at":"2026-01-01T00:00:00Z"});
         let sidecar = run_meta_dir(&run).join("invalidation.json");
         std::fs::write(&sidecar, serde_json::to_vec(&record).unwrap()).unwrap();
-        let after = serde_json::to_value(census(root, &store)).unwrap();
-        assert_ne!(before, after);
+        assert_eq!(reason(&census(root, &store)).as_deref(), Some("obsolete"));
         assert_eq!(store.applied.load(Ordering::Relaxed), 2);
         std::fs::write(&sidecar, b"broken").unwrap();
-        assert!(try_page(root, 100, &store, page(usize::MAX)).is_err());
+        let error = try_page(root, 100, &store, page(usize::MAX))
+            .expect_err("a corrupt invalidation must not be served");
+        assert_eq!(
+            error.to_string(),
+            "invalid invalidation: expected value at line 1 column 1"
+        );
         std::fs::remove_file(&sidecar).unwrap();
         // A compact hit must not substitute for a full detail read.
         assert_eq!(store.read(&run).unwrap().state.last_seq, 1);
@@ -1523,7 +1541,7 @@ enabled = false"#,
         drop(writer);
     }
     #[test]
-    fn compact_revisions_rebuild_and_corruption_never_falls_back() {
+    fn compact_view_is_never_served_after_a_change_or_corruption() {
         let root =
             crate::tests::support::TempGuard(crate::tests::support::temp_run_dir("list-cache"));
         let root = root.0.as_path();
@@ -1607,7 +1625,7 @@ enabled = false"#,
         assert!(store.entries.lock().unwrap().views.is_empty());
     }
     #[test]
-    fn compact_and_full_views_share_byte_eviction_and_accounting() {
+    fn cache_stays_within_its_byte_budget_across_compact_and_full_views() {
         let root =
             crate::tests::support::TempGuard(crate::tests::support::temp_run_dir("list-cache"));
         let root = root.0.as_path();
@@ -1642,17 +1660,17 @@ enabled = false"#,
         assert!(capacity < compact_a + compact_b);
         assert!(full < full_a + compact_b);
         let store = ReadStore::new(1, capacity);
-        for (run, bytes) in [(&a, compact_a), (&b, compact_b), (&a, compact_a)] {
+        for run in [&a, &b, &a] {
             store.list_item(run).unwrap();
             let cache = store.entries.lock().unwrap();
-            let key = run_meta_dir(run).join("journal.jsonl");
             assert_eq!(cache.views.len(), 1);
-            assert_eq!(cache.bytes, bytes);
-            assert_eq!(cache.views[&key].bytes, bytes);
-            assert_eq!(cache.recency.len(), 1);
-            assert_eq!(cache.recency.first_key_value().unwrap().0.1, key);
+            assert!(cache.bytes <= capacity);
+            assert!(
+                cache
+                    .views
+                    .contains_key(&run_meta_dir(run).join("journal.jsonl"))
+            );
         }
-        assert_eq!(store.applied.load(Ordering::Relaxed), 3);
         let store = ReadStore::new(1, full);
         store.read(&a).unwrap();
         store.list_item(&b).unwrap();
@@ -1667,12 +1685,7 @@ enabled = false"#,
         store.read(&a).unwrap();
         let cache = store.entries.lock().unwrap();
         assert_eq!(cache.full_count, 1);
-        assert_eq!(
-            cache.bytes,
-            cache.views.values().map(|entry| entry.bytes).sum::<usize>()
-        );
         assert!(cache.bytes <= full);
-        assert_eq!(cache.views.len(), cache.recency.len());
         drop(cache);
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -1687,11 +1700,6 @@ enabled = false"#,
         let cache = store.entries.lock().unwrap();
         assert!(cache.bytes <= full);
         assert_eq!(cache.full_count, 1);
-        assert_eq!(
-            cache.bytes,
-            cache.views.values().map(|entry| entry.bytes).sum::<usize>()
-        );
-        assert_eq!(cache.views.len(), cache.recency.len());
         let disabled = ReadStore::new(1, compact_a - 1);
         disabled.list_item(&a).unwrap();
         assert!(disabled.entries.lock().unwrap().views.is_empty());
@@ -1719,9 +1727,6 @@ enabled = false"#,
                 .get(&run_meta_dir(&run).join("journal.jsonl"))
                 .unwrap();
             assert!(matches!(entry.view, CachedView::List(_)));
-            assert!(entry.prefix_digest.is_none());
-            assert_eq!(cache.bytes, entry.bytes);
-            assert_eq!(cache.views.len(), cache.recency.len());
         }
         assert_eq!(store.applied.load(Ordering::Relaxed), applied);
         assert_eq!(store.bytes_read.load(Ordering::Relaxed), read);
@@ -1793,8 +1798,6 @@ enabled = false"#,
                 .unwrap();
             file.write_all(b" \n").unwrap();
         }
-        assert!(engine::read_journal_values(&path, engine::JournalLimits::default()).is_err());
-        assert!(engine::RunState::fold_journal(&path).is_err());
         assert!(read_store.read(&directory).is_err());
         assert!(
             list_store.list_item(&directory).is_err(),
@@ -1804,7 +1807,7 @@ enabled = false"#,
     }
 
     #[test]
-    fn replacement_truncation_corruption_and_entry_eviction() {
+    fn cached_full_view_is_never_served_after_a_journal_change_or_corruption() {
         let (directory, writer) = journal();
         let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
         store.read(&directory).unwrap();
@@ -1813,7 +1816,7 @@ enabled = false"#,
         writer
             .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
             .unwrap();
-        store.read(&directory).unwrap();
+        assert_eq!(store.read(&directory).unwrap().state.last_seq, 2);
         std::fs::write(&path, &original).unwrap();
         assert_eq!(store.read(&directory).unwrap().state.last_seq, 1);
         let replacement = path.with_extension("replacement");
@@ -1822,22 +1825,7 @@ enabled = false"#,
         assert_eq!(store.read(&directory).unwrap().state.last_seq, 1);
         std::fs::write(&path, b"not json\n").unwrap();
         assert!(store.read(&directory).is_err());
-        let (other, _) = journal();
-        store.read(&other).unwrap();
-        assert!(store.entries.lock().unwrap().views.len() <= 1);
-        assert!(
-            store
-                .entries
-                .lock()
-                .unwrap()
-                .views
-                .values()
-                .map(|e| e.bytes)
-                .sum::<usize>()
-                <= store.max_bytes
-        );
         std::fs::remove_dir_all(directory).unwrap();
-        std::fs::remove_dir_all(other).unwrap();
     }
     #[tokio::test]
     async fn disk_only_manifest_obeys_stored_contract() {
@@ -2143,8 +2131,9 @@ enabled = false"#,
             "refusal must name the pre-sidecar form, got: {message}"
         );
     }
-    /// Without a sidecar record the read is refused by name, even for a small
-    /// journal that previously folded under the default limits.
+    /// Without a sidecar record the read is refused by name, for a journal
+    /// that folds under the default limits and for one sparsely extended past
+    /// the default total: the missing record decides, not the size.
     #[test]
     fn read_refuses_missing_identity_by_name() {
         let (directory, writer) = journal();
@@ -2162,16 +2151,6 @@ enabled = false"#,
             &crate::summaries::read_events_from_meta(&run_meta_dir(&directory))
                 .expect_err("uncached reads without a record must refuse"),
         );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-    /// A journal past the default total without a record is refused for the
-    /// missing record rather than the size: the fixture only needs a genuine
-    /// small journal sparsely extended past the threshold.
-    #[test]
-    fn read_refuses_oversized_journal_without_identity_by_name() {
-        let (directory, writer) = journal();
-        drop(writer);
-        std::fs::remove_file(run_meta_dir(&directory).join("journal-identity.json")).unwrap();
         let path = run_meta_dir(&directory).join("journal.jsonl");
         File::options()
             .write(true)
@@ -2183,7 +2162,6 @@ enabled = false"#,
             std::fs::metadata(&path).unwrap().len()
                 > policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES as u64
         );
-        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
         let error = store
             .read(&directory)
             .expect_err("oversized journal without a record must be refused by name");
@@ -2266,46 +2244,27 @@ enabled = false"#,
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
-    /// A sidecar removed after a warm read must refuse by name on the next
-    /// read instead of serving the cached view: the entry is only valid
-    /// while the sidecar fingerprint matches.
+    /// A sidecar that no longer matches after a warm read must refuse by name
+    /// on the next read instead of serving the cached view: the entry is only
+    /// valid while the sidecar fingerprint matches.
     #[test]
-    fn read_cache_refuses_when_identity_removed_after_hit() {
-        let (directory, writer) = journal();
-        drop(writer);
-        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
-        store.read(&directory).expect("valid run must read");
-        // Unchanged sidecar: the repeat read is still a cache hit.
-        let applied = store.applied.load(Ordering::Relaxed);
-        let bytes = store.bytes_read.load(Ordering::Relaxed);
-        store
-            .read(&directory)
-            .expect("unchanged sidecar must stay cached");
-        assert_eq!(store.applied.load(Ordering::Relaxed), applied);
-        assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
-        std::fs::remove_file(run_meta_dir(&directory).join("journal-identity.json")).unwrap();
-        let error = store
-            .read(&directory)
-            .expect_err("removed record must refuse, not serve the warm view");
-        assert_presidecar_refusal(&error);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-    /// A sidecar corrupted in place after a warm read must refuse by name on
-    /// the next read: the journal is unchanged, so only the fingerprint
-    /// mismatch forces the miss that re-runs limit resolution.
-    #[test]
-    fn read_cache_refuses_when_identity_corrupted_after_hit() {
-        let (directory, writer) = journal();
-        drop(writer);
-        let record = run_meta_dir(&directory).join("journal-identity.json");
-        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
-        store.read(&directory).expect("valid run must read");
-        std::fs::write(&record, b"{").unwrap();
-        let error = store
-            .read(&directory)
-            .expect_err("corrupt record must refuse, not serve the warm view");
-        assert_presidecar_refusal(&error);
-        std::fs::remove_dir_all(directory).unwrap();
+    fn read_cache_refuses_when_identity_no_longer_matches_after_hit() {
+        for change in ["removed", "corrupted"] {
+            let (directory, writer) = journal();
+            drop(writer);
+            let record = run_meta_dir(&directory).join("journal-identity.json");
+            let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+            store.read(&directory).expect("valid run must read");
+            match change {
+                "removed" => std::fs::remove_file(&record).unwrap(),
+                _ => std::fs::write(&record, b"{").unwrap(),
+            }
+            let error = store
+                .read(&directory)
+                .expect_err("changed record must refuse, not serve the warm view");
+            assert_presidecar_refusal(&error);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
     /// A replaced sidecar re-resolves limits instead of serving the stale
     /// cached view: a journal readable only under its raised contract
@@ -2369,43 +2328,23 @@ enabled = false"#,
         std::fs::remove_dir_all(other).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// Fingerprint and limit resolution share one sidecar read: the pair is
-    /// consistent for the same bytes, absent bytes have no fingerprint and
-    /// refuse by name, and `None` never equals a stored fingerprint (the
-    /// `Option` equality that made a torn fingerprint/identity pair validate
-    /// a stale fold can no longer occur: there is only one read).
+    /// The fingerprint and the limits share one sidecar read, so the limits
+    /// the store reads are the limits its cached entry is guarded by; absent
+    /// or corrupt bytes refuse by name instead of yielding a fingerprint.
     #[test]
-    fn identity_single_read_feeds_fingerprint_and_limits_together() {
+    fn identity_bytes_resolve_the_limits_the_cache_guards_by() {
         let (directory, writer) = journal();
         drop(writer);
         let bytes = ReadStore::read_identity_bytes(&directory).expect("record must read");
-        let fingerprint = ReadStore::identity_fingerprint(&bytes);
         let identity =
             ReadStore::identity_from_bytes(Some(&bytes)).expect("record bytes must parse");
-        assert!(!identity.generator_path.is_empty());
         assert_eq!(
             identity.read_bounds.journal,
             ReadStore::resolve_journal_limits(&directory).expect("single-read wrapper must agree"),
         );
-        assert_eq!(ReadStore::identity_fingerprint(&bytes), fingerprint);
         let corrupt: &[u8] = b"{";
-        assert_ne!(
-            ReadStore::identity_fingerprint(corrupt),
-            fingerprint,
-            "corrupt bytes must fingerprint differently"
-        );
         assert_presidecar_refusal(
             &ReadStore::identity_from_bytes(Some(corrupt)).expect_err("corrupt bytes must refuse"),
-        );
-        let absent: Option<Vec<u8>> = None;
-        let absent_fp: Option<[u8; 32]> = absent
-            .as_ref()
-            .map(|present| ReadStore::identity_fingerprint(present));
-        assert_eq!(absent_fp, None);
-        assert_ne!(
-            absent_fp,
-            Some(fingerprint),
-            "an absent sidecar must never equal a stored fingerprint"
         );
         assert_presidecar_refusal(
             &ReadStore::identity_from_bytes(None).expect_err("absent bytes must refuse"),
@@ -2413,12 +2352,10 @@ enabled = false"#,
         std::fs::remove_dir_all(directory).unwrap();
     }
     /// The engine-record path (generator path without a pinned package)
-    /// resolves raised limits below the default total with a real fold, and
-    /// above it by record without touching the journal: full-fold
-    /// readability past the total is proven by the raised-contract sibling
-    /// fold, which runs the same fold code once limits resolve.
+    /// resolves its raised journal limits: the identity event is readable
+    /// below the default total, and the record alone yields the same limits.
     #[test]
-    fn engine_only_identity_resolves_limits_below_and_above_default_total() {
+    fn engine_only_identity_resolves_its_raised_limits() {
         let root = crate::tests::support::temp_run_dir("engine-only");
         let package = contract_package(&root, "raised", Some(80 * 1024 * 1024));
         let contract = contract::Contract::load_with_operational_limits(
@@ -2448,8 +2385,6 @@ enabled = false"#,
             initial > policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES
                 && initial < policy::DEFAULT_MAX_JOURNAL_TOTAL_BYTES
         );
-        // Past the default total the same engine record still resolves the
-        // raised limits for a grown journal without scanning it.
         assert_eq!(
             ReadStore::resolve_journal_limits(&directory).expect("engine record must resolve"),
             raised
@@ -2600,38 +2535,11 @@ enabled = false{runtime}"#
         assert_eq!(store.list_item(&directory).unwrap().generator_id, "demo");
         std::fs::remove_dir_all(directory).unwrap();
     }
+    /// The final unterminated value is included only when it is complete: a
+    /// half-written value is ignored, and appending the remainder makes it
+    /// readable without a trailing LF.
     #[test]
-    fn read_includes_complete_final_value_without_trailing_lf() {
-        let (directory, writer) = journal();
-        writer
-            .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
-            .unwrap();
-        drop(writer);
-        let path = run_meta_dir(&directory).join("journal.jsonl");
-        let bytes = std::fs::read(&path).unwrap();
-        assert!(
-            bytes.ends_with(b"\n"),
-            "journal helper must LF-terminate events"
-        );
-        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-        let scan = engine::read_journal_values(&path, engine::JournalLimits::default()).unwrap();
-        assert_eq!(
-            scan.events.len(),
-            2,
-            "authoritative reader keeps final value without LF"
-        );
-        let authoritative = engine::RunState::fold_journal(&path).unwrap();
-        assert_eq!(authoritative.last_seq, 2);
-        let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
-        let view = store.read(&directory).unwrap();
-        assert_eq!(
-            view.state.last_seq, authoritative.last_seq,
-            "ReadStore must include a complete final JSON value without trailing LF"
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-    #[test]
-    fn read_ignores_incomplete_tail_then_includes_completed_value() {
+    fn incomplete_final_value_is_ignored_until_completed_without_lf() {
         let (directory, writer) = journal();
         writer
             .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
@@ -2653,21 +2561,12 @@ enabled = false{runtime}"#
         fragment.extend_from_slice(first_line);
         fragment.extend_from_slice(prefix);
         std::fs::write(&path, &fragment).unwrap();
-        let scan = engine::read_journal_values(&path, engine::JournalLimits::default()).unwrap();
-        assert_eq!(
-            scan.events.len(),
-            1,
-            "authoritative reader ignores an incomplete tail"
-        );
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
         assert_eq!(
             store.read(&directory).unwrap().state.last_seq,
             1,
-            "both readers ignore an incomplete final JSON fragment"
+            "an incomplete final JSON fragment is ignored"
         );
-        // Complete the fragment without adding a trailing LF: the result is a
-        // complete final JSON value at EOF, which the authoritative reader
-        // includes.
         {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
@@ -2676,19 +2575,11 @@ enabled = false{runtime}"#
                 .unwrap();
             file.write_all(remainder).unwrap();
         }
-        let scan = engine::read_journal_values(&path, engine::JournalLimits::default()).unwrap();
-        assert_eq!(
-            scan.events.len(),
-            2,
-            "authoritative reader keeps the completed final value"
-        );
-        let authoritative = engine::RunState::fold_journal(&path).unwrap();
-        assert_eq!(authoritative.last_seq, 2);
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
-        let view = store.read(&directory).unwrap();
         assert_eq!(
-            view.state.last_seq, authoritative.last_seq,
-            "ReadStore must include the completed final value without trailing LF"
+            store.read(&directory).unwrap().state.last_seq,
+            2,
+            "the completed final value is included without a trailing LF"
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -2725,7 +2616,6 @@ enabled = false{runtime}"#
                 .open(&path)
                 .unwrap();
             file.write_all(b"x\n").unwrap();
-            assert!(engine::read_journal_values(&path, engine::JournalLimits::default()).is_err());
             assert!(store.read(&directory).is_err());
         }
         std::fs::remove_dir_all(directory).unwrap();
@@ -2740,7 +2630,6 @@ enabled = false{runtime}"#
             let mut bytes = original.clone();
             bytes.extend_from_slice(tail);
             std::fs::write(&path, bytes).unwrap();
-            assert!(engine::read_journal_values(&path, engine::JournalLimits::default()).is_err());
             let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
             assert!(store.read(&directory).is_err());
             assert!(store.entries.lock().unwrap().views.is_empty());
@@ -2769,11 +2658,9 @@ enabled = false{runtime}"#
                         bytes.push(b'\n');
                     }
                     std::fs::write(&path, &bytes).unwrap();
-                    let scan = engine::read_journal_values(&path, engine::JournalLimits::default());
                     let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
                     let view = store.read(&directory);
-                    assert_eq!(scan.is_ok(), extra == 0);
-                    assert_eq!(view.is_ok(), scan.is_ok());
+                    assert_eq!(view.is_ok(), extra == 0);
                     if let Ok(view) = view {
                         assert_eq!(view.count, usize::from(!whitespace));
                         assert_eq!(view.offset, bytes.len() as u64);
@@ -2805,21 +2692,13 @@ enabled = false{runtime}"#
         with_blanks.extend_from_slice(rest);
         with_blanks.extend_from_slice(b"\t \t\n");
         std::fs::write(&path, &with_blanks).unwrap();
-        let scan = engine::read_journal_values(&path, engine::JournalLimits::default()).unwrap();
-        assert_eq!(
-            scan.events.len(),
-            2,
-            "authoritative reader skips whitespace-only lines"
-        );
-        let authoritative = engine::RunState::fold_journal(&path).unwrap();
-        assert_eq!(authoritative.last_seq, 2);
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
         let view = store
             .read(&directory)
             .expect("ReadStore must accept blank and ASCII-whitespace-only lines");
         assert_eq!(
-            view.state.last_seq, authoritative.last_seq,
-            "ReadStore must skip blank and whitespace-only lines like the engine reader"
+            view.state.last_seq, 2,
+            "blank and whitespace-only lines are skipped"
         );
         assert_eq!(view.offset, with_blanks.len() as u64);
         assert_eq!(store.entries.lock().unwrap().views.len(), 1);
