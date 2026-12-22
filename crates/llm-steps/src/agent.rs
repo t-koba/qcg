@@ -647,11 +647,18 @@ impl StepExecutor for LlmAgentStep {
                 let dispatched = is_mcp && mcp_call_has_dispatch_state(
                     ctx, node, &call.id
                 );
-                if is_mcp && !dispatched && !mcp_tools.matches_offer(&call.name, offered_revision) {
-                    let message = record_mcp_tool_unavailable(ctx, node, &call, None, tool_started)?;
-                    if resumed {
-                        return Err(StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE));
-                    }
+                if is_mcp
+                    && !dispatched
+                    && let Some(message) = check_mcp_offer(
+                        ctx,
+                        node,
+                        &call,
+                        &mcp_tools,
+                        offered_revision,
+                        resumed,
+                        tool_started,
+                    )?
+                {
                     messages.push(message);
                     continue;
                 }
@@ -1590,6 +1597,29 @@ fn register_used_call(
         return Err(error);
     }
     Ok(())
+}
+
+/// Checks an MCP call against the offered schema before dispatch: a stale
+/// offer is recorded unavailable and handed back as the result message that
+/// keeps the turn going, while a resumed call fails closed instead of
+/// silently re-offering a different schema.
+fn check_mcp_offer(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    call: &ChatToolCall,
+    mcp_tools: &McpAgentTools,
+    offered_revision: Option<&McpToolOffer>,
+    resumed: bool,
+    tool_started: Instant,
+) -> Result<Option<ChatMessage>, StepError> {
+    if mcp_tools.matches_offer(&call.name, offered_revision) {
+        return Ok(None);
+    }
+    let message = record_mcp_tool_unavailable(ctx, node, call, None, tool_started)?;
+    if resumed {
+        return Err(StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE));
+    }
+    Ok(Some(message))
 }
 
 pub(crate) fn agent_tool_has_side_effects(tools: &[ToolDecl], name: &str) -> bool {
