@@ -368,50 +368,18 @@ impl StepExecutor for LlmAgentStep {
                 AgentReplyRun::Finish(outcome) => return Ok(outcome),
             }
             last_validation_error = None;
-            if tool_calls.len() > 1
-                && tool_calls
-                    .iter()
-                    .any(|call| agent_tool_requires_serial_execution(&params.tools, &call.name))
-            {
-                let error = StepError::failed(
-                    &node.id,
-                    "llm.agent received parallel tool calls containing an interactive or side-effectful tool; refusing ambiguous replay semantics",
-                );
-                record_tool_call_failures(
-                    ctx,
-                    node,
-                    &tool_calls,
-                    &error,
-                    None,
-                    ToolCallPhase::InputValidation,
-                    ToolCallErrorCode::InvalidArguments,
-                )?;
-                return Err(error);
-            }
-
-            if let Some(state) = next_provider_state {
-                let Some(items) = state.as_array().cloned() else {
-                    let error = StepError::failed(
-                        &node.id,
-                        "LLM provider state must be an array",
-                    );
-                    record_tool_call_failures(
-                        ctx,
-                        node,
-                        &tool_calls,
-                        &error,
-                        None,
-                        ToolCallPhase::InputValidation,
-                        ToolCallErrorCode::InvalidArguments,
-                    )?;
-                    return Err(error);
-                };
-                messages.push(ChatMessage::provider_state(items));
-            } else if !(resumed_call_this_turn
-                && messages.last().is_some_and(ChatMessage::has_anthropic_state))
-            {
-                messages.push(ChatMessage::assistant_tool_calls(text, tool_calls.clone()));
-            }
+            settle_agent_turn_exchange(
+                ctx,
+                node,
+                &params.tools,
+                &mut messages,
+                AgentTurnExchange {
+                    text,
+                    calls: &tool_calls,
+                    provider_state: next_provider_state,
+                    resumed_call: resumed_call_this_turn,
+                },
+            )?;
             match execute_turn_tool_calls(
                 ctx,
                 node,
@@ -909,6 +877,79 @@ async fn complete_agent_turn<'a>(
         provider_state,
         offered_mcp,
     })
+}
+
+/// One model reply as it enters the transcript: the joined text, the tool
+/// calls, the provider state a resumed turn returned, and whether this turn
+/// re-issued a suspended call.
+struct AgentTurnExchange<'a> {
+    text: String,
+    calls: &'a [ChatToolCall],
+    provider_state: Option<Value>,
+    resumed_call: bool,
+}
+
+/// Settles one model reply into the transcript: refuses parallel tool calls
+/// that mix an interactive or side-effectful tool, then appends the provider
+/// state a resumed turn returned or, unless the turn re-issued a suspended
+/// call that already left its assistant message, the assistant tool calls.
+fn settle_agent_turn_exchange(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    tools: &[ToolDecl],
+    messages: &mut Vec<ChatMessage>,
+    exchange: AgentTurnExchange<'_>,
+) -> Result<(), StepError> {
+    let AgentTurnExchange {
+        text,
+        calls,
+        provider_state,
+        resumed_call,
+    } = exchange;
+    if calls.len() > 1
+        && calls
+            .iter()
+            .any(|call| agent_tool_requires_serial_execution(tools, &call.name))
+    {
+        let error = StepError::failed(
+            &node.id,
+            "llm.agent received parallel tool calls containing an interactive or side-effectful tool; refusing ambiguous replay semantics",
+        );
+        record_tool_call_failures(
+            ctx,
+            node,
+            calls,
+            &error,
+            None,
+            ToolCallPhase::InputValidation,
+            ToolCallErrorCode::InvalidArguments,
+        )?;
+        return Err(error);
+    }
+
+    if let Some(state) = provider_state {
+        let Some(items) = state.as_array().cloned() else {
+            let error = StepError::failed(&node.id, "LLM provider state must be an array");
+            record_tool_call_failures(
+                ctx,
+                node,
+                calls,
+                &error,
+                None,
+                ToolCallPhase::InputValidation,
+                ToolCallErrorCode::InvalidArguments,
+            )?;
+            return Err(error);
+        };
+        messages.push(ChatMessage::provider_state(items));
+    } else if !(resumed_call
+        && messages
+            .last()
+            .is_some_and(ChatMessage::has_anthropic_state))
+    {
+        messages.push(ChatMessage::assistant_tool_calls(text, calls.to_vec()));
+    }
+    Ok(())
 }
 
 /// The turn's tool calls and the facts shared while handling them: the calls
