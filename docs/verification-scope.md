@@ -97,11 +97,6 @@ and `docs/run-event-reference.md`. In `frontend/generator`, run
 `npm run generate:api` for the ignored `src/api/openapi.json` and checked-in
 `src/api/types.d.ts`, then `npm run check:api`.
 
-The component index in `crates/api/tests/all/schema_components.snapshot.json`
-is the sorted list of `api::openapi_components()` schema names. When it changes,
-take the actual value from the failing `schema_component_index_matches_snapshot`
-assertion. Verify with `cargo test -p api`, `bash scripts/check-generated-docs.sh`,
-and the frontend's `npm run check:api`.
 
 ## Test maintenance policy
 

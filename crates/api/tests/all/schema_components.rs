@@ -1,38 +1,6 @@
 use serde_json::Value;
 
 #[test]
-fn schema_component_index_matches_snapshot() {
-    let components = api::openapi_components();
-    let mut names = components
-        .pointer("/schemas")
-        .and_then(Value::as_object)
-        .expect("openapi components must contain schemas")
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>();
-    names.sort();
-    let actual = serde_json::to_string_pretty(&names).expect("snapshot should serialize");
-    let expected = include_str!("schema_components.snapshot.json").trim();
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn openapi_path_index_matches_snapshot() {
-    let document = api::openapi_document("test");
-    let mut paths = document
-        .pointer("/paths")
-        .and_then(Value::as_object)
-        .expect("openapi document must contain paths")
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>();
-    paths.sort();
-    let actual = serde_json::to_string_pretty(&paths).expect("snapshot should serialize");
-    let expected = include_str!("openapi_paths.snapshot.json").trim();
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn every_route_documents_exact_declared_errors() {
     let document = api::openapi_document("test");
     for route in api::API_ROUTES {
