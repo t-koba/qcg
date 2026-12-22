@@ -304,74 +304,21 @@ impl StepExecutor for LlmAgentStep {
             guardrails: &params.guardrails,
         };
         for turn in first_turn..max_turns {
-            enforce_agent_transcript_limit(ctx, node, &mut messages, None)?;
-            let turn_start_messages = messages.clone();
-            let turn_start_tool_calls_total = state.tool_calls_total;
-            let turn_start_tool_call_counts = state.tool_call_counts.clone();
-            // When resuming an approved pending call, execute it directly.
-            let resumed_this_turn = turn == first_turn && resumed_pending.is_some();
-            // When resuming an answered MCP call, re-issue it directly.
-            let resumed_mcp_this_turn =
-                turn == first_turn && !resumed_this_turn && resumed_mcp.is_some();
-            // When resuming a builtin AskUser call, re-issue the exact call
-            // so the question identity is independent of model regeneration
-            // (E08).
-            let resumed_user_this_turn = turn == first_turn
-                && !resumed_this_turn
-                && !resumed_mcp_this_turn
-                && resumed_user.is_some();
-            let resumed_call = if resumed_this_turn {
-                resumed_pending.clone()
-            } else if resumed_mcp_this_turn {
-                resumed_mcp.clone().map(suspended_tool_call)
-            } else if resumed_user_this_turn {
-                resumed_user.clone().map(suspended_tool_call)
-            } else {
-                None
-            };
-            let resumed_call_this_turn = resumed_call.is_some();
-            // No separate `resuming_approved_side_effect` marker: the stored
-            // call executes below without an LLM round-trip, and the
-            // `before_side_effect` checkpoint recorded just before
-            // execution supersedes it with strictly more accurate
-            // transcript state. Crash windows are equivalent either
-            // way: an approved confirmation is durable, so a crash
-            // before `before_side_effect` re-enters through the stored
-            // approval, and a crash after it re-enters through the
-            // durable operation record (E07).
-            if resumed_mcp_this_turn || resumed_user_this_turn {
-                // Keep the suspension marker across execution: a crash from
-                // here on is an indeterminate remote result, detected via
-                // the journaled resumption record on the next resume. A
-                // builtin AskUser call keeps its pending marker too: an
-                // unanswered re-issue simply suspends again with the same
-                // question identity.
-                let (reason, pending_mcp_call) = if resumed_mcp_this_turn {
-                    ("resuming_answered_mcp_call", resumed_mcp.clone())
-                } else {
-                    ("resuming_builtin_user_call", resumed_user.clone())
-                };
-                record_agent_checkpoint(
-                    ctx,
-                    node,
-                    turn,
-                    reason,
-                    &agent_checkpoint(
-                        turn_start_messages.clone(),
-                        turn,
-                        state.tokens_total,
-                        turn_start_tool_calls_total,
-                        &turn_start_tool_call_counts,
-                        &state.used_calls,
-                        state.written_files.removed(),
-                        AgentPendingCalls {
-                            mcp_call: pending_mcp_call,
-                            ..Default::default()
-                        },
-                    ),
-                    &params.tools,
-                )?;
-            }
+            let turn_start = start_agent_turn(
+                ctx,
+                node,
+                &mut messages,
+                &state,
+                &params.tools,
+                AgentTurnOpen {
+                    number: turn,
+                    first_turn,
+                    pending: resumed_pending.as_ref(),
+                    mcp: resumed_mcp.as_ref(),
+                    user: resumed_user.as_ref(),
+                },
+            )?;
+            let resumed_call_this_turn = turn_start.resumed_call.is_some();
             let AgentModelReply {
                 text_parts,
                 tool_calls,
@@ -392,7 +339,7 @@ impl StepExecutor for LlmAgentStep {
                     prompt: &prompt_text,
                     max_tokens_total,
                     tokens_total: &mut state.tokens_total,
-                    resumed_call,
+                    resumed_call: turn_start.resumed_call,
                 },
             )
             .await?;
@@ -473,15 +420,15 @@ impl StepExecutor for LlmAgentStep {
                     calls: tool_calls,
                     messages: &mut messages,
                     offered_mcp: &offered_mcp,
-                    resumed_pending: resumed_this_turn,
-                    resumed_mcp: resumed_mcp_this_turn,
+                    resumed_pending: matches!(turn_start.resumed, Some(AgentTurnResume::Pending)),
+                    resumed_mcp: matches!(turn_start.resumed, Some(AgentTurnResume::Mcp)),
                     checkpoint: checkpoint.as_ref(),
                 },
                 AgentCallLoop {
                     number: turn,
-                    start_messages: &turn_start_messages,
-                    start_tool_calls: turn_start_tool_calls_total,
-                    start_tool_call_counts: &turn_start_tool_call_counts,
+                    start_messages: &turn_start.messages,
+                    start_tool_calls: turn_start.tool_calls_total,
+                    start_tool_call_counts: &turn_start.tool_call_counts,
                     tools: &params.tools,
                     output_file: params.output_file.as_deref(),
                     max_tool_calls_total,
@@ -543,6 +490,142 @@ impl StepExecutor for LlmAgentStep {
             (Ok(_), Some(error)) | (Err(error), _) => Err(error),
         }
     }
+}
+
+/// The turn being opened and the suspended calls it may re-issue.
+struct AgentTurnOpen<'a> {
+    number: usize,
+    first_turn: usize,
+    pending: Option<&'a ChatToolCall>,
+    mcp: Option<&'a McpSuspendedCall>,
+    user: Option<&'a McpSuspendedCall>,
+}
+
+/// Which suspended call a turn re-issues before asking the model.
+#[derive(Clone, Copy)]
+enum AgentTurnResume {
+    /// A stored side effect awaiting its approval.
+    Pending,
+    /// An answered MCP call.
+    Mcp,
+    /// A builtin AskUser call.
+    User,
+}
+
+impl AgentTurnResume {
+    /// The suspended call this turn re-issues: only the first turn resumes, in
+    /// the order pending side effect, answered MCP call, AskUser call.
+    fn select(open: &AgentTurnOpen<'_>) -> Option<Self> {
+        if open.number != open.first_turn {
+            return None;
+        }
+        if open.pending.is_some() {
+            Some(Self::Pending)
+        } else if open.mcp.is_some() {
+            Some(Self::Mcp)
+        } else if open.user.is_some() {
+            Some(Self::User)
+        } else {
+            None
+        }
+    }
+
+    /// The exact call to re-issue instead of asking the model to regenerate it.
+    fn call(self, open: &AgentTurnOpen<'_>) -> Option<ChatToolCall> {
+        match self {
+            Self::Pending => open.pending.cloned(),
+            Self::Mcp => open.mcp.cloned().map(suspended_tool_call),
+            Self::User => open.user.cloned().map(suspended_tool_call),
+        }
+    }
+
+    /// The journal reason and suspension marker kept across the re-issue of a
+    /// stored suspension; a pending side effect keeps none.
+    fn suspension(
+        self,
+        open: &AgentTurnOpen<'_>,
+    ) -> Option<(&'static str, Option<McpSuspendedCall>)> {
+        match self {
+            Self::Pending => None,
+            Self::Mcp => Some(("resuming_answered_mcp_call", open.mcp.cloned())),
+            Self::User => Some(("resuming_builtin_user_call", open.user.cloned())),
+        }
+    }
+}
+
+/// The turn's starting transcript and loop counters, and the suspended call it
+/// re-issues first, if any.
+struct AgentTurnStart {
+    messages: Vec<ChatMessage>,
+    tool_calls_total: usize,
+    tool_call_counts: BTreeMap<String, usize>,
+    resumed: Option<AgentTurnResume>,
+    resumed_call: Option<ChatToolCall>,
+}
+
+/// Opens one turn: enforces the transcript limit, snapshots the turn's starting
+/// point, and re-issues a suspended call instead of letting the model
+/// regenerate it. A resumed MCP or AskUser call records its suspension marker
+/// before execution so a crash from here on stays indeterminate rather than
+/// silently answered (A07/E08).
+fn start_agent_turn(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    messages: &mut Vec<ChatMessage>,
+    state: &AgentLoopState,
+    tools: &[ToolDecl],
+    open: AgentTurnOpen<'_>,
+) -> Result<AgentTurnStart, StepError> {
+    enforce_agent_transcript_limit(ctx, node, messages, None)?;
+    let start_messages = messages.clone();
+    let start_tool_calls = state.tool_calls_total;
+    let start_tool_call_counts = state.tool_call_counts.clone();
+    let resumed = AgentTurnResume::select(&open);
+    let resumed_call = resumed.and_then(|resume| resume.call(&open));
+    // No separate `resuming_approved_side_effect` marker: the stored
+    // call executes below without an LLM round-trip, and the
+    // `before_side_effect` checkpoint recorded just before
+    // execution supersedes it with strictly more accurate
+    // transcript state. Crash windows are equivalent either
+    // way: an approved confirmation is durable, so a crash
+    // before `before_side_effect` re-enters through the stored
+    // approval, and a crash after it re-enters through the
+    // durable operation record (E07).
+    if let Some((reason, pending_mcp_call)) = resumed.and_then(|resume| resume.suspension(&open)) {
+        // Keep the suspension marker across execution: a crash from
+        // here on is an indeterminate remote result, detected via
+        // the journaled resumption record on the next resume. A
+        // builtin AskUser call keeps its pending marker too: an
+        // unanswered re-issue simply suspends again with the same
+        // question identity.
+        record_agent_checkpoint(
+            ctx,
+            node,
+            open.number,
+            reason,
+            &agent_checkpoint(
+                start_messages.clone(),
+                open.number,
+                state.tokens_total,
+                start_tool_calls,
+                &start_tool_call_counts,
+                &state.used_calls,
+                state.written_files.removed(),
+                AgentPendingCalls {
+                    mcp_call: pending_mcp_call,
+                    ..Default::default()
+                },
+            ),
+            tools,
+        )?;
+    }
+    Ok(AgentTurnStart {
+        messages: start_messages,
+        tool_calls_total: start_tool_calls,
+        tool_call_counts: start_tool_call_counts,
+        resumed,
+        resumed_call,
+    })
 }
 
 /// What handling one model reply left for the turn loop.
