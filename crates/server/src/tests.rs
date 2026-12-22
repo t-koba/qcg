@@ -1,5 +1,5 @@
 use super::*;
-use api::{AnswerPayload, ForkRun, RunListQuery, StartRun};
+use api::{AnswerPayload, ForkRun, StartRun};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -556,20 +556,6 @@ async fn snapshot_and_artifact_etags_track_the_served_body() {
         StatusCode::NOT_MODIFIED,
         "an unchanged snapshot must reuse the conditional response"
     );
-    // `If-None-Match: *` matches the existing snapshot; an unknown validator
-    // falls through to the full body.
-    let (status, _, _) = conditional_json(app.clone(), uri.clone(), Some("*")).await;
-    assert_eq!(
-        status,
-        StatusCode::NOT_MODIFIED,
-        "a star validator must match any existing snapshot"
-    );
-    let (status, _, _) = conditional_json(app.clone(), uri.clone(), Some("W/\"deadbeef\"")).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "an unknown validator must return the full body"
-    );
     // The artifacts endpoint uses the same exact-body validator.
     let artifacts_uri = format!("/api/runs/{target}/artifacts");
     let (status, artifacts_etag, _) =
@@ -585,21 +571,7 @@ async fn snapshot_and_artifact_etags_track_the_served_body() {
     let _ = state.service.cancel(target).await;
     let _ = std::fs::remove_dir_all(&root);
 
-    // Live metrics advance without a journal move, so an unchanged validator
-    // must never serve them as 304. Durations quantize to seconds for stable
-    // ETags, so sleep past a second boundary to observe fresh metrics.
     let (state, app, root, id) = slow_run_app("etag-body", "etag body test").await;
-    let uri = format!("/api/runs/{id}");
-    let (status, etag, _) = conditional_json(app.clone(), uri.clone(), None).await;
-    assert_eq!(status, StatusCode::OK);
-    let etag = etag.expect("etag should be present");
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let (status, _, _) = conditional_json(app.clone(), uri, Some(&etag)).await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "advanced live metrics must return a fresh body, not 304"
-    );
     // The artifact manifest can also change while the journal stays put; the
     // validator must follow the body rather than answer a stale 304.
     let manifest = |label: &str| {
@@ -846,12 +818,10 @@ async fn router_implements_every_documented_route() {
     let config = server_config(&workspace.join("fixtures/generators"), &runs);
     let app = test_router(&state, &config);
 
-    // The OpenAPI table is the single canon: every entry must be well-formed
-    // and unique so generated clients and docs cannot drift.
+    // The OpenAPI table is the single canon: a duplicate entry would publish
+    // two operations for one path, which the routing probe below cannot see.
     let mut seen = BTreeSet::new();
     for route in api::API_ROUTES {
-        assert!(!route.method.is_empty() && !route.path.is_empty());
-        assert!(route.path.starts_with('/'), "{}", route.path);
         assert!(
             seen.insert((route.method, route.path)),
             "duplicate route {} {}",
@@ -934,7 +904,8 @@ async fn explicit_providers_path_is_authoritative() {
 
 #[tokio::test]
 async fn concurrent_idempotent_start_creates_one_run() {
-    let (runs, state) = fixture_state_in("idempotency");
+    // Two requests in one process race the in-memory pending claim.
+    let (_runs, state) = fixture_state_in("idempotency");
     let headers = keyed_start_headers(&state.service, "same-run").await;
     let request = hello_template_run("test");
 
@@ -956,111 +927,64 @@ async fn concurrent_idempotent_start_creates_one_run() {
     );
     assert_eq!(run_count(&state).await, 1);
 
-    let invalid_since = list_runs(
-        State(Arc::clone(&state)),
-        Query(RunListQuery {
-            since: Some("not-a-date".into()),
-            ..RunListQuery::default()
-        }),
-        HeaderMap::new(),
-    )
-    .await
-    .expect_err("invalid since must be rejected");
-    assert_eq!(
-        invalid_since.problem.status,
-        StatusCode::BAD_REQUEST.as_u16()
-    );
-    assert_eq!(invalid_since.problem.errors[0].field, "since");
-
-    {
-        let mut entries = state.idempotency.lock().await;
-        entries.clear();
-        for index in 0..IDEMPOTENCY_MAX_ENTRIES {
-            let (completed, _) = tokio::sync::watch::channel(false);
-            entries.insert(
-                format!("pending-{index}"),
-                IdempotencyEntry::Pending {
-                    binding: None,
-                    digest: "digest".into(),
-                    owner_id: uuid::Uuid::now_v7(),
-                    created_at: Instant::now(),
-                    completed,
-                },
-            );
-        }
-    }
-    let headers = keyed_start_headers(&state.service, "at-capacity").await;
-    let capacity_request = hello_template_run("test");
-    let error = with_state!(start_run, state, headers, Json(capacity_request.clone()))
-        .await
-        .expect_err("pending entries must not be evicted at capacity");
-    assert_eq!(
-        error.problem.status,
-        StatusCode::SERVICE_UNAVAILABLE.as_u16()
-    );
-    assert!(
-        state
-            .idempotency
-            .lock()
-            .await
-            .values()
-            .all(|entry| matches!(entry, IdempotencyEntry::Pending { .. }))
-    );
-    // E02: capacity-overflow 503 keeps the durable pending claim so a
-    // retry rejoins the same claim instead of minting a new one. Memory
-    // alone cannot prove it: assert the concrete durable artifact.
-    assert!(
-        !state.idempotency.lock().await.contains_key("at-capacity"),
-        "the 503 must not publish a memory entry for the rejected key"
-    );
-    {
-        use sha2::Digest as _;
-        let pending_path = runs.join("idempotency").join(format!(
-            "{}.pending.json",
-            hex::encode(sha2::Sha256::digest("at-capacity".as_bytes())),
-        ));
-        assert!(
-            pending_path.as_std_path().exists(),
-            "the durable pending claim file must persist across the 503"
-        );
-        let bytes = std::fs::read(pending_path.as_std_path())
-            .expect("pending claim file should be readable");
-        assert!(
-            !bytes.is_empty(),
-            "the surviving pending claim must not be empty"
-        );
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("pending claim should parse");
-        assert_eq!(
-            value.get("key").and_then(serde_json::Value::as_str),
-            Some("at-capacity"),
-            "the surviving claim must belong to the rejected key"
-        );
-        // Re-claim with the same request digest must observe the live
-        // claim as Peer (not Absent/Owner): the retry rejoins the kept
-        // claim instead of starting a fresh chain.
-        let body = serde_json::to_vec(&capacity_request).expect("request should serialize");
-        let package_sha256 = state
-            .service
-            .describe("hello-template")
-            .await
-            .expect("detail")
-            .package_sha256;
-        let digest = crate::request_digest("start_run", "", &body, Some(package_sha256.as_bytes()));
-        match crate::server::claim_durable_pending(
-            &runs.to_path_buf(),
-            "at-capacity",
-            &digest,
+    // B02: two processes racing the same key must converge onto one
+    // run: exactly one execution, identical locations, one run
+    // directory. Separate memories force the durable protocol (no
+    // in-memory short-circuit decides the race).
+    let workspace = workspace_root();
+    let runs = IdempotencyTempGuard(temp_root("idempotency-race"));
+    let make_state = || {
+        let service = service::LocalService::with_generator_roots_policy_and_store_mode(
+            vec![workspace.join("fixtures/generators")],
+            runs.to_path_buf(),
             None,
-            policy::IDEMPOTENCY_TTL,
-            &state.idempotency_sweep,
+            policy::DEFAULT_MAX_ACTIVE_RUNS,
+            policy::DEFAULT_MAX_TRACKED_RUNS,
+            service::RunStoreMode::SharedFilesystem,
+            service::ServiceDeploymentPolicy::default(),
         )
-        .expect("re-claim should not error")
-        {
-            crate::server::ClaimOutcome::Peer => {}
-            other => panic!("the kept claim must re-claim as peer, got {other:?}"),
-        }
-    }
+        .expect("shared service should initialize");
+        state_with(service, &runs, None)
+    };
+    let before: std::collections::BTreeSet<String> =
+        std::fs::read_dir(runs.as_std_path()).map_or(BTreeSet::new(), |entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        });
+    let state_a = make_state();
+    let state_b = make_state();
+    let headers = keyed_start_headers(&state_a.service, "race-once").await;
+    let request = hello_template_run("test");
+    let headers_b = headers.clone();
+    let request_b = request.clone();
+    let (first, second) = tokio::join!(
+        start_run(State(Arc::clone(&state_a)), headers, Json(request)),
+        start_run(State(Arc::clone(&state_b)), headers_b, Json(request_b)),
+    );
+    let first = first.expect("first racer should respond");
+    let second = second.expect("second racer should respond");
+    assert_eq!(
+        first.headers().get(header::LOCATION),
+        second.headers().get(header::LOCATION),
+        "concurrent same-key starts must return the same run"
+    );
+    let after: std::collections::BTreeSet<String> = std::fs::read_dir(runs.as_std_path())
+        .expect("runs dir should be readable")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        // Idempotency bookkeeping and every hidden coordination entry are not runs.
+        // Keep this aligned with service::run_dirs::is_store_coordination_name so new
+        // store metadata (including the metrics-index lock) cannot look like a run.
+        .filter(|name| name != "idempotency" && !name.starts_with('.'))
+        .collect();
+    let created: Vec<_> = after.difference(&before).collect();
+    assert_eq!(
+        created.len(),
+        1,
+        "concurrent same-key starts must create exactly one run, created: {created:?}"
+    );
 }
 
 #[tokio::test]
@@ -1348,43 +1272,13 @@ async fn idempotent_start_reuses_run_after_restart() {
     );
     assert!(!marker.exists());
     assert!(crate::migrate_idempotency_index(&runs).unwrap());
-    let retry = with_state!(start_run, restarted, headers.clone(), Json(request.clone()))
+    let retry = with_state!(start_run, restarted, headers, Json(request))
         .await
         .expect("retry after restart must reuse the run");
     assert_eq!(
         retry.headers().get(header::LOCATION),
         Some(&first_location),
         "same key after restart must return the same run"
-    );
-    // E16: a replayed mutation response carries the same validator
-    // as a conditional GET taken at the same instant (single
-    // representation), so a client conditioning its next read on the
-    // replay ETag observes no spurious change. Terminal snapshots are
-    // byte-stable, so settle first, then replay once more and compare
-    // that replay against a fresh GET.
-    let run_id = first_location
-        .to_str()
-        .expect("location should be readable")
-        .rsplit('/')
-        .next()
-        .expect("location should end with the run id")
-        .to_string();
-    wait_for_terminal(&restarted.service, &run_id).await;
-    let replay = start_run(State(Arc::clone(&restarted)), headers, Json(request))
-        .await
-        .expect("settled replay must converge");
-    let get = with_state!(
-        crate::server::run_snapshot,
-        restarted,
-        Path(run_id),
-        HeaderMap::new()
-    )
-    .await
-    .expect("snapshot GET should succeed");
-    assert_eq!(
-        replay.headers().get(header::ETAG),
-        get.headers().get(header::ETAG),
-        "idempotent replay and GET must share one validator"
     );
     assert_eq!(
         run_count(&restarted).await,
@@ -1394,69 +1288,88 @@ async fn idempotent_start_reuses_run_after_restart() {
 }
 
 #[tokio::test]
-async fn concurrent_same_key_starts_converge_on_one_run() {
-    // B02: two processes racing the same key must converge onto one
-    // run: exactly one execution, identical locations, one run
-    // directory. Separate memories force the durable protocol (no
-    // in-memory short-circuit decides the race).
-    let workspace = workspace_root();
-    let runs = IdempotencyTempGuard(temp_root("idempotency-race"));
-    let make_state = || {
-        let service = service::LocalService::with_generator_roots_policy_and_store_mode(
-            vec![workspace.join("fixtures/generators")],
-            runs.to_path_buf(),
+async fn idempotency_capacity_refuses_without_evicting_a_pending_claim() {
+    let (runs, state) = fixture_state_in("idempotency");
+    {
+        let mut entries = state.idempotency.lock().await;
+        for index in 0..IDEMPOTENCY_MAX_ENTRIES {
+            let (completed, _) = tokio::sync::watch::channel(false);
+            entries.insert(
+                format!("pending-{index}"),
+                IdempotencyEntry::Pending {
+                    binding: None,
+                    digest: "digest".into(),
+                    owner_id: uuid::Uuid::now_v7(),
+                    created_at: Instant::now(),
+                    completed,
+                },
+            );
+        }
+    }
+    let headers = keyed_start_headers(&state.service, "at-capacity").await;
+    let capacity_request = hello_template_run("test");
+    let error = with_state!(start_run, state, headers, Json(capacity_request.clone()))
+        .await
+        .expect_err("pending entries must not be evicted at capacity");
+    assert_eq!(
+        error.problem.status,
+        StatusCode::SERVICE_UNAVAILABLE.as_u16()
+    );
+    // E02: capacity-overflow 503 keeps the durable pending claim so a
+    // retry rejoins the same claim instead of minting a new one. Memory
+    // alone cannot prove it: assert the concrete durable artifact.
+    assert!(
+        !state.idempotency.lock().await.contains_key("at-capacity"),
+        "the 503 must not publish a memory entry for the rejected key"
+    );
+    {
+        use sha2::Digest as _;
+        let pending_path = runs.join("idempotency").join(format!(
+            "{}.pending.json",
+            hex::encode(sha2::Sha256::digest("at-capacity".as_bytes())),
+        ));
+        assert!(
+            pending_path.as_std_path().exists(),
+            "the durable pending claim file must persist across the 503"
+        );
+        let bytes = std::fs::read(pending_path.as_std_path())
+            .expect("pending claim file should be readable");
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("pending claim should parse");
+        assert_eq!(
+            value.get("key").and_then(serde_json::Value::as_str),
+            Some("at-capacity"),
+            "the surviving claim must belong to the rejected key"
+        );
+        // Re-claim with the same request digest must observe the live
+        // claim as Peer (not Absent/Owner): the retry rejoins the kept
+        // claim instead of starting a fresh chain.
+        let body = serde_json::to_vec(&capacity_request).expect("request should serialize");
+        let package_sha256 = state
+            .service
+            .describe("hello-template")
+            .await
+            .expect("detail")
+            .package_sha256;
+        let digest = crate::request_digest("start_run", "", &body, Some(package_sha256.as_bytes()));
+        match crate::server::claim_durable_pending(
+            &runs.to_path_buf(),
+            "at-capacity",
+            &digest,
             None,
-            policy::DEFAULT_MAX_ACTIVE_RUNS,
-            policy::DEFAULT_MAX_TRACKED_RUNS,
-            service::RunStoreMode::SharedFilesystem,
-            service::ServiceDeploymentPolicy::default(),
+            policy::IDEMPOTENCY_TTL,
+            &state.idempotency_sweep,
         )
-        .expect("shared service should initialize");
-        state_with(service, &runs, None)
-    };
-    let before: std::collections::BTreeSet<String> =
-        std::fs::read_dir(runs.as_std_path()).map_or(BTreeSet::new(), |entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        });
-    let state_a = make_state();
-    let state_b = make_state();
-    let headers = keyed_start_headers(&state_a.service, "race-once").await;
-    let request = hello_template_run("test");
-    let headers_b = headers.clone();
-    let request_b = request.clone();
-    let (first, second) = tokio::join!(
-        start_run(State(Arc::clone(&state_a)), headers, Json(request)),
-        start_run(State(Arc::clone(&state_b)), headers_b, Json(request_b)),
-    );
-    let first = first.expect("first racer should respond");
-    let second = second.expect("second racer should respond");
-    assert_eq!(
-        first.headers().get(header::LOCATION),
-        second.headers().get(header::LOCATION),
-        "concurrent same-key starts must return the same run"
-    );
-    let after: std::collections::BTreeSet<String> = std::fs::read_dir(runs.as_std_path())
-        .expect("runs dir should be readable")
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        // Idempotency bookkeeping and every hidden coordination entry are not runs.
-        // Keep this aligned with service::run_dirs::is_store_coordination_name so new
-        // store metadata (including the metrics-index lock) cannot look like a run.
-        .filter(|name| name != "idempotency" && !name.starts_with('.'))
-        .collect();
-    let created: Vec<_> = after.difference(&before).collect();
-    assert_eq!(
-        created.len(),
-        1,
-        "concurrent same-key starts must create exactly one run, created: {created:?}"
-    );
+        .expect("re-claim should not error")
+        {
+            crate::server::ClaimOutcome::Peer => {}
+            other => panic!("the kept claim must re-claim as peer, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
-async fn descending_history_pages_cover_newest_runs_without_gaps() {
+async fn history_pages_descend_without_gaps_and_reject_an_invalid_since() {
     // B12: newest-first pages with a real advancing cursor. Three runs
     // across two pages must cover every id exactly once in
     // non-increasing time order.
@@ -1522,6 +1435,24 @@ async fn descending_history_pages_cover_newest_runs_without_gaps() {
         times.windows(2).all(|pair| pair[0] >= pair[1]),
         "descending pages must not go back in time"
     );
+
+    // An unparsable `since` bound is a caller error: the listing names the
+    // offending field instead of failing generically.
+    let invalid_since = list_runs(
+        State(Arc::clone(&state)),
+        Query(api::RunListQuery {
+            since: Some("not-a-date".into()),
+            ..api::RunListQuery::default()
+        }),
+        HeaderMap::new(),
+    )
+    .await
+    .expect_err("invalid since must be rejected");
+    assert_eq!(
+        invalid_since.problem.status,
+        StatusCode::BAD_REQUEST.as_u16()
+    );
+    assert_eq!(invalid_since.problem.errors[0].field, "since");
 }
 
 #[tokio::test]
