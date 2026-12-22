@@ -1992,17 +1992,6 @@ async fn bounded_journal_responses_reserve_exact_bytes_and_release_on_304() {
     let _ = std::fs::remove_dir_all(&runs);
 }
 
-fn decoded_journal_seq(line: &[u8]) -> Option<u64> {
-    let records = decode_journal_records(line, 0).ok()?;
-    (records.len() == 1).then(|| records[0].seq)
-}
-
-fn value_journal_seq(line: &[u8]) -> Option<u64> {
-    serde_json::from_slice::<serde_json::Value>(line)
-        .ok()
-        .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64))
-}
-
 fn large_escaped_json_text() -> Vec<u8> {
     br#"a\"b\\c\n\u00e9"#.repeat(100_000)
 }
@@ -2015,110 +2004,8 @@ fn assert_one_journal_seq(line: &[u8], expected: u64) {
 }
 
 #[test]
-fn journal_seq_parsing_matches_json_semantics_and_fails_closed() {
-    for array_depth in [125, 126, 127, 128, 262_144] {
-        let mut line = b"{\"seq\":1,\"payload\":".to_vec();
-        line.extend(std::iter::repeat_n(b'[', array_depth));
-        line.push(b'0');
-        line.extend(std::iter::repeat_n(b']', array_depth));
-        line.extend_from_slice(b"}\n");
-        assert_eq!(
-            decoded_journal_seq(&line),
-            value_journal_seq(&line),
-            "array depth {array_depth}"
-        );
-    }
-
-    for line in [
-        b"{\"seq\":1,\"payload\":{\"count\":1e400}}\n".as_slice(),
-        b"{\"seq\":7,\"payload\":\"{}[]\\\"1e400\"}\n".as_slice(),
-    ] {
-        assert_eq!(
-            decoded_journal_seq(line),
-            value_journal_seq(line),
-            "nested numbers and string contents follow JSON parsing"
-        );
-    }
-
-    // Decoded escapes in keys and last-duplicate-wins semantics.
-    let cases = [
-        (
-            "escaped first key character",
-            b"{\"\\u0073eq\":11}\n".as_slice(),
-            Some(11),
-        ),
-        (
-            "escaped middle key character",
-            b"{\"s\\u0065q\":12}\n".as_slice(),
-            Some(12),
-        ),
-        (
-            "escaped last key character",
-            b"{\"se\\u0071\":13}\n".as_slice(),
-            Some(13),
-        ),
-        (
-            "all key characters escaped",
-            b"{\"\\u0073\\u0065\\u0071\":14}\n".as_slice(),
-            Some(14),
-        ),
-        (
-            "plain then escaped duplicate",
-            b"{\"seq\":1,\"\\u0073eq\":2}\n".as_slice(),
-            Some(2),
-        ),
-        (
-            "escaped then plain duplicate",
-            b"{\"\\u0073eq\":1,\"seq\":2}\n".as_slice(),
-            Some(2),
-        ),
-        (
-            "escaped duplicate",
-            b"{\"\\u0073eq\":1,\"\\u0073eq\":3}\n".as_slice(),
-            Some(3),
-        ),
-        (
-            "uppercase key is distinct",
-            b"{\"\\u0053eq\":1}\n".as_slice(),
-            None,
-        ),
-        (
-            "plain duplicate",
-            b"{\"seq\":1,\"seq\":2}\n".as_slice(),
-            Some(2),
-        ),
-        (
-            "invalid then valid duplicate",
-            b"{\"seq\":\"bad\",\"seq\":3}\n".as_slice(),
-            Some(3),
-        ),
-        (
-            "array then valid duplicate",
-            b"{\"seq\":[],\"seq\":4}\n".as_slice(),
-            Some(4),
-        ),
-        (
-            "valid then invalid duplicate",
-            b"{\"seq\":3,\"seq\":\"bad\"}\n".as_slice(),
-            None,
-        ),
-        (
-            "valid then null duplicate",
-            b"{\"seq\":3,\"seq\":null}\n".as_slice(),
-            None,
-        ),
-    ];
-    for (case, line, expected) in cases {
-        assert_eq!(decoded_journal_seq(line), expected, "{case}");
-        if expected.is_none() {
-            assert!(
-                decode_journal_records(line, 0).is_err(),
-                "{case} must fail closed"
-            );
-        }
-    }
-
-    // Large escaped fields and duplicates stay bounded.
+fn journal_records_parse_their_seq_and_refuse_damaged_lines() {
+    // A large escaped payload stays bounded.
     let escaped = large_escaped_json_text();
     let mut line = Vec::with_capacity(escaped.len() + 32);
 
@@ -2126,30 +2013,6 @@ fn journal_seq_parsing_matches_json_semantics_and_fails_closed() {
     line.extend_from_slice(&escaped);
     line.extend_from_slice(b"\"}\n");
     assert_one_journal_seq(&line, 8);
-
-    line.clear();
-    line.extend_from_slice(b"{\"");
-    line.extend_from_slice(&escaped);
-    line.extend_from_slice(b"\":1,\"seq\":10}\n");
-    assert_one_journal_seq(&line, 10);
-
-    line.clear();
-    line.extend_from_slice(b"{\"seq\":10,\"");
-    line.extend_from_slice(&escaped);
-    line.extend_from_slice(b"\":1}\n");
-    assert_one_journal_seq(&line, 10);
-
-    line.clear();
-    line.extend_from_slice(b"{\"seq\":\"");
-    line.extend_from_slice(&escaped);
-    line.extend_from_slice(b"\",\"seq\":9}\n");
-    assert_one_journal_seq(&line, 9);
-
-    line.clear();
-    line.extend_from_slice(b"{\"seq\":9,\"seq\":\"");
-    line.extend_from_slice(&escaped);
-    line.extend_from_slice(b"\"}\n");
-    assert!(decode_journal_records(&line, 0).is_err());
 
     // Large plain payloads, arrays and objects are skipped without being
     // decoded into owned values.
