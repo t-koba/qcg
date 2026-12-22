@@ -275,17 +275,17 @@ fn write_sentinel_registry(
 }
 
 #[tokio::test]
-async fn shutdown_gate_precedes_authentication_and_covers_every_mutating_route() {
+async fn shutdown_gate_orders_before_authentication_and_rate_limiting_on_every_mutating_route() {
     // E05/Q3: draining must answer 503 before authentication (never 401,
-    // so shutdown timing does not leak credential validity) for every
-    // mutating route (start, fork, answer, confirm, cancel, delete),
-    // including idempotent replays that would otherwise report Ok without
-    // new work. Reads stay admissible. The gate runs before auth and
-    // handlers, so dummy ids still 503 without touching runs.
+    // so shutdown timing does not leak credential validity) and before the
+    // rate limiter (never 429) for every mutating route (start, fork,
+    // answer, confirm, cancel, delete), including idempotent replays that
+    // would otherwise report Ok without new work. Reads stay admissible.
+    // The gate runs before auth and handlers, so dummy ids still 503
+    // without touching runs.
     use tower::ServiceExt as _;
     let (_temp_guard, _root, generators, runs) = serve_dirs("e05-gate");
     let shutdown = CancellationToken::new();
-    shutdown.cancel();
     let service = single_run_service(&generators, &runs);
     let state = Arc::new(test_state(
         service,
@@ -296,7 +296,15 @@ async fn shutdown_gate_precedes_authentication_and_covers_every_mutating_route()
     let mut config = boot_config(&generators, &runs);
     config.api_token = Some("secret".into());
     let validated_cors = parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let app = build_router(&state, &config, &validated_cors, None).expect("router should build");
+    // The limiter is layered inside the gate, so its 429 is observable
+    // outside drain while the gate still wins during it.
+    let app = build_router(
+        &state,
+        &config,
+        &validated_cors,
+        Some(rate_limit_policy(1, 1)),
+    )
+    .expect("router should build");
     let request = |method: Method, uri: &str, body: Option<&str>, authorization: Option<&str>| {
         let mut builder = axum::http::Request::builder().method(method).uri(uri);
         if body.is_some() {
@@ -309,6 +317,27 @@ async fn shutdown_gate_precedes_authentication_and_covers_every_mutating_route()
             .body(axum::body::Body::from(body.unwrap_or_default().to_owned()))
             .expect("request should build")
     };
+    let read = || {
+        axum::http::Request::builder()
+            .uri("/api/openapi.json")
+            .body(axum::body::Body::empty())
+            .expect("request should build")
+    };
+    let response = app.clone().oneshot(read()).await.expect("first read");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let response = app.clone().oneshot(read()).await.expect("second read");
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        "the second read must exceed the one-token burst"
+    );
+    assert!(
+        response
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER),
+        "the 429 must carry Retry-After"
+    );
+    shutdown.cancel();
     // (method, uri, body) for every mutating route.
     let mutating = [
         (Method::POST, "/api/runs", Some("{}")),
@@ -354,7 +383,7 @@ async fn shutdown_gate_precedes_authentication_and_covers_every_mutating_route()
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "wrong credential during drain must still be 503, not 401"
     );
-    // Reads stay admissible: GET is never gated to 503 (it may 401 or 404,
+    // Reads are never gated to 503 (the exhausted limiter may answer 429,
     // but the gate must not convert it to 503).
     let response = app
         .oneshot(request(Method::GET, "/api/runs/x", None, None))
@@ -467,34 +496,33 @@ fn cors_origin_validation_is_strict_and_redacts_values() {
             .contains("server-cors"),
         "refusal must name the disabled feature"
     );
-    #[cfg(feature = "server-cors")]
-    assert!(parse_cors_origins(&["https://example.com:8080".to_string()]).is_ok());
     // Uppercase scheme/host parses (case-insensitive) and duplicates
     // collapse after normalization so the layer holds each origin once
     // (E04).
     #[cfg(feature = "server-cors")]
-    assert!(parse_cors_origins(&["HTTPS://EXAMPLE.COM".to_string()]).is_ok());
-    #[cfg(feature = "server-cors")]
-    assert_eq!(
-        parse_cors_origins(&[
-            "https://example.com".to_string(),
-            "https://example.com".to_string()
-        ])
-        .expect("duplicates should collapse")
-        .len(),
-        1
-    );
-    #[cfg(feature = "server-cors")]
-    assert_eq!(
-        parse_cors_origins(&[
-            "HTTPS://EXAMPLE.COM".to_string(),
-            "https://example.com".to_string(),
-            "https://example.com:8080".to_string(),
-        ])
-        .expect("case-duplicates should collapse")
-        .len(),
-        2
-    );
+    {
+        assert!(parse_cors_origins(&["https://example.com:8080".to_string()]).is_ok());
+        assert!(parse_cors_origins(&["HTTPS://EXAMPLE.COM".to_string()]).is_ok());
+        assert_eq!(
+            parse_cors_origins(&[
+                "https://example.com".to_string(),
+                "https://example.com".to_string()
+            ])
+            .expect("duplicates should collapse")
+            .len(),
+            1
+        );
+        assert_eq!(
+            parse_cors_origins(&[
+                "HTTPS://EXAMPLE.COM".to_string(),
+                "https://example.com".to_string(),
+                "https://example.com:8080".to_string(),
+            ])
+            .expect("case-duplicates should collapse")
+            .len(),
+            2
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -807,40 +835,28 @@ async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
                 .expect("run completion must be observed");
             Ok::<(), anyhow::Error>(())
         };
+        let resident = (resident_release_tx, resident_done_rx);
+        let run = (run_release_tx, run_done_rx);
+        let (first, second) = if order == "resident-first" {
+            (resident, run)
+        } else {
+            (run, resident)
+        };
         let coordinator = async {
-            if order == "resident-first" {
-                resident_release_tx
-                    .send(())
-                    .expect("resident task must be waiting for release");
-                resident_done_rx
-                    .await
-                    .expect("resident side must finish first");
-                assert!(
-                    try_single_run_service(&generators, &runs).is_err(),
-                    "H04 ({order}): the guard must still hold the run-store lock between completions"
-                );
-                run_release_tx
-                    .send(())
-                    .expect("run settlement must be waiting for release");
-                run_done_rx
-                    .await
-                    .expect("run side must finish after the guard release");
-            } else {
-                run_release_tx
-                    .send(())
-                    .expect("run settlement must be waiting for release");
-                run_done_rx.await.expect("run side must finish first");
-                assert!(
-                    try_single_run_service(&generators, &runs).is_err(),
-                    "H04 ({order}): the guard must still hold the run-store lock between completions"
-                );
-                resident_release_tx
-                    .send(())
-                    .expect("resident task must be waiting for release");
-                resident_done_rx
-                    .await
-                    .expect("resident side must finish after the guard release");
-            }
+            first
+                .0
+                .send(())
+                .expect("the first side must be waiting for release");
+            first.1.await.expect("the first side must finish");
+            assert!(
+                try_single_run_service(&generators, &runs).is_err(),
+                "H04 ({order}): the guard must still hold the run-store lock between completions"
+            );
+            second
+                .0
+                .send(())
+                .expect("the second side must be waiting for release");
+            second.1.await.expect("the second side must finish");
         };
         let (result, ()) = tokio::join!(
             settle_shutdown_with_deadline(
@@ -955,22 +971,12 @@ async fn policy_env_knobs_are_resolved_strictly() {
     for (index, name) in policy::ContainerTimeouts::ENV_NAMES.iter().enumerate() {
         set_env(name, (index + 1).to_string());
     }
-    let frozen = resolve_server_policy(&config).unwrap();
     assert_eq!(
-        frozen.container_timeouts,
+        resolve_server_policy(&config).unwrap().container_timeouts,
         policy::ContainerTimeouts::from_seconds([1, 2, 3, 4, 5]).unwrap()
     );
     for name in policy::ContainerTimeouts::ENV_NAMES {
-        for value in ["bad", "0", "3601", "18446744073709551616"] {
-            set_env(name, value);
-            let error = resolve_server_policy(&config).unwrap_err();
-            assert!(error.contains(name), "{error}");
-            assert_eq!(
-                frozen.container_timeouts,
-                policy::ContainerTimeouts::from_seconds([1, 2, 3, 4, 5]).unwrap()
-            );
-        }
-        unset_env(name);
+        assert_env_values_refused(&config, name, &["bad", "0", "3601", "18446744073709551616"]);
     }
     assert!(!root.exists(), "resolution must precede filesystem work");
     unset_env("RATE_LIMIT_RPS");
@@ -1086,9 +1092,7 @@ async fn policy_env_knobs_are_resolved_strictly() {
             "99999999999999999999",
         ],
     );
-    set_env("RATE_LIMIT_OVERFLOW", "evict");
-    let error = resolve_server_policy(&config).expect_err("unknown overflow must refuse boot");
-    assert!(error.contains("RATE_LIMIT_OVERFLOW"), "{error}");
+    assert_env_values_refused(&config, "RATE_LIMIT_OVERFLOW", &["evict"]);
     // A nondefault budget with explicit reject resolves.
     set_env("RATE_LIMIT_MAX_IDENTITIES", "2");
     set_env("RATE_LIMIT_OVERFLOW", "reject");
@@ -1241,13 +1245,40 @@ async fn policy_env_knobs_are_resolved_strictly() {
             .as_deref(),
         Some("https://qcg.example.com:8443")
     );
-    set_env("OAUTH_PUBLIC_ORIGIN", "http://qcg.example.com");
-    assert!(
-        resolve_server_policy(&config)
-            .unwrap_err()
-            .contains("OAUTH_PUBLIC_ORIGIN")
+    assert_env_values_refused(&config, "OAUTH_PUBLIC_ORIGIN", &["http://qcg.example.com"]);
+
+    // A non-Unicode origin is refused without rendering the raw bytes or
+    // `VarError`'s Display; unset keeps the loopback default.
+    assert_eq!(
+        resolve_oauth_public_origin().expect("unset must keep the loopback default"),
+        None
     );
-    unset_env("OAUTH_PUBLIC_ORIGIN");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        set_env(
+            "OAUTH_PUBLIC_ORIGIN",
+            std::ffi::OsString::from_vec(vec![0xff]),
+        );
+        let error = resolve_oauth_public_origin().expect_err("non-Unicode origin must refuse boot");
+        assert!(error.contains("OAUTH_PUBLIC_ORIGIN"), "{error}");
+        assert!(error.contains("Unicode"), "{error}");
+        assert!(
+            !error.contains("environment variable"),
+            "raw VarError Display must not reach startup errors: {error}"
+        );
+        let display =
+            std::env::VarError::NotUnicode(std::ffi::OsString::from_vec(vec![0xff])).to_string();
+        assert!(
+            !error.contains(&display),
+            "raw VarError Display must not reach startup errors: {error}"
+        );
+        unset_env("OAUTH_PUBLIC_ORIGIN");
+        assert_eq!(
+            resolve_oauth_public_origin().expect("cleanup must restore the loopback default"),
+            None
+        );
+    }
     assert_env_values_refused(
         &config,
         "SHUTDOWN_TASK_GRACE_SECS",
@@ -1265,12 +1296,7 @@ async fn policy_env_knobs_are_resolved_strictly() {
         resolve_server_policy(&config).unwrap().read_cache_max_bytes,
         policy::DEFAULT_READ_CACHE_BYTES
     );
-    set_env("READ_CACHE_MAX_BYTES", "0");
-    assert!(
-        resolve_server_policy(&config)
-            .unwrap_err()
-            .contains("READ_CACHE_MAX_BYTES")
-    );
+    assert_env_values_refused(&config, "READ_CACHE_MAX_BYTES", &["0"]);
     set_env("READ_CACHE_MAX_BYTES", "268435456");
     assert_eq!(
         resolve_server_policy(&config).unwrap().read_cache_max_bytes,
@@ -1279,14 +1305,8 @@ async fn policy_env_knobs_are_resolved_strictly() {
     unset_env("READ_CACHE_MAX_BYTES");
 
     // Out-of-range values refuse boot with the variable named.
-    set_env("LIVE_EVENT_CHANNEL_CAPACITY", "1");
-    let error = resolve_server_policy(&config).expect_err("below-minimum capacity must refuse");
-    assert!(error.contains("LIVE_EVENT_CHANNEL_CAPACITY"), "{error}");
-    unset_env("LIVE_EVENT_CHANNEL_CAPACITY");
-    set_env("JOURNAL_POLL_INTERVAL_MS", "5001");
-    let error = resolve_server_policy(&config).expect_err("above-maximum cadence must refuse");
-    assert!(error.contains("JOURNAL_POLL_INTERVAL_MS"), "{error}");
-    unset_env("JOURNAL_POLL_INTERVAL_MS");
+    assert_env_values_refused(&config, "LIVE_EVENT_CHANNEL_CAPACITY", &["1"]);
+    assert_env_values_refused(&config, "JOURNAL_POLL_INTERVAL_MS", &["5001"]);
 
     // A settle deadline shorter than the drain refuses boot.
     set_env("SHUTDOWN_DRAIN_SECS", "60");
@@ -1359,6 +1379,10 @@ fn oauth_public_origin_is_strict_and_never_echoes_values() {
             !error.contains(secret),
             "{secret}: startup error must not echo the raw origin: {error}"
         );
+        assert!(
+            !error.contains("environment variable"),
+            "{secret}: raw VarError Display must not reach startup errors: {error}"
+        );
     }
     for marker in [
         "pw-secret-123",
@@ -1372,56 +1396,6 @@ fn oauth_public_origin_is_strict_and_never_echoes_values() {
         assert!(
             !error.contains(marker),
             "path marker must not leak into the error: {error}"
-        );
-    }
-    // Parse errors never embed `VarError`'s `Display` text either.
-    for secret in [
-        "https://user:pw-secret-123@qcg.example.com",
-        "https://qcg.example.com?token=secret-token-123",
-    ] {
-        let error = parse_oauth_public_origin(secret).unwrap_err();
-        assert!(!error.contains("environment variable"), "{secret}: {error}");
-    }
-}
-
-#[tokio::test]
-async fn oauth_public_origin_non_unicode_refuses_without_env_display() {
-    let Some(_env_guard) = isolated_env(
-        "server::serve::tests::oauth_public_origin_non_unicode_refuses_without_env_display",
-    )
-    .await
-    else {
-        return;
-    };
-    unset_env("OAUTH_PUBLIC_ORIGIN");
-    assert_eq!(
-        resolve_oauth_public_origin().expect("unset must keep the loopback default"),
-        None
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        set_env(
-            "OAUTH_PUBLIC_ORIGIN",
-            std::ffi::OsString::from_vec(vec![0xff]),
-        );
-        let error = resolve_oauth_public_origin().expect_err("non-Unicode origin must refuse boot");
-        assert!(error.contains("OAUTH_PUBLIC_ORIGIN"), "{error}");
-        assert!(error.contains("Unicode"), "{error}");
-        assert!(
-            !error.contains("environment variable"),
-            "raw VarError Display must not reach startup errors: {error}"
-        );
-        let display =
-            std::env::VarError::NotUnicode(std::ffi::OsString::from_vec(vec![0xff])).to_string();
-        assert!(
-            !error.contains(&display),
-            "raw VarError Display must not reach startup errors: {error}"
-        );
-        unset_env("OAUTH_PUBLIC_ORIGIN");
-        assert_eq!(
-            resolve_oauth_public_origin().expect("cleanup must restore the loopback default"),
-            None
         );
     }
 }
@@ -1461,61 +1435,6 @@ fn oauth_state_uses_public_origin_without_dropping_the_loopback_fallback() {
     let (origin, allowed, _) = oauth_state_for_listener(remote, Some(public));
     assert_eq!(origin.as_deref(), Some(public));
     assert_eq!(allowed, BTreeSet::from([public.to_string()]));
-}
-
-#[tokio::test]
-async fn rate_limit_answers_429_only_inside_the_shutdown_gate() {
-    // The limiter is layered inside the shutdown gate: outside drain the
-    // second request over the burst is answered with 429 and an integer
-    // Retry-After, while a draining server still answers 503 before the
-    // limiter can answer 429 (E05).
-    use tower::ServiceExt as _;
-    let (_temp_guard, _root, generators, runs) = serve_dirs("rate-limit");
-    let shutdown = CancellationToken::new();
-    let service = single_run_service(&generators, &runs);
-    let state = Arc::new(test_state(service, runs.clone(), None, shutdown.clone()));
-    let config = boot_config(&generators, &runs);
-    let validated_cors = parse_cors_origins(&config.cors_origins).expect("test CORS should parse");
-    let policy = rate_limit_policy(1, 1);
-    let app =
-        build_router(&state, &config, &validated_cors, Some(policy)).expect("router should build");
-    let read = || {
-        axum::http::Request::builder()
-            .uri("/api/openapi.json")
-            .body(axum::body::Body::empty())
-            .expect("request should build")
-    };
-    let response = app.clone().oneshot(read()).await.expect("first read");
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let response = app.clone().oneshot(read()).await.expect("second read");
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::TOO_MANY_REQUESTS,
-        "the second read must exceed the one-token burst"
-    );
-    assert!(
-        response
-            .headers()
-            .contains_key(axum::http::header::RETRY_AFTER),
-        "the 429 must carry Retry-After"
-    );
-    shutdown.cancel();
-    let response = app
-        .oneshot(
-            axum::http::Request::builder()
-                .method(Method::POST)
-                .uri("/api/runs")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from("{}"))
-                .expect("request should build"),
-        )
-        .await
-        .expect("draining request should respond");
-    assert_eq!(
-        response.status(),
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        "draining must answer 503 before the limiter can answer 429"
-    );
 }
 
 #[tokio::test]
