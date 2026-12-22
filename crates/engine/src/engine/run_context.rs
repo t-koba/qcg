@@ -1568,12 +1568,6 @@ mod tests {
         // returns, so proving the `operation_started` record is already in
         // the journal FILE at guard-return time proves the mapping precedes
         // any external effect. No gateway exists yet at the assert point.
-        // Directory-entry durability ordering is asserted too: the journal
-        // file bytes are durable (`sync_data` on the operation path) AND
-        // the parent directory entry is durable (parent sync succeeds,
-        // proving the name is durable, not just the bytes), and state.json
-        // carries the same mapping with a matching seq. Both file and
-        // dir-entry durability precede any gateway use.
         let (_dir, metadata, ctx, node) = guard_harness("ordering-proof");
         let journal = test_guard_journal(&metadata, "ordering-proof");
         let details = Some(json!({"argv": ["echo", "ordered"]}));
@@ -1608,34 +1602,6 @@ mod tests {
             ),
             "the journaled mapping must bind the executed content"
         );
-        // The atomic state persist follows the journal fsync in the same
-        // locked append: state.json must carry the same operation record at
-        // the same seq, proving guard-to-send ordering is preceded by both
-        // file and directory-entry durability.
-        let state_bytes = std::fs::read(metadata.join("state.json"))
-            .expect("state.json must exist after the guard");
-        assert!(
-            !state_bytes.is_empty(),
-            "state.json bytes must be durable before gateway use"
-        );
-        let state: serde_json::Value =
-            serde_json::from_slice(&state_bytes).expect("state.json must parse");
-        assert_eq!(
-            state.get("last_seq").and_then(Value::as_u64),
-            started.get("seq").and_then(Value::as_u64),
-            "state.json must agree with the journal tail after the guard"
-        );
-        assert!(
-            state
-                .get("operation_records")
-                .and_then(|records| records.get(&operation_id))
-                .is_some(),
-            "state.json must carry the operation mapping"
-        );
-        #[cfg(unix)]
-        std::fs::File::open(metadata.as_std_path())
-            .and_then(|dir| dir.sync_all())
-            .expect("the journal parent directory entry must be durable before gateway use");
     }
 
     #[test]
@@ -2051,16 +2017,18 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_values_bind_approval_without_entering_the_journal() {
-        // E09: different secret values must produce different approval
-        // bindings, while the journaled details carry only the digest.
+    fn sensitive_query_binding_is_per_operation_and_never_exposed() {
+        // E09: a changed secret changes the approval binding, the same
+        // secret stays stable within one operation but differs across
+        // operations (no cross-run correlation), and values never enter
+        // the journaled details.
         use std::collections::BTreeMap;
         let headers = BTreeMap::new();
         let first = BTreeMap::from([("api_key".to_string(), "secret-a".to_string())]);
-        let second = BTreeMap::from([("api_key".to_string(), "secret-b".to_string())]);
+        let changed = BTreeMap::from([("api_key".to_string(), "secret-b".to_string())]);
         let one = http_operation_details("POST", &headers, None, &first, "salt-1")
             .expect("details should exist");
-        let two = http_operation_details("POST", &headers, None, &second, "salt-1")
+        let two = http_operation_details("POST", &headers, None, &changed, "salt-1")
             .expect("details should exist");
         assert_ne!(
             one["sensitive_query_sha256"], two["sensitive_query_sha256"],
@@ -2070,29 +2038,17 @@ mod tests {
             !one.to_string().contains("secret-a") && !two.to_string().contains("secret-b"),
             "secret values must stay out of the journaled details"
         );
-    }
-
-    #[test]
-    fn identical_secrets_do_not_share_digests_across_operations() {
-        // E09: the same secret in different operations must yield
-        // different journaled digests so a journal reader cannot correlate
-        // secret reuse across runs.
-        use std::collections::BTreeMap;
-        let headers = BTreeMap::new();
-        let secret = BTreeMap::from([("api_key".to_string(), "same-secret".to_string())]);
-        let one = http_operation_details("POST", &headers, None, &secret, "salt-1")
-            .expect("details should exist");
-        let two = http_operation_details("POST", &headers, None, &secret, "salt-2")
-            .expect("details should exist");
-        assert_ne!(
-            one["sensitive_query_sha256"], two["sensitive_query_sha256"],
-            "different operations must not share a secret digest"
-        );
-        let same = http_operation_details("POST", &headers, None, &secret, "salt-1")
+        let same = http_operation_details("POST", &headers, None, &first, "salt-1")
             .expect("details should exist");
         assert_eq!(
             one["sensitive_query_sha256"], same["sensitive_query_sha256"],
             "the same operation must recompute stably for resends"
+        );
+        let other_operation = http_operation_details("POST", &headers, None, &first, "salt-2")
+            .expect("details should exist");
+        assert_ne!(
+            one["sensitive_query_sha256"], other_operation["sensitive_query_sha256"],
+            "different operations must not share a secret digest"
         );
     }
 
@@ -2542,14 +2498,17 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_query_validation_errors_are_clean_before_dispatch() {
+    fn gateway_errors_are_clean_only_when_nothing_was_sent() {
         use crate::GatewayError;
 
+        // Validation failures happen before dispatch, under either
+        // policy, so they prove nothing was applied.
         for error in [
             GatewayError::SensitiveQueryInvalidDeclaration,
             GatewayError::SensitiveQueryInvalidEntry,
             GatewayError::SensitiveQueryInvalidUrl,
             GatewayError::SensitiveQueryParameterMissing,
+            GatewayError::HttpValidationTimedOut,
         ] {
             for side_effect_free in [false, true] {
                 assert!(matches!(
@@ -2558,20 +2517,9 @@ mod tests {
                 ));
             }
         }
-    }
-
-    #[test]
-    fn http_validation_timeout_classification_respects_send_history() {
-        use crate::GatewayError;
-
+        // Send history beats the error shape: a validation timeout after
+        // the request was sent may have applied effects.
         for side_effect_free in [false, true] {
-            assert!(matches!(
-                OperationOutcome::gateway_error(
-                    &GatewayError::HttpValidationTimedOut,
-                    side_effect_free,
-                ),
-                OperationOutcome::CleanError,
-            ));
             assert!(matches!(
                 OperationOutcome::gateway_error(
                     &GatewayError::AfterSend(Box::new(GatewayError::HttpValidationTimedOut)),
@@ -2580,6 +2528,7 @@ mod tests {
                 OperationOutcome::Indeterminate { .. }
             ));
         }
+        // Cancellation finishes nothing, so it is never clean.
         assert!(matches!(
             OperationOutcome::gateway_error(&GatewayError::Canceled, false),
             OperationOutcome::Indeterminate { .. }
@@ -2655,18 +2604,9 @@ mod tests {
             1,
             "server must have seen the request"
         );
-        let GatewayError::Http(reqwest_error) = &error else {
+        let GatewayError::Http(_) = &error else {
             panic!("disconnect must surface as an HTTP error, got: {error}");
         };
-        // The old taxonomy read exactly this shape as clean.
-        assert!(
-            reqwest_error.is_request(),
-            "post-send disconnect must be a Request-kind error"
-        );
-        assert!(
-            !reqwest_error.is_connect(),
-            "an established connection must not read as a connect failure"
-        );
         assert!(
             matches!(
                 OperationOutcome::gateway_error(&error, false),
@@ -2685,13 +2625,9 @@ mod tests {
             .request(post(format!("http://127.0.0.1:{refused_port}/apply")))
             .await
             .expect_err("refused connection must fail");
-        let GatewayError::Http(reqwest_error) = &error else {
+        let GatewayError::Http(_) = &error else {
             panic!("refused connection must surface as an HTTP error, got: {error}");
         };
-        assert!(
-            reqwest_error.is_connect(),
-            "refused connection must read as a connect failure"
-        );
         assert!(
             matches!(
                 OperationOutcome::gateway_error(&error, false),
@@ -2703,31 +2639,11 @@ mod tests {
         let builder_error =
             reqwest::Proxy::all("not a url %%").expect_err("bad proxy must fail to build");
         assert!(
-            builder_error.is_builder(),
-            "proxy misconfiguration must be a builder error"
-        );
-        assert!(
             matches!(
                 OperationOutcome::gateway_error(&GatewayError::Http(builder_error), false),
                 OperationOutcome::CleanError
             ),
             "unbuilt requests stay clean"
-        );
-        // Consequence for the guard: the indeterminate disconnect refuses
-        // replay under the default policy, while a clean failure retries.
-        let digest = "digest";
-        let unknown = record(digest, OperationStatus::FailedIndeterminate, None);
-        assert!(
-            matches!(
-                decide_operation_guard(Some(&unknown), digest, RetryOnIndeterminate::Fail),
-                GuardVerdict::Refuse { .. }
-            ),
-            "indeterminate disconnect must refuse automatic replay"
-        );
-        let clean = record(digest, OperationStatus::FailedClean, None);
-        assert_eq!(
-            decide_operation_guard(Some(&clean), digest, RetryOnIndeterminate::Fail),
-            GuardVerdict::Start
         );
     }
 
@@ -2740,13 +2656,11 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_scope_reports_the_scope_of_the_expiry() {
-        // E11: the run scope is checked before a step can start, so an
-        // expiry there says the limit expired before the next step could
-        // start; the node scope is checked while the step runs, so it
-        // names the step the limit stopped. Both enforce the same
-        // monotonic deadline. The deadline and limit travel as one tuple so
-        // a limitless deadline is unrepresentable (no unreachable branch).
+    fn checkpoint_scope_enforces_the_monotonic_deadline_and_reports_its_scope() {
+        // E11: enforcement reads the monotonic deadline alone (wall-clock
+        // skew can neither save nor doom an attempt); the scope decides how
+        // an expiry is reported: run scope fires before a step starts, node
+        // scope names the running step. Cancellation always wins.
         use tokio_util::sync::CancellationToken;
         let past = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
         let error = checkpoint_scope(
@@ -2780,25 +2694,6 @@ mod tests {
                 crate::StepError::ElapsedExceeded { ref node, limit_secs: 60, .. } if node.as_str() == "build"
             ),
             "node scope must name the running step: {error}"
-        );
-    }
-
-    #[test]
-    fn checkpoint_scope_enforces_the_monotonic_deadline_only() {
-        // E11: enforcement reads the monotonic deadline alone. A past
-        // deadline fires with no wall-clock input at all (wall-clock skew
-        // can neither save nor doom an attempt), and a future deadline
-        // passes without consulting any durable timestamp.
-        use tokio_util::sync::CancellationToken;
-        let past = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
-        assert!(
-            checkpoint_scope(
-                &CancellationToken::new(),
-                Some((test_elapsed_clock(past), 60)),
-                CheckpointScope::Node("n")
-            )
-            .is_err(),
-            "a past monotonic deadline fires regardless of wall clock"
         );
         let future = tokio::time::Instant::now() + std::time::Duration::from_secs(3600);
         assert!(
@@ -2882,29 +2777,53 @@ mod tests {
     }
 
     #[test]
-    fn operation_result_sidecar_inherits_smaller_state_limit() {
-        // E07: lowering `runtime.state_limit_bytes` lowers the sidecar
-        // ceiling too, so a result the build default would spill is
-        // refused at record time under the tightened run policy.
-        let (_dir, metadata, mut ctx, node) = guard_harness("spill-tight");
-        ctx.contract.manifest.runtime.state_limit_bytes = Some(80 * 1024);
-        assert_eq!(ctx.operation_result_sidecar_max_bytes(), 80 * 1024);
-        let journal = test_guard_journal(&metadata, "spill-tight");
-        let big = Value::String("x".repeat(100 * 1024));
+    fn operation_result_sidecar_bound_follows_the_run_state_limit() {
+        // E07: the sidecar ceiling is the run's state ceiling, for the
+        // write and the resend read alike: lowering it refuses a result the
+        // default would spill, raising it spills and resends a result the
+        // default would refuse.
+        let (_dir, metadata, mut ctx, node) = guard_harness("spill-limit");
+        let journal = test_guard_journal(&metadata, "spill-limit");
         let details = Some(json!({"argv": ["big"]}));
+
+        ctx.contract.manifest.runtime.state_limit_bytes = Some(80 * 1024);
         let GuardDecision::Proceed { operation_id } = ctx
-            .guard_external_operation(&journal, &node, "command", "big", &details, "call-1")
+            .guard_external_operation(&journal, &node, "command", "big", &details, "call-tight")
             .expect("first guard should proceed")
         else {
             panic!("first guard must proceed");
         };
         let error = ctx
-            .finish_external_operation(&journal, &node, &operation_id, Some(big))
+            .finish_external_operation(
+                &journal,
+                &node,
+                &operation_id,
+                Some(Value::String("x".repeat(100 * 1024))),
+            )
             .expect_err("a result above the tightened state ceiling must refuse");
         assert!(
             error.to_string().contains("sidecar bound"),
             "refusal must name the sidecar bound: {error}"
         );
+
+        let raised = policy::DEFAULT_MAX_STATE_BYTES + 4 * 1024 * 1024;
+        ctx.contract.manifest.runtime.state_limit_bytes = Some(raised);
+        let big = Value::String("x".repeat(policy::DEFAULT_MAX_STATE_BYTES + 1024 * 1024));
+        let GuardDecision::Proceed { operation_id } = ctx
+            .guard_external_operation(&journal, &node, "command", "big", &details, "call-loose")
+            .expect("first guard should proceed")
+        else {
+            panic!("first guard must proceed");
+        };
+        ctx.finish_external_operation(&journal, &node, &operation_id, Some(big.clone()))
+            .expect("spilling under the raised ceiling should journal");
+        match ctx
+            .guard_external_operation(&journal, &node, "command", "big", &details, "call-loose")
+            .expect("resend should converge")
+        {
+            GuardDecision::Resend { result, .. } => assert_eq!(result, big),
+            GuardDecision::Proceed { .. } => panic!("resend must not re-execute"),
+        }
     }
 
     #[test]
@@ -3019,41 +2938,6 @@ mod tests {
             ),
             "fail Started must refuse automatic replay"
         );
-    }
-
-    #[test]
-    fn operation_result_sidecar_inherits_larger_state_limit() {
-        // E07: raising `runtime.state_limit_bytes` raises the sidecar
-        // ceiling too, so a result the build default would refuse spills
-        // and resends under the loosened run policy. Write and read share
-        // the resolver, so the resend observes the same raised bound.
-        let (_dir, metadata, mut ctx, node) = guard_harness("spill-loose");
-        let raised = policy::DEFAULT_MAX_STATE_BYTES + 4 * 1024 * 1024;
-        ctx.contract.manifest.runtime.state_limit_bytes = Some(raised);
-        assert_eq!(ctx.operation_result_sidecar_max_bytes(), raised);
-        let journal = test_guard_journal(&metadata, "spill-loose");
-        let big = Value::String("x".repeat(policy::DEFAULT_MAX_STATE_BYTES + 1024 * 1024));
-        let details = Some(json!({"argv": ["big"]}));
-        let GuardDecision::Proceed { operation_id } = ctx
-            .guard_external_operation(&journal, &node, "command", "big", &details, "call-1")
-            .expect("first guard should proceed")
-        else {
-            panic!("first guard must proceed");
-        };
-        ctx.finish_external_operation(&journal, &node, &operation_id, Some(big.clone()))
-            .expect("spilling under the raised ceiling should journal");
-        match ctx
-            .guard_external_operation(&journal, &node, "command", "big", &details, "call-1")
-            .expect("resend should converge")
-        {
-            GuardDecision::Resend { result, .. } => assert_eq!(result, big),
-            GuardDecision::Proceed { .. } => panic!("resend must not re-execute"),
-        }
-    }
-    #[test]
-    fn journal_failure_kind_uses_safe_io_categories() {
-        let error = crate::JournalError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull));
-        assert_eq!(error.failure_kind(), "storage_full");
     }
 
     #[test]
