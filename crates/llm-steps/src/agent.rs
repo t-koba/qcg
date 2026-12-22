@@ -311,55 +311,17 @@ impl StepExecutor for LlmAgentStep {
         // them exactly once below. Partial prepare failures clean up their
         // own already-acquired sessions before returning.
         let outcome: Result<StepOutcome, StepError> = async {
-        if !mcp_tools.authorization_required.is_empty() {
-            let (action, source) = params
-                .on_authorization_required
-                .map_or((McpAuthorizationAction::Fail, "agent_default"), |action| {
-                    (action, "node_parameter")
-                });
-            for server in &mcp_tools.authorization_required {
-                ctx.journal
-                    .event(
-                        "mcp_authorization_required",
-                        json!({"node": node.id, "server": server, "phase": "discovery", "action": action, "source": source}),
-                    )
-                    .step_err(&node.id)?;
-            }
-            match action {
-                McpAuthorizationAction::Fail => {
-                    return Err(StepError::McpAuthorizationRequired {
-                        node: node.id.clone(),
-                        server: mcp_tools.authorization_required[0].clone(),
-                    });
-                }
-                McpAuthorizationAction::Wait => {
-                    let servers = mcp_tools.authorization_required.join(", ");
-                    return Ok(StepOutcome::NeedsUser {
-                        question: engine::mcp_authorization_form_spec(format!(
-                            "MCP servers `{servers}`"
-                        )),
-                        files: Vec::new(),
-                    });
-                }
-                McpAuthorizationAction::Degrade => {
-                    if checkpoint_has_pending_mcp_call(
-                        checkpoint.as_ref(),
-                        &params.tools,
-                        &mcp_tools.authorization_required,
-                    ) {
-                        return Err(StepError::Refused {
-                            node: node.id.clone(),
-                            message: "authorization is required for a pending MCP call; refusing to degrade it".into(),
-                        });
-                    }
-                    let unavailable = mcp_tools
-                        .authorization_required
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<BTreeSet<_>>();
-                    params.tools.retain(|tool| !matches!(tool, ToolDecl::Mcp { server, .. } if unavailable.contains(server.as_str())));
-                }
-            }
+        if let Some(outcome) = authorize_mcp_tools(
+            ctx,
+            node,
+            &mut params.tools,
+            params.on_authorization_required,
+            &mcp_tools,
+            checkpoint.as_ref(),
+        )
+        .await?
+        {
+            return Ok(outcome);
         }
         let tool_specs = AgentToolSpecs::new(ctx, &params.tools)?;
         let tool_event_limit = ctx
@@ -1369,6 +1331,68 @@ impl StepExecutor for LlmAgentStep {
             (Ok(_), Some(error)) | (Err(error), _) => Err(error),
         }
     }
+}
+
+/// Applies the node's authorization action to MCP servers that need
+/// authorization before any turn runs. `Ok(Some(outcome))` ends the node
+/// with that outcome; `Ok(None)` continues, with unauthorized tools
+/// removed from `tools` when the action is to degrade.
+async fn authorize_mcp_tools(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    tools: &mut Vec<ToolDecl>,
+    requested: Option<McpAuthorizationAction>,
+    mcp_tools: &McpAgentTools,
+    checkpoint: Option<&AgentCheckpoint>,
+) -> Result<Option<StepOutcome>, StepError> {
+    if mcp_tools.authorization_required.is_empty() {
+        return Ok(None);
+    }
+    let (action, source) = requested
+        .map_or((McpAuthorizationAction::Fail, "agent_default"), |action| {
+            (action, "node_parameter")
+        });
+    for server in &mcp_tools.authorization_required {
+        ctx.journal
+            .event(
+                "mcp_authorization_required",
+                json!({"node": node.id, "server": server, "phase": "discovery", "action": action, "source": source}),
+            )
+            .step_err(&node.id)?;
+    }
+    match action {
+        McpAuthorizationAction::Fail => {
+            return Err(StepError::McpAuthorizationRequired {
+                node: node.id.clone(),
+                server: mcp_tools.authorization_required[0].clone(),
+            });
+        }
+        McpAuthorizationAction::Wait => {
+            let servers = mcp_tools.authorization_required.join(", ");
+            return Ok(Some(StepOutcome::NeedsUser {
+                question: engine::mcp_authorization_form_spec(format!("MCP servers `{servers}`")),
+                files: Vec::new(),
+            }));
+        }
+        McpAuthorizationAction::Degrade => {
+            if checkpoint_has_pending_mcp_call(checkpoint, tools, &mcp_tools.authorization_required)
+            {
+                return Err(StepError::Refused {
+                    node: node.id.clone(),
+                    message:
+                        "authorization is required for a pending MCP call; refusing to degrade it"
+                            .into(),
+                });
+            }
+            let unavailable = mcp_tools
+                .authorization_required
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            tools.retain(|tool| !matches!(tool, ToolDecl::Mcp { server, .. } if unavailable.contains(server.as_str())));
+        }
+    }
+    Ok(None)
 }
 
 /// Pending-call fields of an agent checkpoint: everything that identifies
