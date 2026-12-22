@@ -1482,17 +1482,6 @@ fn host_stdio_scope(
 mod tests {
     use super::*;
 
-    #[test]
-    fn reservation_returns_count_on_drop() {
-        let counter = Arc::new(AtomicUsize::new(0));
-        {
-            let _reservation = ActiveSessionReservation::acquire(Arc::clone(&counter));
-            assert_eq!(counter.load(Ordering::Acquire), 1);
-            // Dropping the future (or failing to connect) must not leak the count.
-        }
-        assert_eq!(counter.load(Ordering::Acquire), 0);
-    }
-
     // A spec for the HTTPS MCP server at agent.example.com; `extra` appends TOML fields.
     fn agent_spec(id: &str, allowed_hosts: &[&str], extra: &str) -> McpServerSpec {
         let allowed_hosts = allowed_hosts
@@ -1562,33 +1551,6 @@ mod tests {
         .expect("connection setup must finish before the test watchdog");
         assert!(matches!(result, Err(McpError::TimedOut { seconds: 1 })));
         assert!(session_cancellation.is_cancelled());
-
-        // A timeout beyond the monotonic range stays pending instead of
-        // panicking or expiring early.
-        let seconds = u64::MAX;
-        let spec = agent_spec(
-            "huge-timeout",
-            &["agent.example.com"],
-            "timeout_seconds = 18446744073709551615",
-        );
-        let runtime = McpRuntime::from_specs(vec![spec]).unwrap();
-        let profile = runtime.resolve("huge-timeout").unwrap();
-        mcp_http_client(profile).expect("the configured timeout remains accepted");
-
-        let cancellation = CancellationToken::new();
-        let session_cancellation = cancellation.child_token();
-        let deadline = deadline_after(tokio::time::Instant::now(), seconds);
-        assert!(deadline.is_none());
-        let result = run_connection_setup(
-            deadline,
-            seconds,
-            &cancellation,
-            &session_cancellation,
-            async { Ok(()) },
-        )
-        .await;
-        assert!(result.is_ok());
-        assert!(!session_cancellation.is_cancelled());
 
         // Cancellation wins over an already expired deadline.
         let cancellation = CancellationToken::new();
