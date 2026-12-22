@@ -625,35 +625,17 @@ impl StepExecutor for LlmAgentStep {
                         continue;
                     }
                 };
-                // E07a/E08-1 (+ E09 salted): every call (including checkpoint
-                // re-issues and safe reads) registers its salted canonical
-                // identity hash (run-id salt, cross-run unlinkable). The same
-                // call id with the same canonical hash resumes idempotently;
-                // the same call id with different args fails closed so a
-                // model replay cannot complete a new question with an old
-                // answer and a changed safe-read cannot silently resend.
-                // Canonicalization makes redacted re-issues match their live
-                // originals when content matches (E07d, single redacted form).
-                if let Err(error) = agent_call_identity_hash_for_tool(
-                    &node.id,
-                    &ctx.run.run_id,
+                // E07a/E08-1 (+ E09 salted): every call registers its salted
+                // canonical identity hash; a replayed call id with different
+                // args fails closed.
+                register_used_call(
+                    ctx,
+                    node,
                     &params.tools,
-                    &call.name,
-                    &call.args,
-                )
-                .and_then(|hash| check_used_call_id(&node.id, &mut state.used_calls, &call.id, &hash))
-                {
-                    record_tool_call_failure(
-                        ctx,
-                        node,
-                        &call,
-                        None,
-                        ToolCallPhase::InputValidation,
-                        tool_started,
-                        tool_call_error(ToolCallErrorCode::InvalidArguments, &error),
-                    )?;
-                    return Err(error);
-                }
+                    &mut state.used_calls,
+                    &call,
+                    tool_started,
+                )?;
                 let resumed = resumed_this_turn || resumed_mcp_this_turn;
                 let offered_revision = if resumed_this_turn {
                     checkpoint.as_ref().and_then(|stored| stored.pending_mcp_offer.as_ref())
@@ -1573,6 +1555,40 @@ fn recover_tool_call(
         return Err(error);
     };
     messages.push(message);
+    Ok(())
+}
+
+/// E07a/E08-1 (+ E09 salted): every call (including checkpoint re-issues and
+/// safe reads) registers its salted canonical identity hash (run-id salt,
+/// cross-run unlinkable). The same call id with the same canonical hash
+/// resumes idempotently; the same call id with different args fails closed so
+/// a model replay cannot complete a new question with an old answer and a
+/// changed safe-read cannot silently resend. Canonicalization makes redacted
+/// re-issues match their live originals when content matches (E07d, single
+/// redacted form).
+fn register_used_call(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    tools: &[ToolDecl],
+    used_calls: &mut BTreeMap<String, String>,
+    call: &ChatToolCall,
+    tool_started: Instant,
+) -> Result<(), StepError> {
+    if let Err(error) =
+        agent_call_identity_hash_for_tool(&node.id, &ctx.run.run_id, tools, &call.name, &call.args)
+            .and_then(|hash| check_used_call_id(&node.id, used_calls, &call.id, &hash))
+    {
+        record_tool_call_failure(
+            ctx,
+            node,
+            call,
+            None,
+            ToolCallPhase::InputValidation,
+            tool_started,
+            tool_call_error(ToolCallErrorCode::InvalidArguments, &error),
+        )?;
+        return Err(error);
+    }
     Ok(())
 }
 
