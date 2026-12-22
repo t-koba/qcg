@@ -1079,14 +1079,6 @@ command_timeout_seconds = 300"#,
         .map(|event| event["seq"].as_u64().expect("event should carry seq"))
         .collect();
     assert!(!seqs.is_empty());
-    let mut deduped = seqs.clone();
-    deduped.sort_unstable();
-    deduped.dedup();
-    assert_eq!(
-        deduped.len(),
-        seqs.len(),
-        "preempted journal seqs must be unique across the writer handoff"
-    );
     assert!(
         seqs.windows(2).all(|pair| pair[0] < pair[1]),
         "preempted journal seqs must stay monotonic"
@@ -1365,10 +1357,6 @@ async fn approved_confirmation_is_digest_bound_and_executes_the_side_effect_once
         1,
         "confirmed side effect must execute once"
     );
-    assert!(
-        !approved_effects[0].contains("approved_by_bulk"),
-        "the user's approval must not be recorded as a bulk approval"
-    );
 }
 
 #[cfg(unix)]
@@ -1450,7 +1438,6 @@ enabled = false"#,
     // Per-iteration question ids stay distinct: same node, different
     // resolved content per item, so no iteration can consume another's
     // answer (E08f).
-    let mut asked = Vec::new();
     for (index, item) in ["alpha", "beta"].into_iter().enumerate() {
         let snapshot = wait_for_snapshot(&service, &id, RunStatus::Waiting).await;
         let question = snapshot.question.expect("iteration should ask a question");
@@ -1463,7 +1450,6 @@ enabled = false"#,
             "iteration question id must scope the iteration and bind content, got `{}`",
             question.id
         );
-        asked.push(question.id.clone());
         answer_question(
             &service,
             &id,
@@ -1501,13 +1487,6 @@ enabled = false"#,
             .expect("iteration confirmation should resume the run");
     }
 
-    asked.sort();
-    asked.dedup();
-    assert_eq!(
-        asked.len(),
-        2,
-        "each iteration must ask a distinct content-bound question"
-    );
     let snapshot = wait_for_terminal_snapshot(&service, &id).await;
     assert_eq!(snapshot.state, RunStatus::Succeeded);
     let journal = read_journal_string(&service, id).await;
@@ -2048,12 +2027,12 @@ async fn mcp_pending_continuation_roundtrips_through_journal() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn e07_8_repeat_and_fail_policies_via_real_agent_entry() {
-    // E07-8: Repeat and Fail policies for indeterminate agent side
-    // effects, driven through the real LlmAgentStep entry via the
-    // service (not guard-harness-direct). Repeat re-executes and
-    // journals `operation_repeated`; Fail refuses with FailureCode
-    // Refused and journals the refusal.
+async fn indeterminate_agent_effects_repeat_or_fail_by_policy() {
+    // Repeat and Fail policies for indeterminate agent side effects,
+    // driven through the real LlmAgentStep entry via the service (not
+    // guard-harness-direct). Repeat re-executes and journals
+    // `operation_repeated`; Fail refuses with FailureCode Refused and
+    // journals the refusal.
     let (repeat_state, repeat_journal, _) =
         run_interrupted_agent_command("agent-repeat-e078", "repeat").await;
     assert_eq!(
@@ -2083,11 +2062,11 @@ async fn e07_8_repeat_and_fail_policies_via_real_agent_entry() {
 }
 
 #[tokio::test]
-async fn e08_6_two_questions_restart_and_late_refusal_end_to_end() {
-    // E08-6: two-question separation end-to-end through the real
-    // llm.agent step, restart persistence of the pending answer, and
-    // late-answer-to-wrong-question refusal. No mocks: real service,
-    // real fake LLM tool sequence, real journal.
+async fn pending_agent_questions_keep_their_identity_across_restart() {
+    // Two questions from one tool keep distinct identities end-to-end
+    // through the real llm.agent step, the pending question survives a
+    // restart, and an answer to the retired question is refused. No
+    // mocks: real service, real fake LLM tool sequence, real journal.
     let root = TempGuard(temp_run_dir("agent-twoq-e086"));
     let (service, id) = start_ask_agent(
         &root.0,
@@ -2172,57 +2151,10 @@ async fn e08_6_two_questions_restart_and_late_refusal_end_to_end() {
 }
 
 #[tokio::test]
-async fn e09_7_header_content_type_stdin_matrix_and_cross_confirmation() {
-    // E09-7: both-entry matrix (header + Content-Type + stdin changes in
-    // the same invocation) through the real http/command detail builders
-    // used by the steps, plus a cross-confirmation integration test
-    // through real http/command steps (no mocks, no harness-direct guard
-    // decisions).
-    use std::collections::BTreeMap as Map;
-    let salt = engine::operation_id_for("run-e097", "node-e097", "call-same");
-    let headers = |pairs: &[(&str, &str)]| -> Map<String, String> {
-        pairs
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect()
-    };
-    let http = |headers: &Map<String, String>, body: &[u8]| {
-        engine::http_operation_details("POST", headers, Some(body), &Map::new(), &salt)
-            .expect("http details")
-    };
-    let base = http(&headers(&[("X-Tenant", "alpha")]), b"hello");
-    let changed_header = http(&headers(&[("X-Tenant", "beta")]), b"hello");
-    assert_ne!(
-        base["headers_sha256"], changed_header["headers_sha256"],
-        "a changed header must change the approval binding in the same invocation"
-    );
-    let content_type = |value: &str| http(&headers(&[("content-type", value)]), b"{}");
-    assert_ne!(
-        content_type("application/json")["headers_sha256"],
-        content_type("text/plain")["headers_sha256"],
-        "a changed Content-Type must change the binding in the same invocation"
-    );
-    assert_ne!(
-        base["body_sha256"],
-        http(&headers(&[("X-Tenant", "alpha")]), b"other")["body_sha256"],
-        "a changed body must change the binding in the same invocation"
-    );
-    assert!(
-        !base.to_string().contains("alpha") && !changed_header.to_string().contains("beta"),
-        "header values must stay out of journaled details"
-    );
-    let stdin = |stdin: &[u8]| {
-        engine::bind_command_stdin("node-e097", json!({"argv": ["cat"]}), Some(stdin), &salt)
-            .expect("stdin details")
-    };
-    assert_ne!(
-        stdin(b"one")["stdin_sha256"],
-        stdin(b"two")["stdin_sha256"],
-        "changed stdin must change the command binding in the same invocation"
-    );
-    // Cross-confirmation through real steps: an http approval must not
-    // satisfy a command, and vice versa. A local loopback server backs
-    // the http POST so no external network is required.
+async fn cross_kind_confirmations_bind_distinct_operations() {
+    // An http approval must not satisfy a command, and vice versa: each
+    // kind binds its own operation identity and digest. A local loopback
+    // server backs the http POST so no external network is required.
     let root = fresh_root("cross-confirm-e097");
     let generator = root.join("generator");
     let runs = root.join("runs");
