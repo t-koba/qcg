@@ -1438,6 +1438,7 @@ where
 
 // Bound one operation by the profile deadline, preferring the deadline over
 // an operation that becomes ready at the same moment.
+#[cfg(feature = "mcp-oauth")]
 async fn deadline_bounded<T>(
     deadline: Option<tokio::time::Instant>,
     seconds: u64,

@@ -1150,16 +1150,6 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn observation_path(root: &camino::Utf8Path, path: &camino::Utf8Path) -> camino::Utf8PathBuf {
-        path.strip_prefix(root)
-            .unwrap()
-            .components()
-            .map(|component| component.as_str())
-            .collect::<Vec<_>>()
-            .join("/")
-            .into()
-    }
-
     // Task-local one-shot boundary: no global hook or wall-clock scheduling race.
     tokio::task_local! {
         static OWNER_RECHECK: std::cell::RefCell<Option<(
@@ -1881,7 +1871,14 @@ mod tests {
                 } else if entry.file_type().unwrap().is_file() {
                     let bytes = std::fs::read(&path).unwrap();
                     files.push(service::ForkFileObservation {
-                        path: observation_path(root, &path),
+                        path: path
+                            .strip_prefix(root)
+                            .unwrap()
+                            .components()
+                            .map(|component| component.as_str())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                            .into(),
                         length: bytes.len() as u64,
                         sha256: hex::encode(Sha256::digest(&bytes)),
                     });
