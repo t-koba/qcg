@@ -662,33 +662,19 @@ impl StepExecutor for LlmAgentStep {
                     messages.push(message);
                     continue;
                 }
-                if !dispatched
-                    && let Err(error) =
-                        validate_agent_tool_call_args(
-                            node,
-                            &mcp_tools,
-                            &params.tools,
-                            &call,
-                            ctx.run.contract.manifest.runtime.patch_hunks_limit,
-                            &ctx.run.contract.operational_limits,
-                        )
-                {
-                    recover_tool_call(
-                        ctx,
-                        node,
-                        &params.tools,
-                        &call,
-                        error,
-                        AgentToolCallFailure {
-                            code: AgentFailureCode::ValidationFailed,
-                            phase: ToolCallPhase::InputValidation,
-                            tool_error_code: ToolCallErrorCode::InvalidArguments,
-                            call_number,
-                            retryable: true,
-                            started: tool_started,
-                        },
-                        &mut messages,
-                    )?;
+                if let CallValidation::Recovered = validate_or_recover_call(
+                    ctx,
+                    node,
+                    &params.tools,
+                    &mcp_tools,
+                    AgentCallAttempt {
+                        call: &call,
+                        call_number,
+                        started: tool_started,
+                        dispatched,
+                    },
+                    &mut messages,
+                )? {
                     continue;
                 }
                 if let Err(error) = ctx.step_checkpoint(node).await {
@@ -1620,6 +1606,69 @@ fn check_mcp_offer(
         return Err(StepError::failed(&node.id, MCP_TOOL_UNAVAILABLE));
     }
     Ok(Some(message))
+}
+
+/// One tool call being handled in the turn loop: the call itself, its
+/// charged sequence number and start instant for failure journaling, and
+/// whether an MCP dispatch already recorded state for it.
+struct AgentCallAttempt<'a> {
+    call: &'a ChatToolCall,
+    call_number: usize,
+    started: Instant,
+    dispatched: bool,
+}
+
+/// What pre-dispatch argument validation left for the turn loop.
+enum CallValidation {
+    /// The call may proceed to execution.
+    Proceed,
+    /// The invalid arguments were recovered into the transcript and the
+    /// call is skipped for this turn.
+    Recovered,
+}
+
+/// Validates a call's arguments before dispatch and recovers a validation
+/// failure into the turn. A dispatched MCP call already has state recorded
+/// and is exempt; a recovered failure pushes its retry message and skips
+/// the call, while an unrecoverable one is returned.
+fn validate_or_recover_call(
+    ctx: &StepContext<'_>,
+    node: &NodeDef,
+    tools: &[ToolDecl],
+    mcp_tools: &McpAgentTools,
+    attempt: AgentCallAttempt<'_>,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<CallValidation, StepError> {
+    if attempt.dispatched {
+        return Ok(CallValidation::Proceed);
+    }
+    if let Err(error) = validate_agent_tool_call_args(
+        node,
+        mcp_tools,
+        tools,
+        attempt.call,
+        ctx.run.contract.manifest.runtime.patch_hunks_limit,
+        &ctx.run.contract.operational_limits,
+    ) {
+        recover_tool_call(
+            ctx,
+            node,
+            tools,
+            attempt.call,
+            error,
+            AgentToolCallFailure {
+                code: AgentFailureCode::ValidationFailed,
+                phase: ToolCallPhase::InputValidation,
+                tool_error_code: ToolCallErrorCode::InvalidArguments,
+                call_number: attempt.call_number,
+                retryable: true,
+                started: attempt.started,
+            },
+            messages,
+        )?;
+        return Ok(CallValidation::Recovered);
+    }
+    Ok(CallValidation::Proceed)
 }
 
 pub(crate) fn agent_tool_has_side_effects(tools: &[ToolDecl], name: &str) -> bool {
