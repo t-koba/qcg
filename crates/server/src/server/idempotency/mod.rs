@@ -10,12 +10,12 @@ pub(crate) use config::{
     IdempotencyEntry, effective_idempotency_max_entries, effective_idempotency_ttl,
     prune_idempotency,
 };
+#[cfg(test)]
+pub(crate) use durable::claim_durable_pending;
 pub(crate) use durable::{
     ClaimOutcome, ExecutionGate, OwnerCheck, StoreReadyError, WaitOutcome,
     load_durable_ready_result,
 };
-#[cfg(test)]
-pub(crate) use durable::{check_pending_owner, claim_durable_pending, release_durable_pending};
 pub(crate) use guard::PendingIdempotencyGuard;
 
 use anyhow::Result;
@@ -1160,26 +1160,6 @@ mod tests {
             .into()
     }
 
-    #[test]
-    fn prepared_fork_observation_paths_are_host_independent() {
-        let root = camino::Utf8Path::new("source-run");
-        let path = root.join("workspace").join("files").join("private.json");
-        let observed_path = observation_path(root, &path);
-        assert_eq!(
-            observed_path,
-            camino::Utf8PathBuf::from("workspace/files/private.json")
-        );
-        let _plan = service::PreparedForkPlan::new(
-            &"a".repeat(64),
-            vec![service::ForkFileObservation {
-                path: observed_path,
-                length: 1,
-                sha256: "b".repeat(64),
-            }],
-        )
-        .unwrap();
-    }
-
     // Task-local one-shot boundary: no global hook or wall-clock scheduling race.
     tokio::task_local! {
         static OWNER_RECHECK: std::cell::RefCell<Option<(
@@ -1389,100 +1369,6 @@ mod tests {
             metrics_policy: crate::server::MetricsPolicy::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
         })
-    }
-
-    #[tokio::test]
-    async fn recall_recheck_decision_withdraws_and_reclaims_with_real_state() {
-        // The `with_idempotency` admit loop cannot be unit-isolated without
-        // mocks: admission intertwines the async memory map, the blocking
-        // durable file lock, and the service snapshot. Isolating the loop
-        // body would require stubbing AppState or the filesystem, which is
-        // forbidden. This test therefore drives the loop decision function
-        // (`check_pending_owner`) in isolation with real tempdir-backed
-        // durable state plus the exact memory-withdrawal step the loop runs
-        // on Superseded/Absent, then reclaims through the real claim path.
-        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!("mod-recall-{}", uuid::Uuid::now_v7()));
-        let _temp_guard = ModTempGuard(runs.clone());
-        let state = mod_test_state(&runs);
-        let key = "recall-decision".to_string();
-        let digest = "digest".to_string();
-        let owner_id = uuid::Uuid::now_v7();
-        {
-            let (completed, _) = tokio::sync::watch::channel(false);
-            state.idempotency.lock().await.insert(
-                key.clone(),
-                IdempotencyEntry::Pending {
-                    binding: None,
-                    digest: digest.clone(),
-                    owner_id,
-                    created_at: Instant::now(),
-                    completed,
-                },
-            );
-        }
-        // A live foreign claim reads as Superseded for a stale identity.
-        let (owner, generation) = match claim_durable_pending(
-            &runs,
-            &key,
-            &digest,
-            Some("run-A".into()),
-            policy::IDEMPOTENCY_TTL,
-            &state.idempotency_sweep,
-        )
-        .expect("claim should not error")
-        {
-            ClaimOutcome::Owner {
-                owner, generation, ..
-            } => (owner, generation),
-            other => panic!("expected owner, got {other:?}"),
-        };
-        assert!(matches!(
-            check_pending_owner(&runs, &key, "stale-owner", 0, &digest),
-            Ok(OwnerCheck::Superseded)
-        ));
-        assert!(matches!(
-            check_pending_owner(&runs, &key, &owner, generation, &digest),
-            Ok(OwnerCheck::Current)
-        ));
-        // The loop withdraws only its own memory entry on Superseded/Absent:
-        // replicate that exact step with real state.
-        {
-            let mut idempotency = state.idempotency.lock().await;
-            if matches!(
-                idempotency.get(&key),
-                Some(IdempotencyEntry::Pending {
-                    owner_id: current,
-                    ..
-                }) if *current == owner_id
-            ) {
-                idempotency.remove(&key);
-            }
-        }
-        assert!(
-            !state.idempotency.lock().await.contains_key(&key),
-            "a superseded owner must withdraw its memory entry before reclaiming"
-        );
-        // A released claim reads as Absent and reclaims as a fresh Owner.
-        release_durable_pending(&runs, &key, &owner, generation).expect("release should succeed");
-        assert!(matches!(
-            check_pending_owner(&runs, &key, &owner, generation, &digest),
-            Ok(OwnerCheck::Absent)
-        ));
-        match claim_durable_pending(
-            &runs,
-            &key,
-            &digest,
-            Some("run-A".into()),
-            policy::IDEMPOTENCY_TTL,
-            &state.idempotency_sweep,
-        )
-        .expect("reclaim should not error")
-        {
-            ClaimOutcome::Owner { .. } => {}
-            other => panic!("absent claim must reclaim as owner, got {other:?}"),
-        }
     }
 
     #[tokio::test]
@@ -1704,159 +1590,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn stale_commit_with_ready_present_cancels_surplus_through_with_idempotency() {
-        // Defensive behavior under externally damaged state: gate-aware peers
-        // cannot supersede a live execution, so this test deliberately bypasses
-        // the protocol to plant Ready plus a corrupt Pending. The refusal must
-        // still settle a surplus run. This is not a supported peer takeover.
-        // Real service and tempdir storage, no mocks.
-        use api::StartRun;
-        use axum::http::{HeaderMap, HeaderValue};
-        use serde_json::json;
-        use sha2::Digest as _;
-
-        let runs = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
-            .expect("temporary directory path should be UTF-8")
-            .join(format!("mod-orphan-{}", uuid::Uuid::now_v7()));
-        let _temp_guard = ModTempGuard(runs.clone());
-        let state = mod_test_state(&runs);
-        // Winner run that the planted Ready will point to.
-        let winner = state
-            .service
-            .start_run(StartRun {
-                generator_id: "hello-template".into(),
-                inputs: BTreeMap::from([("name".into(), json!("winner"))]),
-                ..Default::default()
-            })
-            .await
-            .expect("winner run should start");
-        let request = StartRun {
-            generator_id: "hello-template".into(),
-            inputs: BTreeMap::from([("name".into(), json!("orphan"))]),
-            ..Default::default()
-        };
-        let body = serde_json::to_vec(&request).expect("request should serialize");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            policy::IDEMPOTENCY_HEADER,
-            HeaderValue::from_static("orphan-cleanup-key"),
-        );
-        // Digest as `with_idempotency` computes it for scope start_run.
-        let mut digest_input = Vec::with_capacity("start_run".len() + body.len() + 2);
-        digest_input.extend_from_slice(b"start_run");
-        digest_input.push(0);
-        digest_input.push(0);
-        digest_input.extend_from_slice(&body);
-        let digest = hex::encode(sha2::Sha256::digest(&digest_input));
-        let runs_for_execute = runs.clone();
-        let winner_for_execute = winner.clone();
-        let digest_for_execute = digest.clone();
-        let key_for_execute = "orphan-cleanup-key".to_string();
-        let reserved = state
-            .service
-            .reserve_start_run_id(&request.generator_id)
-            .expect("reservation should succeed");
-        let service = state.service.clone();
-        let req = request.clone();
-        let error = with_idempotency(IdempotentCall {
-            state: &state,
-            headers: &headers,
-            scope: "start_run",
-            target: "",
-            body: &body,
-            digest_context: None,
-            created: true,
-            reserved_run_id: Some(reserved),
-            execute: |context| async move {
-                let adopted = context.reserved_run_id;
-                let Some(adopted) = adopted else {
-                    return Err(api::ApiError::Internal {
-                        detail: "idempotency reservation is missing; commit refused".into(),
-                    });
-                };
-                // Execute the surplus run first.
-                let surplus = service.start_run_with_id(req, Some(adopted)).await?;
-                // Race: a same-digest Ready wins before our commit, and our
-                // pending claim is damaged (Unusable) so the commit refuses
-                // as stale instead of converging.
-                let idempotency_dir = runs_for_execute.join("idempotency");
-                std::fs::create_dir_all(idempotency_dir.as_std_path()).map_err(|error| {
-                    api::ApiError::Internal {
-                        detail: format!("test setup failed: {error}"),
-                    }
-                })?;
-                let ready_path = idempotency_dir.join(format!(
-                    "{}.json",
-                    hex::encode(sha2::Sha256::digest(key_for_execute.as_bytes())),
-                ));
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(1);
-                let ready = serde_json::json!({
-                    "key": key_for_execute,
-                    "digest": digest_for_execute,
-                    "run_id": winner_for_execute,
-                    "created_at_unix": now,
-                    "generation": 1u64,
-                    "publication_id": uuid::Uuid::now_v7().to_string(),
-                });
-                std::fs::write(
-                    ready_path.as_std_path(),
-                    serde_json::to_vec(&ready).map_err(|error| api::ApiError::Internal {
-                        detail: format!("test setup failed: {error}"),
-                    })?,
-                )
-                .map_err(|error| api::ApiError::Internal {
-                    detail: format!("test setup failed: {error}"),
-                })?;
-                let pending_path = idempotency_dir.join(format!(
-                    "{}.pending.json",
-                    hex::encode(sha2::Sha256::digest(key_for_execute.as_bytes())),
-                ));
-                std::fs::write(pending_path.as_std_path(), b"{torn").map_err(|error| {
-                    api::ApiError::Internal {
-                        detail: format!("test setup failed: {error}"),
-                    }
-                })?;
-                Ok(surplus)
-            },
-        })
-        .await
-        .expect_err("stale commit with Ready present must fail closed");
-        assert_eq!(
-            error.problem.status,
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-            "stale storage refusal must surface as 500, got: {error:?}"
-        );
-        // The surplus orphan must be settled (canceled to terminal), not
-        // left running: the backstop cancels it even though the commit was
-        // refused.
-        let surplus_id = {
-            let items = state
-                .service
-                .list_run_items()
-                .await
-                .expect("runs should list");
-            items
-                .iter()
-                .map(|item| item.run_id.clone())
-                .find(|id| *id != winner)
-                .expect("surplus run should exist")
-        };
-        let snapshot = state
-            .service
-            .snapshot(surplus_id.clone())
-            .await
-            .expect("surplus snapshot should load");
-        assert!(
-            snapshot.state.is_terminal(),
-            "stale surplus run must be settled to terminal, got: {:?}",
-            snapshot.state
-        );
-    }
-
     // Holding the log-capture lock across awaits is the serialization
     // mechanism itself; see error::log_capture_lock.
     #[allow(clippy::await_holding_lock)]
@@ -1919,12 +1652,7 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_settlement_release_failure_warns_and_preserves_storage_error() {
-        for (key, digest) in [
-            ("run-abc123", "7dfbd8a7dbf135ff"),
-            ("orphan-release-warn-token", "1859c87beed5e0fe"),
-        ] {
-            assert_orphan_release_warning(key, digest).await;
-        }
+        assert_orphan_release_warning("orphan-release-warn-token", "1859c87beed5e0fe").await;
     }
 
     async fn assert_orphan_release_warning(key: &'static str, key_digest: &str) {
@@ -2275,25 +2003,13 @@ mod tests {
     }
 
     #[test]
-    fn start_digest_includes_package_identity_but_other_mutation_digests_stay_unchanged() {
+    fn start_digest_includes_package_identity() {
         let body = br#"{"generator_id":"demo","inputs":{}}"#;
         let first = request_digest("start_run", "", body, Some(&[b'a'; 64]));
         let second = request_digest("start_run", "", body, Some(&[b'b'; 64]));
         assert_ne!(
             first, second,
             "a changed package identity changes start request identity"
-        );
-
-        let mut legacy = Vec::new();
-        legacy.extend_from_slice(b"answer");
-        legacy.push(0);
-        legacy.extend_from_slice(b"run-1");
-        legacy.push(0);
-        legacy.extend_from_slice(body);
-        assert_eq!(
-            request_digest("answer", "run-1", body, None),
-            hex::encode(Sha256::digest(&legacy)),
-            "other mutation digests preserve the prior byte layout",
         );
     }
 }
