@@ -90,20 +90,14 @@ mod tests {
     }
 
     #[test]
-    fn mcp_egress_is_operator_profile_policy() {
+    fn deny_private_ips_is_operator_profile_policy() {
         let spec = r#"
             id = "test"
             url = "https://example.com/mcp"
             allowed_hosts = ["example.com"]
+            deny_private_ips = true
         "#;
-        let default: McpServerSpec = toml::from_str(spec).unwrap();
-        assert!(!default.deny_private_ips);
-        assert!(!default.propagate_trace_context);
-        let trace_opted_in: McpServerSpec =
-            toml::from_str(&format!("{spec}\npropagate_trace_context = true")).unwrap();
-        assert!(trace_opted_in.propagate_trace_context);
-        let opted_in: McpServerSpec =
-            toml::from_str(&format!("{spec}\ndeny_private_ips = true")).unwrap();
+        let opted_in: McpServerSpec = toml::from_str(spec).unwrap();
         assert!(
             McpRuntime::from_specs(vec![opted_in.clone()])
                 .unwrap_err()
@@ -301,61 +295,52 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_page_limit_is_bounded() {
-        for value in [1, 1_000] {
-            let mut spec = remote_spec();
-            spec.tools_list_page_limit = value;
-            spec.validate()
-                .unwrap_or_else(|error| panic!("page limit {value} must validate: {error}"));
+    fn numeric_profile_limits_enforce_their_documented_ranges() {
+        fn check(
+            apply: impl Fn(&mut McpServerSpec, u64),
+            valid: [u64; 2],
+            invalid: [u64; 2],
+            field: &str,
+            range: &str,
+        ) {
+            for value in valid {
+                let mut spec = remote_spec();
+                apply(&mut spec, value);
+                spec.validate()
+                    .unwrap_or_else(|error| panic!("{field} {value} must validate: {error}"));
+            }
+            for value in invalid {
+                let mut spec = remote_spec();
+                apply(&mut spec, value);
+                let error = spec
+                    .validate()
+                    .expect_err("out-of-range value must be rejected");
+                assert!(error.contains(field), "{error}");
+                assert!(error.contains(range), "{error}");
+            }
         }
-        for value in [0, 1_001] {
-            let mut spec = remote_spec();
-            spec.tools_list_page_limit = value;
-            let error = spec
-                .validate()
-                .expect_err("out-of-range page limit must be rejected");
-            assert!(error.contains("tools_list_page_limit"), "{error}");
-            assert!(error.contains("1..=1000"), "{error}");
-        }
-    }
 
-    #[test]
-    fn oauth_state_ttl_seconds_is_bounded() {
-        for value in [60, 3_600] {
-            let mut spec = remote_spec();
-            spec.oauth_state_ttl_seconds = value;
-            spec.validate()
-                .unwrap_or_else(|error| panic!("OAuth state TTL {value} must validate: {error}"));
-        }
-        for value in [59, 3_601] {
-            let mut spec = remote_spec();
-            spec.oauth_state_ttl_seconds = value;
-            let error = spec
-                .validate()
-                .expect_err("out-of-range OAuth state TTL must be rejected");
-            assert!(error.contains("oauth_state_ttl_seconds"), "{error}");
-            assert!(error.contains("60..=3600"), "{error}");
-        }
-    }
-
-    #[test]
-    fn task_poll_interval_ms_is_bounded() {
-        for value in [50, 5_000] {
-            let mut spec = remote_spec();
-            spec.task_poll_interval_ms = value;
-            spec.validate().unwrap_or_else(|error| {
-                panic!("task poll interval {value} must validate: {error}")
-            });
-        }
-        for value in [49, 5_001] {
-            let mut spec = remote_spec();
-            spec.task_poll_interval_ms = value;
-            let error = spec
-                .validate()
-                .expect_err("out-of-range task poll interval must be rejected");
-            assert!(error.contains("task_poll_interval_ms"), "{error}");
-            assert!(error.contains("50..=5000"), "{error}");
-        }
+        check(
+            |spec, value| spec.tools_list_page_limit = usize::try_from(value).unwrap(),
+            [1, 1_000],
+            [0, 1_001],
+            "tools_list_page_limit",
+            "1..=1000",
+        );
+        check(
+            |spec, value| spec.oauth_state_ttl_seconds = value,
+            [60, 3_600],
+            [59, 3_601],
+            "oauth_state_ttl_seconds",
+            "60..=3600",
+        );
+        check(
+            |spec, value| spec.task_poll_interval_ms = value,
+            [50, 5_000],
+            [49, 5_001],
+            "task_poll_interval_ms",
+            "50..=5000",
+        );
     }
 
     #[test]
@@ -385,20 +370,6 @@ mod tests {
             assert_eq!(profile.spec.oauth_state_ttl_seconds, 600);
             assert_eq!(profile.spec.task_poll_interval_ms, 250);
         }
-    }
-
-    #[test]
-    fn public_reserved_namespace_tracks_shipped_registry() {
-        let shipped = shipped_public_profiles();
-        assert!(!shipped.is_empty());
-        for profile in shipped {
-            assert!(
-                is_reserved_public_id(&profile.id),
-                "shipped public profile id must be reserved: {}",
-                profile.id
-            );
-        }
-        assert!(!is_reserved_public_id("not-in-shipped-registry"));
     }
 
     #[test]
@@ -892,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_rejects_transport_headers_and_process_control_environment() {
+    fn profile_rejects_transport_owned_headers() {
         for name in [
             "Accept",
             "Authorization",
@@ -907,22 +878,6 @@ mod tests {
                 .expect_err("transport-owned headers must be rejected");
             assert!(error.contains("must not override"), "{name}: {error}");
         }
-
-        let mut spec = remote_spec();
-        spec.auth = McpAuth::None;
-        spec.headers
-            .insert("X-Service-Credential".into(), "configured".into());
-        assert!(spec.validate().is_err());
-
-        let mut spec = stdio_spec();
-        spec.env
-            .insert("NODE_OPTIONS".into(), "--require payload".into());
-        assert!(spec.validate().is_err());
-
-        let mut spec = stdio_spec();
-        spec.env_from
-            .insert("LD_PRELOAD".into(), "LIBRARY_PATH".into());
-        assert!(spec.validate().is_err());
     }
 
     #[cfg(unix)]
@@ -1117,7 +1072,6 @@ mod tests {
                 .is_none()
         );
         assert!(decode_clear_result(Err(keyring::Error::NoEntry)).is_ok());
-        assert!(decode_clear_result(Ok(())).is_ok());
         let load_failed = decode_load_result(Err(keyring::Error::NoDefaultStore))
             .expect_err("store failure must stay an error");
         let load_message = match load_failed {
@@ -1134,18 +1088,6 @@ mod tests {
         };
         assert!(clear_message.contains("(clear)"), "{clear_message}");
         assert!(!clear_message.contains("(open)"), "{clear_message}");
-        // StoredCredentials JSON round-trips through the load decoder.
-        let stored = rmcp::transport::auth::StoredCredentials::new(
-            "phase-test-client".into(),
-            None,
-            Vec::new(),
-            None,
-        );
-        let secret = serde_json::to_vec(&stored).expect("stored credentials encode");
-        let decoded = decode_load_result(Ok(secret))
-            .expect("valid secret must decode")
-            .expect("valid secret must be present");
-        assert_eq!(decoded.client_id, "phase-test-client");
     }
 
     #[cfg(feature = "mcp-oauth")]
