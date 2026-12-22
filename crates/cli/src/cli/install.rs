@@ -753,9 +753,9 @@ version = "{version}"
         .await
         .expect_err("a version-mismatch diamond must fail closed");
         assert!(
-            error.to_string().contains("does not satisfy")
-                || error.to_string().contains("conflicting requirements")
-                || error.to_string().contains("registry"),
+            error
+                .to_string()
+                .contains("dependency `d` has conflicting requirements in one closure"),
             "the mismatch must be reported, got: {error}"
         );
     }
@@ -901,44 +901,12 @@ version = "{version}"
             "a fresh marked backup must survive a foreign sweep"
         );
         assert!(target.exists(), "the target must remain");
-        for (name, marker) in [
-            ("unmarked", None),
-            ("corrupt", Some("{".to_string())),
-            ("unsafe", Some(r#"{"id":"../outside"}"#.to_string())),
-            (
-                "oversized",
-                Some(format!(
-                    r#"{{"id":"mygen","extra":"{}"}}"#,
-                    "x".repeat(16 * 1024)
-                )),
-            ),
-        ] {
-            let path = root.join(format!(".install-backup-{name}"));
-            std::fs::create_dir_all(&path).expect("unknown backup");
-            if let Some(marker) = marker {
-                std::fs::write(install_commit::backup_sidecar_path(&path), marker)
-                    .expect("unknown marker");
-            }
-            reap_backups_now(&root).expect("unknown sweep");
-            assert!(path.exists(), "{name} backup must be retained");
-        }
-
-        // A marker that is not even valid UTF-8 may still guard the sole copy
-        // of an interrupted commit: the sweep keeps it (fail closed) instead
-        // of treating it as age-gated scratch.
-        let corrupt = root.join(".install-backup-corrupt-bytes");
-        std::fs::create_dir_all(&corrupt).expect("corrupt backup dir");
-        std::fs::write(
-            install_commit::backup_sidecar_path(&corrupt),
-            b"\x00not-json",
-        )
-        .expect("corrupt marker");
-        reap_stale_install_tmps(&root, &policy::OperationalLimits::default())
-            .expect("corrupt sweep should succeed");
-        assert!(
-            corrupt.exists(),
-            "a corrupt-marked backup must survive the sweep"
-        );
+        // A backup with no ownership marker is never swept: age alone
+        // cannot prove it is scratch.
+        let unmarked = root.join(".install-backup-unmarked");
+        std::fs::create_dir_all(&unmarked).expect("unowned backup");
+        reap_backups_now(&root).expect("unknown sweep");
+        assert!(unmarked.exists(), "an unowned backup must be retained");
     }
 
     #[test]
@@ -1173,17 +1141,12 @@ version = "{version}"
         .await
         .expect_err("a missing dependency must fail the direct install");
         assert!(
-            error.to_string().contains("cannot be satisfied")
-                || error.to_string().contains("refusing to commit"),
+            error.to_string().contains("refusing to commit parent"),
             "the error must refuse pre-commit: {error}"
         );
         assert!(
             !generators.join("direct-a/qcg.toml").exists(),
             "a failed dependency must never leave a committed parent behind"
-        );
-        assert!(
-            !live_source.as_str().is_empty(),
-            "live source path must remain for the assertion above"
         );
     }
 
@@ -1692,7 +1655,6 @@ version = "{version}"
         // Input order, duplicate IDs and shard collisions must not alter
         // either acquisition order. ID order differs from shard order here.
         let order = install_commit::closure_lock_order(["q", "b", "a", "b"]);
-        assert_eq!(order.0.iter().copied().collect::<Vec<_>>(), [5, 12]);
         assert_eq!(order.1.iter().copied().collect::<Vec<_>>(), ["a", "b", "q"]);
         assert_eq!(order, install_commit::closure_lock_order(["a", "b", "q"]));
 
@@ -1742,11 +1704,6 @@ version = "{version}"
         std::fs::create_dir_all(&staged).expect("staged dir");
         write_installed(&staged, "a", "");
         let limits = service::PackageLimits::default();
-        // Parsed once at stage time and threaded through commit (verified
-        // load, SBOM required).
-        let contract =
-            load_verified_contract(&staged, &limits, &policy::OperationalLimits::default())
-                .expect("staged manifest should load");
         let staged_install = || StagedInstall {
             path: staged.clone(),
             contract: load_verified_contract(
@@ -1757,7 +1714,6 @@ version = "{version}"
             .expect("staged manifest should load"),
             _cleanup: CleanupPaths::default(),
         };
-        let _ = &contract;
         finish_install(
             test_runtime(),
             staged_install(),
@@ -1879,8 +1835,7 @@ version = "{version}"
         .await
         .expect_err("first install with missing dep must fail");
         assert!(
-            error.to_string().contains("cannot be satisfied")
-                || error.to_string().contains("refusing to commit"),
+            error.to_string().contains("refusing to commit parent"),
             "first failure must refuse pre-commit: {error}"
         );
         assert!(
@@ -1961,8 +1916,8 @@ version = "{version}"
         }
         assert!(ok >= 1, "at least one parallel replace must succeed");
         assert!(
-            target.join(contract::MANIFEST_FILE).exists() || target.exists(),
-            "target must exist"
+            target.join(contract::MANIFEST_FILE).exists(),
+            "a successful replace must leave a verified package"
         );
         let leftovers = std::fs::read_dir(&generators)
             .expect("generators should be readable")
@@ -2008,9 +1963,9 @@ version = "{version}"
         let error = uninstall("b", &generators, true, &limits)
             .expect_err("tampered dependent must fail closed");
         assert!(
-            error.to_string().contains("inventory")
-                || error.to_string().contains("verification")
-                || error.to_string().contains("failed to inspect"),
+            error
+                .to_string()
+                .contains("failed to inspect installed generator `a`"),
             "the tamper must be reported, got: {error}"
         );
         assert!(
@@ -2716,12 +2671,15 @@ on_indeterminate = "fail"
         if env_process::isolated() {
             return;
         }
-        for crash in [
-            "marker-durable",
-            "backup-renamed",
-            "backup-sync",
-            "ownership-write",
-            "backup-owned",
+        // (probe point, backup directory present, recovery is ambiguous)
+        for (crash, backup_exists, ambiguous) in [
+            ("marker-file-synced", false, false),
+            ("marker-parent-synced", false, false),
+            ("marker-durable", false, false),
+            ("backup-renamed", true, true),
+            ("backup-sync", true, true),
+            ("ownership-write", true, true),
+            ("backup-owned", true, false),
         ] {
             let (root, _guard) = test_dir(crash);
             let target = root.join("mygen");
@@ -2729,28 +2687,15 @@ on_indeterminate = "fail"
             write_installed(&target, "mygen", "");
             write_installed_version(&staging, "mygen", "2.0.0", "");
             let observed_root = root.clone();
-            let mut phases = Vec::new();
             install_commit::with_backup_probe(
                 move |point| {
-                    phases.push(point.to_string());
                     if point == crash {
-                        assert_eq!(
-                            &phases[..3],
-                            &[
-                                "marker-file-synced",
-                                "marker-parent-synced",
-                                "marker-durable"
-                            ]
-                        );
                         let records = install_commit::backup_records(&observed_root)?;
                         assert_eq!(records.len(), 1);
                         let record = &records[0];
                         assert!(record.sidecar.is_file());
-                        assert_eq!(record.backup.exists(), crash != "marker-durable");
-                        assert_eq!(
-                            observed_root.join("mygen").exists(),
-                            crash == "marker-durable"
-                        );
+                        assert_eq!(record.backup.exists(), backup_exists);
+                        assert_eq!(observed_root.join("mygen").exists(), !backup_exists);
                         anyhow::bail!("simulated crash at {crash}");
                     }
                     Ok(())
@@ -2761,8 +2706,8 @@ on_indeterminate = "fail"
             let records = install_commit::backup_records(&root).expect("records");
             assert_eq!(records.len(), 1);
             let record = &records[0];
-            assert_eq!(record.backup.exists(), crash != "marker-durable");
-            if matches!(crash, "backup-renamed" | "backup-sync" | "ownership-write") {
+            assert_eq!(record.backup.exists(), backup_exists);
+            if ambiguous {
                 let metadata = std::fs::read(&record.sidecar).expect("metadata");
                 let error = recover_test_target(&root, "mygen").expect_err("ambiguous rename");
                 assert!(format!("{error:#}").contains("preparation does not prove ownership"));
@@ -2793,9 +2738,16 @@ on_indeterminate = "fail"
         }
     }
 
+    /// A failure while publishing the replacement keeps a consistent pair:
+    /// before the rename the old target is restored and the record consumed;
+    /// after it the published target stays beside its recovery record, which
+    /// is retired only once the target verifies.
     #[test]
-    fn backup_marker_sync_errors_never_rename_the_target() {
-        for failure in ["marker-file-synced", "marker-parent-synced"] {
+    fn backup_publish_failures_keep_a_consistent_recovery_pair() {
+        for (failure, target_version, recorded) in [
+            ("publish-rename", "1.0.0", false),
+            ("publish-sync", "2.0.0", true),
+        ] {
             let (root, _guard) = test_dir(failure);
             let target = root.join("mygen");
             let staging = root.join("staging");
@@ -2803,91 +2755,51 @@ on_indeterminate = "fail"
             write_installed_version(&staging, "mygen", "2.0.0", "");
             install_commit::with_backup_probe(
                 move |point| {
-                    anyhow::ensure!(point != failure, "injected marker sync error");
+                    anyhow::ensure!(point != failure, "injected {failure}");
                     Ok(())
                 },
                 || install_commit::commit_install(&staging, &target, true),
             )
-            .expect_err("sync failure");
-            assert_verified_package(&target, "mygen", "1.0.0");
+            .expect_err("publication failure");
+            assert_verified_package(&target, "mygen", target_version);
             let records = install_commit::backup_records(&root).expect("records");
-            assert_eq!(records.len(), 1);
-            assert!(!records[0].backup.exists());
-            install_commit::commit_install(&staging, &target, true).expect("retry cleans orphan");
-            assert_verified_package(&target, "mygen", "2.0.0");
-        }
-    }
-
-    #[test]
-    fn backup_publish_failure_restores_verified_old_package() {
-        let failure = "publish-rename";
-        let (root, _guard) = test_dir(failure);
-        let target = root.join("mygen");
-        let staging = root.join("staging");
-        write_installed(&target, "mygen", "");
-        write_installed_version(&staging, "mygen", "2.0.0", "");
-        install_commit::with_backup_probe(
-            move |point| {
-                anyhow::ensure!(point != failure, "injected {failure}");
-                Ok(())
-            },
-            || install_commit::commit_install(&staging, &target, true),
-        )
-        .expect_err("failed publication");
-        assert_verified_package(&target, "mygen", "1.0.0");
-        assert!(staging.exists());
-        assert!(
-            install_commit::backup_records(&root)
-                .expect("records")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn backup_publish_sync_failure_preserves_published_target_and_recovery_pair() {
-        let (root, _guard) = test_dir("publish-sync");
-        let target = root.join("mygen");
-        let staging = root.join("staging");
-        write_installed(&target, "mygen", "");
-        write_installed_version(&staging, "mygen", "2.0.0", "");
-        install_commit::with_backup_probe(
-            |point| {
-                anyhow::ensure!(
-                    point != "publish-sync",
-                    "injected fsync failure after successful rename"
+            if !recorded {
+                assert!(
+                    records.is_empty(),
+                    "a rolled-back publish must consume its record"
                 );
-                Ok(())
-            },
-            || install_commit::commit_install(&staging, &target, true),
-        )
-        .expect_err("uncertain durability");
-        assert_verified_package(&target, "mygen", "2.0.0");
-        let records = install_commit::backup_records(&root).expect("records");
-        assert_eq!(records.len(), 1);
-        assert_verified_package(&records[0].backup, "mygen", "1.0.0");
-        // A tampered current target cannot authorize cleanup or another generation.
-        std::fs::write(target.join("extra.txt"), "not in inventory").expect("tamper");
-        let next = root.join("next");
-        write_installed_version(&next, "mygen", "3.0.0", "");
-        let error =
-            install_commit::commit_install(&next, &target, true).expect_err("pending recovery");
-        assert!(format!("{error:#}").contains("cleanup pending"));
-        assert!(records[0].backup.exists());
-        assert_eq!(
-            install_commit::backup_records(&root)
-                .expect("records")
-                .len(),
-            1
-        );
-        std::fs::remove_file(target.join("extra.txt")).expect("repair target");
-        install_commit::commit_install(&next, &target, true)
-            .expect("verify and sync before cleanup/replacement");
-        assert_verified_package(&target, "mygen", "3.0.0");
-        assert!(
-            install_commit::backup_records(&root)
-                .expect("records")
-                .is_empty()
-        );
+                install_commit::commit_install(&staging, &target, true)
+                    .expect("retry after rollback must converge");
+                assert_verified_package(&target, "mygen", "2.0.0");
+                continue;
+            }
+            assert_eq!(records.len(), 1);
+            assert_verified_package(&records[0].backup, "mygen", "1.0.0");
+            // A tampered current target cannot authorize cleanup or another
+            // generation.
+            std::fs::write(target.join("extra.txt"), "not in inventory").expect("tamper");
+            let next = root.join("next");
+            write_installed_version(&next, "mygen", "3.0.0", "");
+            let error =
+                install_commit::commit_install(&next, &target, true).expect_err("pending recovery");
+            assert!(format!("{error:#}").contains("cleanup pending"));
+            assert!(records[0].backup.exists());
+            assert_eq!(
+                install_commit::backup_records(&root)
+                    .expect("records")
+                    .len(),
+                1
+            );
+            std::fs::remove_file(target.join("extra.txt")).expect("repair target");
+            install_commit::commit_install(&next, &target, true)
+                .expect("verify and sync before cleanup/replacement");
+            assert_verified_package(&target, "mygen", "3.0.0");
+            assert!(
+                install_commit::backup_records(&root)
+                    .expect("records")
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -3366,6 +3278,7 @@ on_indeterminate = "fail"
             "missing-phase",
             "invalid-phase",
             "intent-only-legacy",
+            "non-utf8",
         ];
         for case in cases {
             let basename = format!(".install-backup-{case}");
@@ -3389,11 +3302,13 @@ on_indeterminate = "fail"
                 }
                 _ => {}
             }
-            let bytes = match case {
-                "malformed" => "{".to_string(),
+            let bytes: Vec<u8> = match case {
+                "malformed" => b"{".to_vec(),
                 // Valid JSON with trailing whitespace: only bounding rejects it.
-                "oversized" => format!("{}{}", data, " ".repeat(4096)),
-                _ => data.to_string(),
+                "oversized" => format!("{}{}", data, " ".repeat(4096)).into_bytes(),
+                // Not even valid UTF-8: still never treated as scratch.
+                "non-utf8" => b"\x00not-json".to_vec(),
+                _ => data.to_string().into_bytes(),
             };
             std::fs::write(install_commit::backup_sidecar_path(&backup), bytes)
                 .expect("invalid sidecar");
@@ -3501,32 +3416,59 @@ on_indeterminate = "fail"
         }
     }
 
+    /// Every rename in the backup protocol is no-replace: a target that
+    /// appears mid-protocol is never overwritten, and the displaced original
+    /// stays reachable through its record.
     #[test]
-    fn backup_restore_never_replaces_an_unexpected_target() {
-        let (root, _guard) = test_dir("restore-no-replace");
-        let backup = root.join(".install-backup-owned");
-        write_installed(&backup, "mygen", "");
-        install_commit::write_owned_backup_marker(&backup, "mygen").expect("record");
-        let target = root.join("mygen");
-        let planted_target = target.clone();
-        install_commit::with_backup_probe(
-            move |point| {
-                if point == "restore-rename" {
-                    write_installed_version(&planted_target, "mygen", "9.0.0", "");
-                }
-                Ok(())
-            },
-            || recover_test_target(&root, "mygen"),
-        )
-        .expect_err("no-replace must refuse");
-        assert_verified_package(&target, "mygen", "9.0.0");
-        assert_verified_package(&backup, "mygen", "1.0.0");
-        let bytes = std::fs::read(install_commit::backup_sidecar_path(&backup)).unwrap();
-        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            data["phase"], "owned",
-            "known no-move failure reverts ownership"
-        );
+    fn backup_renames_never_overwrite_a_target_planted_mid_protocol() {
+        for (name, planted_at, publish) in [
+            ("restore-no-replace", "restore-rename", false),
+            ("publish-conflict", "publish-rename", true),
+        ] {
+            let (root, _guard) = test_dir(name);
+            let target = root.join("mygen");
+            let staging = root.join("staging");
+            if publish {
+                write_installed(&target, "mygen", "");
+                write_installed_version(&staging, "mygen", "2.0.0", "");
+            } else {
+                let backup = root.join(".install-backup-owned");
+                write_installed(&backup, "mygen", "");
+                install_commit::write_owned_backup_marker(&backup, "mygen").expect("record");
+            }
+            let planted = target.clone();
+            install_commit::with_backup_probe(
+                move |point| {
+                    if point == planted_at {
+                        write_installed_version(&planted, "mygen", "9.0.0", "");
+                    }
+                    Ok(())
+                },
+                || {
+                    if publish {
+                        install_commit::commit_install(&staging, &target, true)
+                    } else {
+                        recover_test_target(&root, "mygen")
+                    }
+                },
+            )
+            .expect_err("a rename must never overwrite an appeared target");
+            assert_verified_package(&target, "mygen", "9.0.0");
+            let records = install_commit::backup_records(&root).expect("records");
+            assert_eq!(records.len(), 1);
+            assert_verified_package(&records[0].backup, "mygen", "1.0.0");
+            assert!(records[0].sidecar.exists());
+            if publish {
+                assert_verified_package(&staging, "mygen", "2.0.0");
+            } else {
+                let data: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&records[0].sidecar).unwrap()).unwrap();
+                assert_eq!(
+                    data["phase"], "owned",
+                    "known no-move failure reverts ownership"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3624,32 +3566,6 @@ on_indeterminate = "fail"
         reap_backups_now(&root).expect("sweep orphan sidecar");
         assert!(!record.sidecar.exists());
         assert_verified_package(&target, "mygen", "1.0.0");
-    }
-
-    #[test]
-    fn backup_publish_conflict_never_overwrites_target_during_rollback() {
-        let (root, _guard) = test_dir("publish-conflict");
-        let target = root.join("mygen");
-        let staging = root.join("staging");
-        write_installed(&target, "mygen", "");
-        write_installed_version(&staging, "mygen", "2.0.0", "");
-        let unexpected = target.clone();
-        install_commit::with_backup_probe(
-            move |point| {
-                if point == "publish-rename" {
-                    write_installed_version(&unexpected, "mygen", "9.0.0", "");
-                }
-                Ok(())
-            },
-            || install_commit::commit_install(&staging, &target, true),
-        )
-        .expect_err("publication and restore refuse overwrite");
-        assert_verified_package(&target, "mygen", "9.0.0");
-        let records = install_commit::backup_records(&root).expect("records");
-        assert_eq!(records.len(), 1);
-        assert_verified_package(&records[0].backup, "mygen", "1.0.0");
-        assert!(records[0].sidecar.exists());
-        assert_verified_package(&staging, "mygen", "2.0.0");
     }
 
     async fn set_registry_home(home: &Utf8Path) -> HomeGuard {

@@ -31,7 +31,7 @@ test exists under that path — not the substance of its assertions.
 | F13c | Budget boundary exact succeeds and over fails | `engine::tests::budget_boundary_exact_succeeds_and_over_fails` |
 | F14a | Backup with missing target recovers before sweep | `cli::install::tests::backup_maintenance_excludes_live_commits_and_retains_unknown_ownership` |
 | F14b | Fresh marked backup survives foreign sweep | `cli::install::tests::backup_maintenance_excludes_live_commits_and_retains_unknown_ownership` |
-| F14c | Corrupt marked backup is never swept | `cli::install::tests::backup_maintenance_excludes_live_commits_and_retains_unknown_ownership` |
+| F14c | Corrupt marked backup is never swept | `cli::install::tests::backup_metadata_is_bounded_typed_exact_and_legacy_is_unknown` |
 | F14d | Failed commit restores old version and converges on rerun | `cli::install::tests::failed_commit_restores_old_version_and_converges_on_rerun` |
 | F14e | Backup recovery and sweeping exclude live commits; unknown ownership is retained | `cli::install::tests::backup_maintenance_excludes_live_commits_and_retains_unknown_ownership` |
 | F14f | Lock-open failure refuses backup deletion | `cli::install::tests::backup_maintenance_skips_contended_locks_and_refuses_unavailable_ones` |
