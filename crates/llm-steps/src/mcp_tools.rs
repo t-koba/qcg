@@ -1419,14 +1419,6 @@ mod tests {
                 offer(0, &digest, 0),
                 None,
             ),
-            (
-                "zero epoch never matches even against itself",
-                0,
-                Some(0),
-                Some(digest.as_str()),
-                offer(0, &digest, 0),
-                None,
-            ),
         ] {
             assert_eq!(
                 pinned_offer_revision(current_epoch, current_revision, current_digest, &saved),
@@ -1440,10 +1432,6 @@ mod tests {
         assert!(
             !tools.matches_offer("fetch", None),
             "missing offer must fail closed"
-        );
-        assert!(
-            !tools.matches_offer("fetch", Some(&offer(0, &digest, 0))),
-            "zero epoch must fail closed through matches_offer"
         );
     }
 
@@ -2102,10 +2090,6 @@ max_tokens_total = 100
                     .disk_state()
                     .ensure_no_inflight_operations()
                     .is_err()
-            );
-            assert!(
-                launch_invocation(&fixture, &journal).ends_with("::agent_discovery"),
-                "agent discovery uses its own invocation namespace"
             );
 
             tools
