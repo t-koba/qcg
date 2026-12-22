@@ -300,23 +300,7 @@ impl StepExecutor for LlmAgentStep {
         // is restored from the run-private sidecar when it verifies
         // against the stored confirmation digest. Unverifiable payloads
         // stay redacted and fail closed downstream.
-        let resumed_pending: Option<ChatToolCall> = checkpoint.as_ref().and_then(|stored| {
-            let pending = stored.pending_side_effect.clone()?;
-            let operation_id = engine::operation_id_for(&ctx.run.run_id, &node.id, &pending.id);
-            let sidecar = ctx
-                .run
-                .load_pending_tool_payload(node, &operation_id)
-                .ok()
-                .flatten();
-            Some(crate::agent_runtime::restore_pending_call_from_sidecar(
-                &params.tools,
-                node,
-                &ctx.run.run_id,
-                &pending,
-                stored.pending_confirm.as_ref(),
-                sidecar.as_ref(),
-            ))
-        });
+        let resumed_pending = resumed_pending_call(ctx, node, &params.tools, checkpoint.as_ref());
         verify_suspended_builtin(node, checkpoint.as_ref())?;
         // Answered MCP call resumes without an LLM round-trip so the exact
         // suspended call (same call id) continues its journaled
@@ -1434,6 +1418,34 @@ fn verify_suspended_builtin(
         ));
     }
     Ok(())
+}
+
+/// The stored side effect to re-issue first, if any. The journaled pending
+/// call is redacted, so the exact payload is restored from the run-private
+/// sidecar when it verifies against the stored confirmation digest;
+/// unverifiable payloads stay redacted and fail closed downstream.
+fn resumed_pending_call(
+    ctx: &mut StepContext<'_>,
+    node: &NodeDef,
+    tools: &[ToolDecl],
+    checkpoint: Option<&AgentCheckpoint>,
+) -> Option<ChatToolCall> {
+    let stored = checkpoint?;
+    let pending = stored.pending_side_effect.clone()?;
+    let operation_id = engine::operation_id_for(&ctx.run.run_id, &node.id, &pending.id);
+    let sidecar = ctx
+        .run
+        .load_pending_tool_payload(node, &operation_id)
+        .ok()
+        .flatten();
+    Some(crate::agent_runtime::restore_pending_call_from_sidecar(
+        tools,
+        node,
+        &ctx.run.run_id,
+        &pending,
+        stored.pending_confirm.as_ref(),
+        sidecar.as_ref(),
+    ))
 }
 
 /// Pending-call fields of an agent checkpoint: everything that identifies
