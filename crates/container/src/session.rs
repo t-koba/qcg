@@ -1901,53 +1901,10 @@ mod tests {
     }
 
     #[test]
-    fn reap_poll_decision_distinguishes_pending_reaped_and_dedupes_failures() {
-        // Pure classification: pending stays silent, reaped drops, the first
-        // (or changed) wait failure logs once, repeats stay silent.
-        let first = WaitSnapshot::Failed {
-            kind: io::ErrorKind::Other,
-            os_error: None,
-        };
-        assert_eq!(
-            decide_reap_poll(first, None),
-            (
-                ReapDecision::WaitFailedNew,
-                Some((io::ErrorKind::Other, None))
-            )
-        );
-        // Same signature repeats silently; the stored signature is kept.
-        assert_eq!(
-            decide_reap_poll(first, Some((io::ErrorKind::Other, None))),
-            (
-                ReapDecision::WaitFailedRepeat,
-                Some((io::ErrorKind::Other, None))
-            )
-        );
-        // A changed kind is a distinct error and logs again.
-        let changed_kind = WaitSnapshot::Failed {
-            kind: io::ErrorKind::Interrupted,
-            os_error: None,
-        };
-        assert_eq!(
-            decide_reap_poll(changed_kind, Some((io::ErrorKind::Other, None))),
-            (
-                ReapDecision::WaitFailedNew,
-                Some((io::ErrorKind::Interrupted, None))
-            )
-        );
-        // A changed OS code is distinct even with the same kind.
-        let with_code = WaitSnapshot::Failed {
-            kind: io::ErrorKind::Other,
-            os_error: Some(5),
-        };
-        assert_eq!(
-            decide_reap_poll(with_code, Some((io::ErrorKind::Other, None))),
-            (
-                ReapDecision::WaitFailedNew,
-                Some((io::ErrorKind::Other, Some(5)))
-            )
-        );
-        // Pending and reaped never disturb the remembered failure.
+    fn non_failing_polls_preserve_the_remembered_wait_failure() {
+        // A still-running or reaped poll must not clear the remembered
+        // failure, or the same error would be logged twice. These rows are
+        // also the only constructors of the declared non-failing snapshots.
         let remembered = Some((io::ErrorKind::Other, Some(5)));
         assert_eq!(
             decide_reap_poll(WaitSnapshot::Pending, remembered),
@@ -2018,7 +1975,7 @@ mod tests {
             "wait failure must identify the pid, got: {logs}"
         );
         assert!(
-            logs.contains("failure_kind") || logs.contains("error_kind"),
+            logs.contains("error_kind"),
             "wait failure must carry the typed kind, got: {logs}"
         );
         assert!(
@@ -2060,6 +2017,31 @@ mod tests {
             repeat_remaining, 2,
             "repeat poll retains the failing and pending entries"
         );
+
+        // A distinct wait error logs again instead of being suppressed by the
+        // remembered signature.
+        for (kind, os_error) in [
+            (io::ErrorKind::Interrupted, None),
+            (io::ErrorKind::Other, Some(5)),
+        ] {
+            let entry = pending
+                .iter_mut()
+                .find(|entry| entry.child.pid() == Some(FAIL_PID))
+                .expect("the failing entry must stay retained");
+            entry.child = ReapChild::TestFailing {
+                pid: Some(FAIL_PID),
+                kind,
+                os_error,
+            };
+            let logs = capture_warns(|| {
+                reap_poll(&mut pending);
+            });
+            assert_eq!(
+                logs.matches("container_child_wait_failed").count(),
+                1,
+                "a changed wait error must log once, got: {logs}"
+            );
+        }
     }
 }
 
