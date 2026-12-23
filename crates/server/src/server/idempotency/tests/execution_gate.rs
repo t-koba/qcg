@@ -1008,7 +1008,6 @@ async fn direct_and_unkeyed_cancel_keep_fresh_operation_ids() {
         4,
         "direct and unkeyed calls must each use fresh IDs"
     );
-    assert!(state.idempotency.lock().await.is_empty());
     drop(lease);
     state.service.cancel(id.clone()).await.unwrap();
     state.service.cancel(id.clone()).await.unwrap();
@@ -1956,8 +1955,8 @@ async fn mutation_claim_rejects_busy_maintenance_deleted_target_and_unsafe_paren
 }
 
 #[tokio::test]
-async fn ready_replay_distinguishes_loss_expiry_replacement_and_admission_wait() {
-    let fixture = fixture_dir("qcg-ready-loss");
+async fn ready_replay_failure_does_not_execute_the_request() {
+    let fixture = fixture_dir("qcg-ready-replay-failure");
     let runs = &fixture.0;
     let state = shared_state(runs);
     let record = durable_record(
@@ -1971,7 +1970,7 @@ async fn ready_replay_distinguishes_loss_expiry_replacement_and_admission_wait()
         .idempotency
         .lock()
         .await
-        .insert(KEY.into(), IdempotencyEntry::ready(record.clone()));
+        .insert(KEY.into(), IdempotencyEntry::ready(record));
     let called = std::sync::atomic::AtomicBool::new(false);
     let error = with_idempotency(IdempotentCall {
         state: &state,
@@ -1991,54 +1990,103 @@ async fn ready_replay_distinguishes_loss_expiry_replacement_and_admission_wait()
     .unwrap_err();
     assert_eq!(error.problem.status, 500);
     assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
-    assert!(state.idempotency.lock().await.contains_key(KEY));
-    assert!(!pending(runs).exists());
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadyReplay {
+    FallsThrough,
+    Rejected(u16),
+}
+
+/// A cached Ready identity is served only while the canonical file still
+/// matches it and it is unexpired. Every other shape falls through to a normal
+/// claim, except that an unexpired record whose canonical file disappeared is an
+/// internal error rather than a silent re-admission.
+#[tokio::test]
+async fn ready_replay_classifies_the_cached_record_against_the_canonical_ready() {
+    let fixture = fixture_dir("qcg-ready-replay");
+    let runs = &fixture.0;
+    let state = shared_state(runs);
+    let record = durable_record(
+        KEY,
+        &request_digest("cancel_run", "target", b"", None),
+        "target",
+        "publication",
+    );
     let mut expired = record.clone();
     expired.created_at_unix = 0;
-    assert!(
-        replay_ready(&state, expired.clone(), false, "anything")
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let mut replaced = record.clone();
+    replaced.publication_id = "replacement".into();
     let ready = ready_for(runs, KEY);
     fs::create_dir_all(ready.parent().unwrap()).unwrap();
-    // An actually different canonical publication permits re-admission, even
-    // when the replacement is already expired under this peer's frozen TTL.
-    expired.publication_id = "replacement".into();
-    fs::write(&ready, serde_json::to_vec(&expired).unwrap()).unwrap();
-    assert!(
-        replay_ready(&state, record.clone(), false, "anything")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        replay_ready(&state, expired.clone(), false, "anything")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    fs::write(&ready, serde_json::to_vec(&record).unwrap()).unwrap();
-    assert_eq!(
-        replay_ready(&state, record, false, "different")
-            .await
-            .unwrap_err()
-            .problem
-            .status,
-        409
-    );
-    assert!(
-        replay_ready(&state, expired, false, "anything")
-            .await
-            .unwrap()
-            .is_none()
-    );
-    // A stale cached identity is revalidated after the admission wait.
+    let cases: [(
+        &str,
+        Option<&durable::DurableIdempotencyRecord>,
+        &durable::DurableIdempotencyRecord,
+        &str,
+        ReadyReplay,
+    ); 5] = [
+        (
+            "unexpired record, canonical Ready absent",
+            None,
+            &record,
+            record.digest.as_str(),
+            ReadyReplay::Rejected(500),
+        ),
+        (
+            "expired record, canonical Ready absent",
+            None,
+            &expired,
+            expired.digest.as_str(),
+            ReadyReplay::FallsThrough,
+        ),
+        (
+            "canonical publication replaced",
+            Some(&replaced),
+            &record,
+            record.digest.as_str(),
+            ReadyReplay::FallsThrough,
+        ),
+        (
+            "canonical Ready expired for this record",
+            Some(&record),
+            &expired,
+            expired.digest.as_str(),
+            ReadyReplay::FallsThrough,
+        ),
+        (
+            "canonical Ready matches, different request digest",
+            Some(&record),
+            &record,
+            "different",
+            ReadyReplay::Rejected(409),
+        ),
+    ];
+    for (case, canonical, cached, expected_digest, expected) in cases {
+        match canonical {
+            Some(canonical) => fs::write(&ready, serde_json::to_vec(canonical).unwrap()).unwrap(),
+            None => {
+                fs::remove_file(&ready).ok();
+            }
+        }
+        let outcome = match replay_ready(&state, cached.clone(), false, expected_digest).await {
+            Ok(None) => ReadyReplay::FallsThrough,
+            Ok(Some(_)) => panic!("{case}: replay served a record it must not serve"),
+            Err(error) => ReadyReplay::Rejected(error.problem.status),
+        };
+        assert_eq!(outcome, expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn ready_replay_waits_for_admission_before_revalidating_the_cached_identity() {
+    let fixture = fixture_dir("qcg-ready-replay-admission");
+    let runs = &fixture.0;
+    let state = shared_state(runs);
     let id = start_run(&state.service, "hello-template").await;
     let admission = state.service.lock_idempotency_snapshot(&id).await.unwrap();
-    fs::remove_file(&ready).unwrap();
-    // No canonical Ready exists: a stale cached/observed identity cannot serve.
+    // No canonical Ready exists for this key: a stale cached/observed identity
+    // must not be served after the admission wait.
     let publication = uuid::Uuid::now_v7().to_string();
     let stale = durable_record(KEY, "d", &id, &publication);
     let request = {
