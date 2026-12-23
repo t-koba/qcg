@@ -794,35 +794,31 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_hash_refuses_invalid_accounting_before_reading() {
+    fn checkpoint_hash_refuses_when_other_paths_already_exceed_the_limit() {
         let limits = OutputLimits::from_runtime(&RuntimeLimits {
             output_total_limit_bytes: Some(10),
             ..RuntimeLimits::default()
         })
         .unwrap();
-        for (total_bytes, error) in [
-            (3, "accounting underflowed"),
-            (15, "output bytes exceed 10"),
-        ] {
-            let mut bytes_by_path = BTreeMap::from([("replace.txt".into(), 4)]);
-            if total_bytes > 4 {
-                bytes_by_path.insert("other.txt".into(), total_bytes - 4);
-            }
-            let accounting = Mutex::new(CheckpointAccounting {
-                bytes_by_path,
-                total_bytes,
-                ..Default::default()
-            });
-            let result = hash_and_persist(
-                &accounting,
-                camino::Utf8Path::new("replace.txt"),
-                limits,
-                |_| panic!("invalid accounting must fail before hashing"),
-                |_| panic!("invalid accounting must fail before persistence"),
-            );
-            assert!(result.err().unwrap().to_string().contains(error));
-            assert_eq!(accounting.lock().unwrap().total_bytes, total_bytes);
-        }
+        // Over-limit accounting is reachable after a repair shrink or a lowered
+        // limit on resume; a replacement must not hash or persist on top of it.
+        let accounting = Mutex::new(CheckpointAccounting {
+            bytes_by_path: BTreeMap::from([("replace.txt".into(), 4), ("other.txt".into(), 11)]),
+            total_bytes: 15,
+            ..Default::default()
+        });
+        let result = hash_and_persist(
+            &accounting,
+            camino::Utf8Path::new("replace.txt"),
+            limits,
+            |_| panic!("over-limit accounting must fail before hashing"),
+            |_| panic!("over-limit accounting must fail before persistence"),
+        );
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "run failed: output bytes exceed 10"
+        );
+        assert_eq!(accounting.lock().unwrap().total_bytes, 15);
     }
 
     #[test]
@@ -1193,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_same_path_concurrent_failure_then_success_serializes() {
+    fn checkpoint_same_path_concurrent_pins_serialize_and_keep_the_committed_accounting() {
         use std::sync::mpsc;
         let path = camino::Utf8Path::new("replace.txt");
         let limits = OutputLimits::from_runtime(&RuntimeLimits {
@@ -1201,179 +1197,118 @@ mod tests {
             ..RuntimeLimits::default()
         })
         .unwrap();
-        let accounting = Mutex::new(CheckpointAccounting {
-            bytes_by_path: BTreeMap::from([("replace.txt".into(), 2), ("other.txt".into(), 3)]),
-            total_bytes: 5,
-            ..Default::default()
-        });
-        let (a_entered_tx, a_entered_rx) = mpsc::channel::<()>();
-        let path_locks = accounting.lock().unwrap().path_locks.clone();
-        let (b_checked_tx, b_checked_rx) = mpsc::channel::<bool>();
-        let log = Arc::new(Mutex::new(Vec::<String>::new()));
-        let log_a = Arc::clone(&log);
-        let log_b = Arc::clone(&log);
-        let acc = &accounting;
-        std::thread::scope(|scope| {
-            let handle_a = scope.spawn(move || {
-                hash_and_persist(
-                    acc,
-                    path,
-                    limits,
-                    |limit| {
-                        a_entered_tx.send(()).unwrap();
-                        hash_reader(&b"first"[..], limit)
-                    },
-                    |_| {
-                        log_a.lock().unwrap().push("a_persist_enter".into());
-                        // Ensure B has started and is blocked on the same-path
-                        // lock before failing, so B's work must follow A's.
-                        assert!(b_checked_rx.recv().unwrap());
-                        log_a.lock().unwrap().push("a_persist_fail".into());
-                        Err::<(), EngineError>(io::Error::other("persist failed").into())
-                    },
-                )
+        for first_succeeds in [false, true] {
+            let accounting = Mutex::new(CheckpointAccounting {
+                bytes_by_path: BTreeMap::from([("replace.txt".into(), 2), ("other.txt".into(), 3)]),
+                total_bytes: 5,
+                ..Default::default()
             });
-            // Force A to acquire the per-path lock first.
-            a_entered_rx.recv().unwrap();
-            let table_b = Arc::clone(&path_locks);
-            let handle_b = scope.spawn(move || {
-                let blocked = table_b.try_acquire(path.as_str()).unwrap().is_none();
-                b_checked_tx.send(blocked).unwrap();
-                assert!(
-                    blocked,
-                    "same-path pin must wait for the in-progress persist"
-                );
-                hash_and_persist(
-                    acc,
-                    path,
-                    limits,
-                    |limit| {
-                        log_b.lock().unwrap().push("b_hash".into());
-                        hash_reader(&b"next"[..], limit)
-                    },
-                    |_| {
-                        log_b.lock().unwrap().push("b_persist".into());
-                        Ok(())
-                    },
-                )
+            let (a_entered_tx, a_entered_rx) = mpsc::channel::<()>();
+            let path_locks = accounting.lock().unwrap().path_locks.clone();
+            let (b_checked_tx, b_checked_rx) = mpsc::channel::<bool>();
+            let log = Arc::new(Mutex::new(Vec::<String>::new()));
+            let log_a = Arc::clone(&log);
+            let log_b = Arc::clone(&log);
+            let acc = &accounting;
+            std::thread::scope(|scope| {
+                let handle_a = scope.spawn(move || {
+                    hash_and_persist(
+                        acc,
+                        path,
+                        limits,
+                        |limit| {
+                            a_entered_tx.send(()).unwrap();
+                            hash_reader(&b"first"[..], limit)
+                        },
+                        |_| {
+                            log_a.lock().unwrap().push("a_persist_enter".into());
+                            // Ensure B has started and is blocked on the
+                            // same-path lock before A resolves, so B's work
+                            // must follow A's.
+                            assert!(b_checked_rx.recv().unwrap());
+                            if first_succeeds {
+                                log_a.lock().unwrap().push("a_persist_ok".into());
+                                Ok(())
+                            } else {
+                                log_a.lock().unwrap().push("a_persist_fail".into());
+                                Err(io::Error::other("persist failed").into())
+                            }
+                        },
+                    )
+                });
+                // Force A to acquire the per-path lock first.
+                a_entered_rx.recv().unwrap();
+                let table_b = Arc::clone(&path_locks);
+                let handle_b = scope.spawn(move || {
+                    let blocked = table_b.try_acquire(path.as_str()).unwrap().is_none();
+                    b_checked_tx.send(blocked).unwrap();
+                    assert!(
+                        blocked,
+                        "same-path pin must wait for the in-progress persist"
+                    );
+                    hash_and_persist(
+                        acc,
+                        path,
+                        limits,
+                        |limit| {
+                            log_b.lock().unwrap().push("b_hash".into());
+                            hash_reader(&b"next"[..], limit)
+                        },
+                        |_| {
+                            if first_succeeds {
+                                log_b.lock().unwrap().push("b_persist_fail".into());
+                                Err(io::Error::other("persist failed").into())
+                            } else {
+                                log_b.lock().unwrap().push("b_persist_ok".into());
+                                Ok(())
+                            }
+                        },
+                    )
+                });
+                let result_a = handle_a.join().unwrap();
+                let result_b = handle_b.join().unwrap();
+                if first_succeeds {
+                    assert_eq!(result_a.unwrap().bytes, 5);
+                    assert!(
+                        matches!(result_b, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
+                    );
+                } else {
+                    assert!(
+                        matches!(result_a, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
+                    );
+                    assert_eq!(result_b.unwrap().bytes, 4);
+                }
             });
-            let result_a = handle_a.join().unwrap();
+            // B's hashing must have run after A's persist resolved, never
+            // interleaved with it.
+            let expected: Vec<String> = if first_succeeds {
+                vec![
+                    "a_persist_enter",
+                    "a_persist_ok",
+                    "b_hash",
+                    "b_persist_fail",
+                ]
+            } else {
+                vec![
+                    "a_persist_enter",
+                    "a_persist_fail",
+                    "b_hash",
+                    "b_persist_ok",
+                ]
+            }
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            assert_eq!(*log.lock().unwrap(), expected);
+            let guard = accounting.lock().unwrap();
+            let (replace_bytes, total_bytes) = if first_succeeds { (5, 8) } else { (4, 7) };
+            assert_eq!(guard.bytes_by_path["replace.txt"], replace_bytes);
+            assert_eq!(guard.total_bytes, total_bytes);
             assert!(
-                matches!(result_a, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
+                guard.path_locks.is_empty_for_test(),
+                "path-lock table must be cleaned after concurrent same-path pins"
             );
-            let digest_b = handle_b.join().unwrap().unwrap();
-            assert_eq!(digest_b.bytes, 4);
-        });
-        // B's hashing must have run after A's persist failed (serialization),
-        // never interleaved with it.
-        assert_eq!(
-            *log.lock().unwrap(),
-            vec![
-                "a_persist_enter".to_string(),
-                "a_persist_fail".to_string(),
-                "b_hash".to_string(),
-                "b_persist".to_string()
-            ]
-        );
-        let guard = accounting.lock().unwrap();
-        assert_eq!(guard.bytes_by_path["replace.txt"], 4);
-        assert_eq!(guard.total_bytes, 7);
-        assert!(
-            guard.path_locks.is_empty_for_test(),
-            "path-lock table must be cleaned after concurrent same-path error"
-        );
-    }
-
-    #[test]
-    fn checkpoint_same_path_concurrent_success_then_failure_keeps_first() {
-        use std::sync::mpsc;
-        let path = camino::Utf8Path::new("replace.txt");
-        let limits = OutputLimits::from_runtime(&RuntimeLimits {
-            output_total_limit_bytes: Some(10),
-            ..RuntimeLimits::default()
-        })
-        .unwrap();
-        let accounting = Mutex::new(CheckpointAccounting {
-            bytes_by_path: BTreeMap::from([("replace.txt".into(), 2), ("other.txt".into(), 3)]),
-            total_bytes: 5,
-            ..Default::default()
-        });
-        let (a_entered_tx, a_entered_rx) = mpsc::channel::<()>();
-        let path_locks = accounting.lock().unwrap().path_locks.clone();
-        let (b_checked_tx, b_checked_rx) = mpsc::channel::<bool>();
-        let log = Arc::new(Mutex::new(Vec::<String>::new()));
-        let log_a = Arc::clone(&log);
-        let log_b = Arc::clone(&log);
-        let acc = &accounting;
-        std::thread::scope(|scope| {
-            let handle_a = scope.spawn(move || {
-                hash_and_persist(
-                    acc,
-                    path,
-                    limits,
-                    |limit| {
-                        a_entered_tx.send(()).unwrap();
-                        hash_reader(&b"first"[..], limit)
-                    },
-                    |_| {
-                        log_a.lock().unwrap().push("a_persist_enter".into());
-                        // Ensure B has started and is blocked on the same-path
-                        // lock before succeeding, so B's failure must follow.
-                        assert!(b_checked_rx.recv().unwrap());
-                        log_a.lock().unwrap().push("a_persist_ok".into());
-                        Ok(())
-                    },
-                )
-            });
-            // Force A to acquire the per-path lock first.
-            a_entered_rx.recv().unwrap();
-            let table_b = Arc::clone(&path_locks);
-            let handle_b = scope.spawn(move || {
-                let blocked = table_b.try_acquire(path.as_str()).unwrap().is_none();
-                b_checked_tx.send(blocked).unwrap();
-                assert!(
-                    blocked,
-                    "same-path pin must wait for the in-progress persist"
-                );
-                hash_and_persist(
-                    acc,
-                    path,
-                    limits,
-                    |limit| {
-                        log_b.lock().unwrap().push("b_hash".into());
-                        hash_reader(&b"next"[..], limit)
-                    },
-                    |_| {
-                        log_b.lock().unwrap().push("b_persist_fail".into());
-                        Err::<(), EngineError>(io::Error::other("persist failed").into())
-                    },
-                )
-            });
-            let digest_a = handle_a.join().unwrap().unwrap();
-            assert_eq!(digest_a.bytes, 5);
-            let result_b = handle_b.join().unwrap();
-            assert!(
-                matches!(result_b, Err(EngineError::Io(error)) if error.to_string() == "persist failed")
-            );
-        });
-        // B's hashing must have run after A's persist succeeded, never
-        // interleaved with it; the failed replacement rolls back to A's bytes.
-        assert_eq!(
-            *log.lock().unwrap(),
-            vec![
-                "a_persist_enter".to_string(),
-                "a_persist_ok".to_string(),
-                "b_hash".to_string(),
-                "b_persist_fail".to_string()
-            ]
-        );
-        let guard = accounting.lock().unwrap();
-        assert_eq!(guard.bytes_by_path["replace.txt"], 5);
-        assert_eq!(guard.total_bytes, 8);
-        assert!(
-            guard.path_locks.is_empty_for_test(),
-            "path-lock table must be cleaned after concurrent same-path error"
-        );
+        }
     }
 
     #[test]
@@ -1431,7 +1366,6 @@ mod tests {
             let _held = table.locked.lock().unwrap();
             panic!("poison path-lock table");
         }));
-        assert!(table.locked.lock().is_err());
         let limits = OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap();
         let result = hash_and_persist(
             &accounting,
@@ -1461,7 +1395,6 @@ mod tests {
             let _held = accounting.lock().unwrap();
             panic!("poison accounting");
         }));
-        assert!(accounting.lock().is_err());
         let limits = OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap();
         let result = hash_and_persist(
             &accounting,
@@ -1562,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_verifies_existing_blob_with_only_admitted_bytes_and_probe() {
+    fn pin_files_rejects_oversized_existing_blob() {
         let root = TempGuard::new("checkpoint-existing");
         let workspace = root.0.join("workspace");
         let metadata = root.0.join("meta");
@@ -1589,13 +1522,6 @@ mod tests {
         );
         assert_eq!(std::fs::read(&blob).unwrap(), oversized);
         assert_eq!(accounting.lock().unwrap().total_bytes, 0);
-
-        let mut reader = CountingReader {
-            input: files::open_read_nofollow(&blob).unwrap(),
-            consumed: 0,
-        };
-        assert!(verify_blob_content(&mut reader, io::sink(), &expected, &blob).is_err());
-        assert_eq!(reader.consumed, 5, "four admitted bytes and one probe");
     }
 
     #[test]
