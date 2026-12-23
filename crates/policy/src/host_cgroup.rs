@@ -191,13 +191,6 @@ pub struct HostCgroupScope {
     pub boot_id: String,
 }
 
-impl HostCgroupScope {
-    /// Whether `candidate` is strictly inside this scope's delegated parent.
-    pub fn authorizes(&self, candidate: &Path) -> bool {
-        candidate == self.run_root || is_strictly_inside(&self.run_root, candidate)
-    }
-}
-
 /// Durable binding retained in `meta/host-cgroup.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCgroupBinding {
