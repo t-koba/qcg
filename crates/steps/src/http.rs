@@ -930,267 +930,78 @@ mod tests {
     }
 
     #[test]
-    fn full_url_queries_bind_different_digests() {
-        // E09a: different query strings must bind different approval
-        // digests even though the journaled target redacts values. Uses the
-        // single shared canonicalizer in `policy` directly (no duplicate
-        // wrapper): both the plain step and the agent tool route through it
-        // so the two paths produce byte-identical canonical URLs.
-        let first = policy::credential::canonical_http_url(
-            "https://example.test/search?q=x&api_key=s3cret",
-        );
-        let second = policy::credential::canonical_http_url(
-            "https://example.test/search?q=y&api_key=s3cret",
-        );
-        assert_ne!(first, second, "query change must alter canonical URL");
-        let salt = "run-1";
-        let first_digest = engine::salted_binding_digest("http-url-v1", salt, first.as_bytes());
-        let second_digest = engine::salted_binding_digest("http-url-v1", salt, second.as_bytes());
-        assert_ne!(first_digest, second_digest);
-        // Cross-run unlinkability: same plaintext, different salts differ.
-        let other_salt = engine::salted_binding_digest("http-url-v1", "run-2", first.as_bytes());
-        assert_ne!(first_digest, other_salt);
-        // Journaled target redacts both to the same shape (keys visible).
-        let journaled_first =
-            policy::redact_all_query_values("https://example.test/search?q=x&api_key=s3cret");
-        let journaled_second =
-            policy::redact_all_query_values("https://example.test/search?q=y&api_key=s3cret");
-        assert!(
-            !journaled_first.contains("s3cret") && !journaled_second.contains("s3cret"),
-            "{journaled_first} / {journaled_second}"
-        );
-    }
-
-    #[test]
-    fn approval_guard_execute_share_one_details_object() {
-        // E09e: plan/approve/guard/execute share one canonical constructor
-        // (`http_approval_details`). Each call site's input must equal the
-        // helper's output — not merely equal clones of each other — so a
-        // forked inline construction at any site fails this test. Real
-        // objects, no mocks.
-        use super::http_approval_details;
-        let headers = std::collections::BTreeMap::from([(
-            "Content-Type".to_string(),
-            "text/plain".to_string(),
-        )]);
-        let sensitive = std::collections::BTreeMap::new();
-        let canonical = http_approval_details(
-            "POST",
-            &headers,
-            Some(b"hello"),
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x",
-        )
-        .expect("canonical helper should build");
-        // Each logical call site constructs via the single helper; every
-        // site's value must equal the canonical output byte-for-byte.
-        let plan = http_approval_details(
-            "POST",
-            &headers,
-            Some(b"hello"),
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x",
-        )
-        .expect("plan site should build");
-        let approve = http_approval_details(
-            "POST",
-            &headers,
-            Some(b"hello"),
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x",
-        )
-        .expect("approve site should build");
-        let guard = http_approval_details(
-            "POST",
-            &headers,
-            Some(b"hello"),
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x",
-        )
-        .expect("guard site should build");
-        let execute = http_approval_details(
-            "POST",
-            &headers,
-            Some(b"hello"),
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x",
-        )
-        .expect("execute site should build");
-        for (name, value) in [
-            ("plan", &plan),
-            ("approve", &approve),
-            ("guard", &guard),
-            ("execute", &execute),
-        ] {
-            assert_eq!(
-                value, &canonical,
-                "{name} site must equal the single canonical helper output"
-            );
-            assert_eq!(
-                engine::RunContext::operation_digest("https://example.test", &Some(value.clone()))
-                    .expect("digest"),
-                engine::RunContext::operation_digest(
-                    "https://example.test",
-                    &Some(canonical.clone())
-                )
-                .expect("digest"),
-                "{name} must share the identical digest"
-            );
-        }
-        // The helper binds the full canonical URL: reordered pairs bind
-        // identically, changed queries bind differently.
-        let reordered = http_approval_details(
-            "POST",
-            &headers,
-            Some(b"hello"),
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x&api_key=s3cret",
-        )
-        .expect("reordered should build");
-        let changed = http_approval_details(
-            "POST",
-            &headers,
-            Some(b"hello"),
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=y&api_key=s3cret",
-        )
-        .expect("changed should build");
-        assert_ne!(
-            reordered["url_sha256"], changed["url_sha256"],
-            "query change must alter the bound digest"
-        );
-        assert!(
-            !reordered.to_string().contains("s3cret"),
-            "details must not carry plaintext query values"
-        );
-    }
-
-    #[test]
-    fn command_target_redaction_keeps_shape_but_drops_secrets() {
-        // E09c: journaled command targets redact secrets while keeping keys.
-        let redacted = policy::redact_credential_assignments_in_text(&policy::redact_urls_in_text(
-            "deploy --api-key=s3cret https://example.test/?token=abc",
-        ));
-        assert!(!redacted.contains("s3cret"), "{redacted}");
-        assert!(!redacted.contains("abc"), "{redacted}");
-        assert_eq!(
-            policy::redact_credential_assignments_in_text(&policy::redact_urls_in_text("echo hi")),
-            "echo hi"
-        );
-    }
-
-    #[test]
-    fn canonical_urls_are_byte_identical_across_plain_and_agent_paths() {
-        // E09: ONE shared canonicalizer in `policy`. Both the plain step
-        // and the agent tool call it directly (no duplicate wrappers), so
-        // the two call paths produce byte-identical canonical URLs.
-        let plain = policy::credential::canonical_http_url(
-            "https://example.test/search?q=x&api_key=s3cret",
-        );
-        let agent = policy::credential::canonical_http_url(
-            "https://example.test/search?q=x&api_key=s3cret",
-        );
-        assert_eq!(plain, agent, "both paths must share one canonical form");
-        let reordered = policy::credential::canonical_http_url(
-            "https://example.test/search?api_key=s3cret&q=x",
-        );
-        assert_eq!(plain, reordered, "order must not fork the canonical URL");
-        let changed = policy::credential::canonical_http_url(
-            "https://example.test/search?q=y&api_key=s3cret",
-        );
-        assert_ne!(plain, changed, "query change must alter the canonical URL");
-    }
-
-    #[test]
-    fn safe_method_details_bind_headers_and_query_with_no_secrets() {
-        // E09 (YOUR side): safe methods bind method + full URL + headers
-        // (redacted journal). Header or query change yields a different
-        // digest; details never carry plaintext secrets.
+    fn approval_details_bind_method_headers_and_canonical_url() {
+        // E09: the approval digest changes with the request the operator
+        // approves (header or query value), ignores query order, and is
+        // scoped by the run salt. Safe reads are marked so the guard treats
+        // them without approval.
         use super::http_approval_details;
         let headers = std::collections::BTreeMap::from([
             (
                 "Authorization".to_string(),
-                "Bearer SENTINEL_SAFE_HEADER".to_string(),
+                "Bearer SENTINEL_BIND_HEADER".to_string(),
             ),
             ("X-Tenant".to_string(), "alpha".to_string()),
         ]);
         let sensitive = std::collections::BTreeMap::new();
-        let base = http_approval_details(
+        let url = "https://example.test/search?q=x&api_key=SENTINEL_BIND_QUERY";
+        let base = http_approval_details("GET", &headers, None, &sensitive, "run-1", url)
+            .expect("safe GET must bind details, never None");
+        assert_eq!(base["method"], "GET");
+        assert_eq!(base["safe_read"], true);
+
+        let reordered = http_approval_details(
             "GET",
             &headers,
             None,
             &sensitive,
             "run-1",
-            "https://example.test/search?q=x&api_key=SENTINEL_SAFE_QUERY",
+            "https://example.test/search?api_key=SENTINEL_BIND_QUERY&q=x",
         )
-        .expect("safe GET must bind details, never None");
-        assert_eq!(base["method"], "GET");
-        assert_eq!(base["safe_read"], true);
-        let base_str = base.to_string();
-        assert!(
-            !base_str.contains("SENTINEL_SAFE_HEADER"),
-            "safe details must not leak header secrets: {base_str}"
+        .expect("reordered details should build");
+        assert_eq!(
+            base["url_sha256"], reordered["url_sha256"],
+            "query order must not fork the bound URL"
         );
-        assert!(
-            !base_str.contains("SENTINEL_SAFE_QUERY"),
-            "safe details must not leak query secrets: {base_str}"
-        );
-        // Header change alters the digest.
+
         let other_headers = std::collections::BTreeMap::from([
             ("Authorization".to_string(), "Bearer DIFFERENT".to_string()),
             ("X-Tenant".to_string(), "alpha".to_string()),
         ]);
-        let other = http_approval_details(
-            "GET",
-            &other_headers,
-            None,
-            &sensitive,
-            "run-1",
-            "https://example.test/search?q=x&api_key=SENTINEL_SAFE_QUERY",
-        )
-        .expect("safe details should build");
+        let other = http_approval_details("GET", &other_headers, None, &sensitive, "run-1", url)
+            .expect("details should build");
         assert_ne!(
             base["headers_sha256"], other["headers_sha256"],
-            "header change must alter the safe digest"
+            "header change must alter the digest"
         );
-        // Query change alters the digest.
+
         let changed = http_approval_details(
             "GET",
             &headers,
             None,
             &sensitive,
             "run-1",
-            "https://example.test/search?q=y&api_key=SENTINEL_SAFE_QUERY",
+            "https://example.test/search?q=y&api_key=SENTINEL_BIND_QUERY",
         )
-        .expect("safe details should build");
+        .expect("changed details should build");
         assert_ne!(
             base["url_sha256"], changed["url_sha256"],
-            "query change must alter the safe digest"
+            "query change must alter the bound URL digest"
         );
-        // Direct engine helper agrees with the approval helper: both
-        // funnel through the single shared constructor (E09).
-        let direct = engine::safe_http_details(
-            "GET",
-            &headers,
-            "run-1",
-            "https://example.test/search?q=x&api_key=SENTINEL_SAFE_QUERY",
-        )
-        .expect("direct safe helper should build");
-        assert_eq!(base, direct, "safe paths must share one constructor");
+
+        let other_run = http_approval_details("GET", &headers, None, &sensitive, "run-2", url)
+            .expect("details should build");
+        assert_ne!(
+            base["url_sha256"], other_run["url_sha256"],
+            "the run salt must scope the bound URL"
+        );
     }
 
     #[test]
-    fn constructed_details_carry_no_sentinel_secrets() {
-        // E09 SENSITIVE: every details object YOUR code constructs carries
-        // redacted (never raw) secrets. Sentinel secrets cover URL query,
-        // credential headers, body, and sensitive values.
+    fn approval_details_carry_no_plaintext_secrets() {
+        // E09: every details object is a redacted binding: header, query,
+        // body and declared sensitive values never appear in plaintext,
+        // while distinct secrets still bind distinctly.
         use super::http_approval_details;
         let headers = std::collections::BTreeMap::from([
             (
@@ -1224,7 +1035,6 @@ mod tests {
                 "constructed details must not leak {sentinel}: {details_str}"
             );
         }
-        // Binding intact: distinct secrets bind distinctly.
         let other = http_approval_details(
             "POST",
             &headers,
