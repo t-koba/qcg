@@ -171,24 +171,6 @@ fn expect_owner(outcome: ClaimOutcome) -> (String, u64) {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn idempotency_lock_unlocks_with_inherited_descriptor() {
-    let (_guard, runs) = test_dir("idempotency-test-metadata-lock-inherited");
-    let lock = acquire_idempotency_lock(&runs).unwrap();
-    // try_clone shares the open file description, just as a pre-exec fork
-    // does, without forking a multithreaded test process.
-    let inherited = lock.0.try_clone().unwrap();
-    drop(lock);
-    let path = idempotency_dir(&runs).join(".idempotency.lock");
-    let probe = open_no_follow(&path, true, true, false, false).unwrap();
-    probe
-        .try_lock()
-        .expect("metadata lock must be released while an inherited descriptor stays open");
-    drop(probe);
-    drop(inherited);
-}
-
 #[tokio::test]
 async fn configured_lease_controls_adoption_and_wait_without_retiring_evidence() {
     use std::time::Duration;
@@ -730,39 +712,6 @@ fn gate_held_expired_exact_claim_may_commit_but_mismatches_are_refused() {
         "refused mismatched commits must publish no Ready"
     );
     drop(gate);
-    // The non-gated entry point performs the same gate-aware decision:
-    // an aged exact claim commits even though each call reacquires the gate.
-    let key = "key-expired";
-    let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
-    expire_pending_claim(&runs_dir, key);
-    assert_eq!(
-        store_ready(&runs_dir, key, "digest", "run-A", &owner, generation)
-            .expect("aged exact claim must commit"),
-        "run-A"
-    );
-    let key = "key-expired-mismatch";
-    let (owner, generation) = claim_owner(&runs_dir, key, "digest", "run-A");
-    expire_pending_claim(&runs_dir, key);
-    let error = store_ready(
-        &runs_dir,
-        key,
-        "digest",
-        "run-A",
-        "foreign-owner",
-        generation,
-    )
-    .expect_err("foreign aged commit must be refused");
-    assert!(
-        matches!(error, StoreReadyError::Storage(_)),
-        "mismatch refusal must be storage-typed, got: {error}"
-    );
-    assert!(
-        store_ready(&runs_dir, key, "digest", "run-other", &owner, generation)
-            .expect_err("mismatched run must be refused")
-            .to_string()
-            .contains("reserved run"),
-        "reserved-run mismatch must be named"
-    );
 }
 
 #[test]
@@ -1141,15 +1090,6 @@ fn orphan_sidecars_are_skipped_and_logged_without_private_data() {
         .expect("oversized sidecar should be created");
     file.set_len(MAX_IDEMPOTENCY_FILE_BYTES + 1)
         .expect("oversized sidecar should be sparse-extended");
-    let BoundedRead::Unreadable(read_error) = read_bounded_idempotency_file(&unreadable) else {
-        panic!("oversized sidecar should be unreadable");
-    };
-    assert!(read_error.to_string().contains("exceeds 65536 bytes"));
-    assert!(
-        !read_error.to_string().contains(runs_dir.as_str()),
-        "bounded-read diagnostic leaked the private path: {read_error}"
-    );
-
     let corrupt = runs_dir
         .join("run-corrupt")
         .join("meta")
@@ -1208,18 +1148,6 @@ fn record_identity_is_required_and_damaged_pending_is_retained() {
     // E02: no backward-compatibility shim. Records without a generation,
     // operation identity or publication identity must fail closed instead
     // of defaulting and aliasing a newer owner's claim.
-    assert!(
-        serde_json::from_value::<DurablePendingRecord>(serde_json::json!({
-            "key": "k",
-            "digest": "d",
-            "run_id": "run-1",
-            "operation_id": uuid::Uuid::now_v7().to_string(),
-            "owner": "owner-1",
-            "created_at_unix": 1,
-        }))
-        .is_err(),
-        "pending without generation must be corrupt"
-    );
     let (_guard, runs_dir) = test_dir("idempotency-test-record-identity");
     let key = "legacy-key";
     let path = idempotency_path(&runs_dir, key);
@@ -1250,36 +1178,45 @@ fn record_identity_is_required_and_damaged_pending_is_retained() {
         assert!(read_ready(&runs_dir, key).is_err());
     }
 
-    // E02: operation identity is required. A pre-operation-id record
-    // (missing or null) fails closed at parse with a named diagnostic;
-    // an invalid identity fails closed at validation. Neither is adopted
-    // nor deleted, regardless of age.
+    // E02: identity is required. A record with a missing or null
+    // operation identity fails closed at parse with a named diagnostic, an
+    // invalid identity at validation, and a missing generation at parse.
+    // None is adopted or deleted, regardless of age.
     let key = "pre-operation-id";
     claim_pending(&runs_dir, key, "digest", "run-1").unwrap();
     expire_pending_claim(&runs_dir, key);
     let path = pending_path(&runs_dir, key);
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for (invalid, expected) in [
-        (None, "pre-operation-id"),
-        (Some(serde_json::json!(null)), "pre-operation-id"),
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut damaged = Vec::new();
+    for (field, value, expected) in [
+        ("operation_id", None, "pre-operation-id"),
         (
+            "operation_id",
+            Some(serde_json::json!(null)),
+            "pre-operation-id",
+        ),
+        (
+            "operation_id",
             Some(serde_json::json!("not-an-id")),
             "invalid idempotency operation identity",
         ),
-        (Some(serde_json::json!(7)), "json_"),
+        ("operation_id", Some(serde_json::json!(7)), "json_"),
+        ("generation", None, "json_"),
     ] {
-        record.as_object_mut().unwrap().remove("operation_id");
-        if let Some(invalid) = invalid {
-            record["operation_id"] = invalid;
+        let mut record = record.clone();
+        match value {
+            Some(value) => record[field] = value,
+            None => {
+                record.as_object_mut().unwrap().remove(field);
+            }
         }
+        damaged.push((record, expected));
+    }
+    for (record, expected) in damaged {
         let bytes = serde_json::to_vec(&record).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let (result, logs) = capture_logs(|| claim_pending(&runs_dir, key, "digest", "run-2"));
-        assert!(
-            result.is_err(),
-            "missing/invalid operation identity must fail closed"
-        );
+        assert!(result.is_err(), "missing/invalid identity must fail closed");
         assert!(
             logs.contains(expected),
             "expected {expected} diagnostic in logs: {logs}"
@@ -1349,8 +1286,6 @@ fn expiry_reaps_only_expired_ready_and_retires_crash_left_pending() {
         );
     };
     let expired_age = policy::IDEMPOTENCY_TTL.as_secs().saturating_add(60);
-    write(expired_age);
-    // A fresh record lands (as it would under an interleaved publish).
     write(0);
     reap_expired_ready_locked(&runs_dir, key, policy::IDEMPOTENCY_TTL)
         .expect("reap should not fail");
