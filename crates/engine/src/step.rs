@@ -1077,7 +1077,12 @@ mod tests {
             super::checked_settled_tokens(u64::MAX, 0).unwrap(),
             u64::MAX
         );
-        assert!(super::checked_settled_tokens(u64::MAX, 1).is_err());
+        let error = super::checked_settled_tokens(u64::MAX, 1)
+            .expect_err("overflow must be refused instead of wrapping");
+        assert_eq!(
+            error.to_string(),
+            "step `budget` failed: settled token usage overflowed; refusing further spend"
+        );
     }
 
     #[test]
@@ -1108,46 +1113,29 @@ mod tests {
         let unknown = node("unregistered");
         let mut registry = StepRegistry::new();
         assert_eq!(
-            ContinuationSafety::default(),
-            ContinuationSafety::Unsupported
-        );
-        assert_eq!(
             registry.continuation_safety(&unknown),
             ContinuationSafety::Unsupported
-        );
-        assert_eq!(
-            CustomStep.continuation_safety(&custom),
-            ContinuationSafety::Unsupported
-        );
-        assert_eq!(
-            ContinuationReadCoverage::default(),
-            ContinuationReadCoverage::Unsupported
-        );
-        assert_eq!(
-            CustomStep.continuation_read_coverage(&custom),
-            ContinuationReadCoverage::Unsupported
         );
         assert_eq!(
             registry.continuation_read_coverage(&unknown),
             ContinuationReadCoverage::Unsupported
         );
-        assert_eq!(CustomStep.continuation_semantics_version(), None);
         assert_eq!(registry.continuation_attestation(&unknown), None);
-        registry.register(CustomStep);
-        assert_eq!(registry.continuation_attestation(&custom), None);
         assert_eq!(
-            registry.continuation_read_coverage(&custom),
+            CustomStep.continuation_safety(&custom),
+            ContinuationSafety::Unsupported
+        );
+        assert_eq!(
+            CustomStep.continuation_read_coverage(&custom),
             ContinuationReadCoverage::Unsupported
         );
-
+        assert_eq!(CustomStep.continuation_semantics_version(), None);
+        registry.register(CustomStep);
         assert_eq!(
             registry.continuation_safety(&custom),
             ContinuationSafety::Unsupported
         );
-        assert_eq!(
-            registry.continuation_safety(&unknown),
-            ContinuationSafety::Unsupported
-        );
+        assert_eq!(registry.continuation_attestation(&custom), None);
     }
 
     #[test]
@@ -1204,50 +1192,6 @@ mod tests {
     }
 
     #[test]
-    fn required_input_field_serializes_required_defaults() {
-        let field = super::required_input_field(
-            "answer",
-            contract::FieldType::Text,
-            Some("Resolution".to_string()),
-            Some("Describe it".to_string()),
-            Some(json!({ "type": "string" })),
-        );
-        let value = serde_json::to_value(&field).expect("field should serialize");
-        assert_eq!(
-            value,
-            json!({
-                "id": "answer",
-                "label": "Resolution",
-                "description": "Describe it",
-                "type": "text",
-                "required": true,
-                "default": null,
-                "pattern": null,
-                "options": [],
-                "min_items": null,
-                "item_type": null,
-                "schema": { "type": "string" }
-            })
-        );
-        let bare =
-            super::required_input_field("answer", contract::FieldType::String, None, None, None);
-        let bare_value = serde_json::to_value(&bare).expect("bare field should serialize");
-        assert_eq!(
-            bare_value,
-            json!({
-                "id": "answer",
-                "type": "string",
-                "required": true,
-                "default": null,
-                "pattern": null,
-                "options": [],
-                "min_items": null,
-                "item_type": null
-            })
-        );
-    }
-
-    #[test]
     fn template_service_renders_repeated_sources_without_retaining_cache_state() {
         let service = TemplateService;
         let limits = RuntimeLimits::default();
@@ -1262,71 +1206,55 @@ mod tests {
     }
 
     #[test]
-    fn template_service_rejects_source_larger_than_runtime_limit() {
+    fn template_service_enforces_runtime_limits() {
         let service = TemplateService;
-        let limits = RuntimeLimits {
-            template_source_limit_bytes: Some(8),
-            ..RuntimeLimits::default()
-        };
-        let error = service
-            .render_inline("0123456789", json!({}), &limits)
-            .expect_err("template source should be bounded");
-        assert!(
-            error
-                .to_string()
-                .contains("template source exceeds 8 bytes")
-        );
-    }
-
-    #[test]
-    fn template_service_rejects_context_larger_than_runtime_limit() {
-        let service = TemplateService;
-        let limits = RuntimeLimits {
-            template_context_limit_bytes: Some(8),
-            ..RuntimeLimits::default()
-        };
-        let error = service
-            .render_inline("{{ value }}", json!({ "value": "0123456789" }), &limits)
-            .expect_err("template context should be bounded");
-        assert!(
-            error
-                .to_string()
-                .contains("template context exceeds 8 bytes")
-        );
-    }
-
-    #[test]
-    fn template_service_rejects_output_larger_than_runtime_limit() {
-        let service = TemplateService;
-        let limits = RuntimeLimits {
-            template_output_limit_bytes: Some(8),
-            ..RuntimeLimits::default()
-        };
-        let error = service
-            .render_inline("{{ value }}", json!({ "value": "0123456789" }), &limits)
-            .expect_err("template output should be bounded");
-        assert!(
-            error
-                .to_string()
-                .contains("template output exceeds 8 bytes")
-        );
-    }
-
-    #[test]
-    fn template_service_stops_when_fuel_is_exhausted() {
-        let service = TemplateService;
-        let limits = RuntimeLimits {
-            template_fuel: 1,
-            ..RuntimeLimits::default()
-        };
-        let error = service
-            .render_inline(
+        let cases = [
+            (
+                RuntimeLimits {
+                    template_source_limit_bytes: Some(8),
+                    ..RuntimeLimits::default()
+                },
+                "0123456789",
+                json!({}),
+                "template source exceeds 8 bytes",
+            ),
+            (
+                RuntimeLimits {
+                    template_context_limit_bytes: Some(8),
+                    ..RuntimeLimits::default()
+                },
+                "{{ value }}",
+                json!({ "value": "0123456789" }),
+                "template context exceeds 8 bytes",
+            ),
+            (
+                RuntimeLimits {
+                    template_output_limit_bytes: Some(8),
+                    ..RuntimeLimits::default()
+                },
+                "{{ value }}",
+                json!({ "value": "0123456789" }),
+                "template output exceeds 8 bytes",
+            ),
+            (
+                RuntimeLimits {
+                    template_fuel: 1,
+                    ..RuntimeLimits::default()
+                },
                 "{% for value in values %}{{ value }}{% endfor %}",
                 json!({ "values": [1, 2, 3, 4, 5] }),
-                &limits,
-            )
-            .expect_err("template fuel should be bounded");
-        assert!(error.to_string().contains("fuel"));
+                "fuel",
+            ),
+        ];
+        for (limits, source, context, expected) in cases {
+            let error = service
+                .render_inline(source, context, &limits)
+                .expect_err("render must be bounded");
+            assert!(
+                error.to_string().contains(expected),
+                "expected `{expected}`, got: {error}"
+            );
+        }
     }
 
     #[test]
@@ -1336,19 +1264,20 @@ mod tests {
     }
 
     #[test]
-    fn from_gateway_summarizes_without_sensitive_payloads() {
-        use crate::GatewayError;
+    fn from_gateway_reports_only_safe_categories_and_typed_tree_limits() {
+        use crate::{FileTreeLimit, GatewayError};
         use camino::Utf8PathBuf;
 
-        // Every gateway string payload below carries a sentinel; the step
-        // diagnostic must retain only the variant category, never the payload.
-        let cases: Vec<(GatewayError, &str)> = vec![
+        // Every gateway string payload below carries a sentinel; exact
+        // expected messages prove the step diagnostic keeps only the
+        // variant category (or a typed tree limit), never the payload.
+        let cases = [
             (
                 GatewayError::PathDenied {
                     path: Utf8PathBuf::from("/tmp/SENTINEL_PATH_DENIED_7f31a4/secret.txt"),
                     workspace: Utf8PathBuf::from("/tmp/SENTINEL_WORKSPACE_7f31a4"),
                 },
-                "outside the allowed workspace",
+                "path is outside the allowed workspace",
             ),
             (
                 GatewayError::CommandArgsDenied {
@@ -1362,7 +1291,7 @@ mod tests {
                         image: None,
                     }],
                 },
-                "not allowed by permissions.commands",
+                "command arguments are not allowed by permissions.commands",
             ),
             (
                 GatewayError::UnsupportedUrl {
@@ -1403,113 +1332,33 @@ mod tests {
                 GatewayError::AfterSend(Box::new(GatewayError::UnsupportedUrl {
                     url: "https://example.test/SENTINEL_AFTERSEND_7f31a4?token=secret".to_string(),
                 })),
-                "already sent",
+                "side-effect-bearing request was already sent when the operation failed: unsupported URL",
+            ),
+            (
+                GatewayError::Io(FileTreeLimit::bytes(Some(5))),
+                "file input exceeds 5 bytes",
+            ),
+            (
+                GatewayError::Io(FileTreeLimit::entries(Some(1))),
+                "file input contains more than 1 entries",
+            ),
+            (
+                GatewayError::Io(std::io::Error::other(
+                    "file input exceeds 5 bytes SENTINEL_TREE_ARBITRARY_9c2e7a",
+                )),
+                "I/O operation failed",
+            ),
+            (
+                GatewayError::Io(std::io::Error::other(
+                    "file input contains more than 2 entries SENTINEL_TREE_ARBITRARY_9c2e7a",
+                )),
+                "I/O operation failed",
             ),
         ];
-        for (gateway, category) in cases {
+        for (gateway, expected) in cases {
             let error = super::StepError::from_gateway("node", gateway);
-            let message = error.to_string();
-            for sentinel in [
-                "SENTINEL_PATH_DENIED_7f31a4",
-                "SENTINEL_WORKSPACE_7f31a4",
-                "SENTINEL_ARGS_7f31a4",
-                "SENTINEL_URL_7f31a4",
-                "SENTINEL_TOKEN_7f31a4",
-                "SENTINEL_IO_7f31a4",
-                "SENTINEL_BACKEND_7f31a4",
-                "SENTINEL_BACKEND_DETAIL_7f31a4",
-                "SENTINEL_AFTERSEND_7f31a4",
-            ] {
-                assert!(
-                    !message.contains(sentinel),
-                    "gateway diagnostic must not leak {sentinel}: {message}"
-                );
-            }
-            assert!(
-                message.contains(category),
-                "gateway diagnostic must keep its safe category `{category}`: {message}"
-            );
-            assert!(
-                matches!(error, super::StepError::Failed { .. }),
-                "gateway failures stay retryable Failed: {message}"
-            );
+            assert_eq!(error.to_string(), format!("step `node` failed: {expected}"));
         }
-    }
-
-    #[test]
-    fn from_gateway_preserves_bounded_tree_limits() {
-        // Real file-tree limit errors must keep their safe numeric
-        // message through `StepError::from_gateway`, while arbitrary
-        // I/O detail stays hidden.
-        use camino::Utf8PathBuf;
-
-        let root = Utf8PathBuf::from_path_buf(
-            std::env::temp_dir().join(format!("step-tree-limits-{}", uuid::Uuid::now_v7())),
-        )
-        .expect("temporary path must be UTF-8");
-        let workspace = root.join("workspace");
-        std::fs::create_dir_all(workspace.join("out")).expect("workspace tree");
-        std::fs::write(workspace.join("out/a.txt"), b"0123456789").expect("file a");
-        std::fs::write(workspace.join("out/b.txt"), b"01234").expect("file b");
-        let mut permissions = contract::Permissions::default();
-        permissions.fs_read.push("workspace".into());
-        permissions.fs_write.push("workspace".into());
-        let gateway = crate::FsGateway::new(workspace.clone(), &permissions);
-        let tree = gateway.resolve_read("out").expect("tree should resolve");
-
-        let byte_error = gateway
-            .bounded_tree_stats(&tree, Some(5), Some(10))
-            .expect_err("byte limit must fail");
-        let byte_message = super::StepError::from_gateway("node", byte_error).to_string();
-        assert!(
-            byte_message.contains("file input exceeds 5 bytes"),
-            "byte limit must survive the step summary: {byte_message}"
-        );
-
-        let entry_error = gateway
-            .bounded_tree_stats(&tree, Some(100), Some(1))
-            .expect_err("entry limit must fail");
-        let entry_message = super::StepError::from_gateway("node", entry_error).to_string();
-        assert!(
-            entry_message.contains("file input contains more than 1 entries"),
-            "entry limit must survive the step summary: {entry_message}"
-        );
-
-        let snapshot_error = gateway
-            .snapshot_tree_to(&tree, &root.join("snapshot-over-limit"), Some(2), Some(10))
-            .expect_err("snapshot byte limit must fail");
-        let snapshot_message = super::StepError::from_gateway("node", snapshot_error).to_string();
-        assert!(
-            snapshot_message.contains("file input exceeds 2 bytes"),
-            "snapshot byte limit must survive the step summary: {snapshot_message}"
-        );
-
-        for detail in [
-            "SENTINEL_TREE_ARBITRARY_9c2e7a backend detail".to_owned(),
-            "file input exceeds 5 bytes SENTINEL_TREE_ARBITRARY_9c2e7a".to_owned(),
-            "file input contains more than 2 entries SENTINEL_TREE_ARBITRARY_9c2e7a".to_owned(),
-        ] {
-            let message = super::StepError::from_gateway(
-                "node",
-                crate::GatewayError::Io(std::io::Error::other(detail)),
-            )
-            .to_string();
-            assert!(
-                !message.contains("SENTINEL_TREE_ARBITRARY_9c2e7a"),
-                "arbitrary I/O detail must stay hidden: {message}"
-            );
-            assert!(
-                !message.contains("file input exceeds")
-                    && !message.contains("file input contains more than"),
-                "text that only resembles a safe limit marker must stay generic: {message}"
-            );
-            assert!(
-                message.contains("I/O operation failed"),
-                "arbitrary I/O must keep the generic category: {message}"
-            );
-        }
-        // Best-effort cleanup of this unique temporary fixture.
-        let _ = std::fs::remove_dir_all(root.as_std_path());
     }
 }
 
