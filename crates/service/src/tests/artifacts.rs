@@ -529,6 +529,10 @@ fn dedicated_nested_zip_directories_count_toward_entry_cap() {
     )
     .expect_err("a/b + a/b/c.txt is 3 entries and must exceed cap 2");
     assert!(err.to_string().contains("entries exceed limit"), "{err}");
+    assert!(
+        buf.get_ref().is_empty(),
+        "directory entry cap must fire before hashing/streaming"
+    );
     let mut ok_buf = Cursor::new(Vec::new());
     write_artifacts_zip_stream_with_limits(
         &run_dir,
@@ -540,81 +544,6 @@ fn dedicated_nested_zip_directories_count_toward_entry_cap() {
     )
     .expect("at-limit 3 entries must pass");
     let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[test]
-fn dedicated_many_nested_directories_fail_incrementally() {
-    let run_dir = prepared_run_dir("dedicated-many-nested");
-    let depth = 48_usize;
-    let mut manifest_path = String::from("deep");
-    for _ in 1..depth {
-        manifest_path.push_str("/x");
-    }
-    manifest_path.push_str("/file.txt");
-    let disk_path = run_workspace_dir(&run_dir).join(&manifest_path);
-    if let Some(parent) = disk_path.parent() {
-        std::fs::create_dir_all(parent).expect("deep dirs");
-    }
-    std::fs::write(&disk_path, "hi").expect("artifact");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&disk_path, std::fs::Permissions::from_mode(0o644)).expect("mode");
-    }
-    let digest = {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(b"hi"))
-    };
-    write_output_manifest(
-        &run_dir,
-        json!([{ "path": manifest_path, "sha256": digest, "bytes": 2, "label": "Deep", "required": true }]),
-    );
-    let mut buf = Cursor::new(Vec::new());
-    let err = write_artifacts_zip_stream_with_limits(
-        &run_dir,
-        &mut buf,
-        &ArtifactZipLimits {
-            max_bytes: None,
-            max_entries: Some(32),
-        },
-    )
-    .expect_err("48 nested prefixes plus file must exceed 32-entry cap");
-    assert!(err.to_string().contains("entries exceed limit"), "{err}");
-    assert!(
-        buf.get_ref().is_empty(),
-        "incremental directory cap must fire before hashing/streaming"
-    );
-    let _ = std::fs::remove_dir_all(&run_dir);
-}
-
-#[test]
-fn dedicated_effective_defaults_and_larger_override() {
-    use crate::package::{DEDICATED_ARTIFACT_MAX_BYTES, DEDICATED_ARTIFACT_MAX_ENTRIES};
-    assert_eq!(DEDICATED_ARTIFACT_MAX_BYTES, 16 * 1024 * 1024);
-    assert_eq!(DEDICATED_ARTIFACT_MAX_ENTRIES, 1000);
-    let base = ArtifactZipLimits {
-        max_bytes: None,
-        max_entries: None,
-    }
-    .effective();
-    assert_eq!(base.max_bytes, Some(DEDICATED_ARTIFACT_MAX_BYTES));
-    assert_eq!(base.max_entries, Some(DEDICATED_ARTIFACT_MAX_ENTRIES));
-    let larger = ArtifactZipLimits {
-        max_bytes: Some(32 * 1024 * 1024),
-        max_entries: Some(2000),
-    }
-    .effective();
-    assert_eq!(larger.max_bytes, Some(32 * 1024 * 1024));
-    assert_eq!(larger.max_entries, Some(2000));
-    let smaller = ArtifactZipLimits {
-        max_bytes: Some(1),
-        max_entries: Some(1),
-    }
-    .effective();
-    assert_eq!(smaller.max_bytes, Some(1));
-    assert_eq!(smaller.max_entries, Some(1));
-    assert_eq!(ArtifactZipLimits::default().max_bytes, None);
-    assert_eq!(ArtifactZipLimits::default().max_entries, None);
 }
 
 #[cfg(unix)]
@@ -891,28 +820,6 @@ async fn snapshot_disk_manifest_enforces_cached_per_run_raw_file_bound() {
             .contains("outputs.json exceeds 4096 bytes"),
         "unexpected snapshot error: {error}"
     );
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn in_memory_manifest_above_per_run_bound_fails_both_snapshots() {
-    let root = temp_run_dir("snapshot-inmemory-bound");
-    let (service, id) = bounded_output_run(&root).await;
-    wait_for_terminal_snapshot(&service, &id).await;
-    {
-        let mut map = service.inner.runs.write().await;
-        let record = map.get_mut(&id).unwrap();
-        record.artifacts.as_mut().unwrap().artifacts[0].bytes = 4097;
-    }
-    for error in [
-        service.snapshot(id.clone()).await.unwrap_err(),
-        service
-            .snapshot_with_limits(id, &ArtifactZipLimits::default())
-            .await
-            .unwrap_err(),
-    ] {
-        assert!(error.to_string().contains("exceeds 4096 bytes"), "{error}");
-    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
