@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use camino::Utf8PathBuf;
 use serde_json::json;
 use service::{LocalService, RunStoreMode};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -916,9 +916,9 @@ async fn concurrent_idempotent_start_creates_one_run() {
     assert_eq!(run_count(&state).await, 1);
 
     // B02: two processes racing the same key must converge onto one
-    // run: exactly one execution, identical locations, one run
-    // directory. Separate memories force the durable protocol (no
-    // in-memory short-circuit decides the race).
+    // run: exactly one execution, identical locations, one run. Separate
+    // memories force the durable protocol (no in-memory short-circuit
+    // decides the race).
     let workspace = workspace_root();
     let runs = IdempotencyTempGuard(temp_root("idempotency-race"));
     let make_state = || {
@@ -934,13 +934,6 @@ async fn concurrent_idempotent_start_creates_one_run() {
         .expect("shared service should initialize");
         state_with(service, &runs, None)
     };
-    let before: std::collections::BTreeSet<String> =
-        std::fs::read_dir(runs.as_std_path()).map_or(BTreeSet::new(), |entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        });
     let state_a = make_state();
     let state_b = make_state();
     let headers = keyed_start_headers(&state_a.service, "race-once").await;
@@ -958,20 +951,15 @@ async fn concurrent_idempotent_start_creates_one_run() {
         second.headers().get(header::LOCATION),
         "concurrent same-key starts must return the same run"
     );
-    let after: std::collections::BTreeSet<String> = std::fs::read_dir(runs.as_std_path())
-        .expect("runs dir should be readable")
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        // Idempotency bookkeeping and every hidden coordination entry are not runs.
-        // Keep this aligned with service::run_dirs::is_store_coordination_name so new
-        // store metadata (including the metrics-index lock) cannot look like a run.
-        .filter(|name| name != "idempotency" && !name.starts_with('.'))
-        .collect();
-    let created: Vec<_> = after.difference(&before).collect();
     assert_eq!(
-        created.len(),
+        run_count(&state_a).await,
         1,
-        "concurrent same-key starts must create exactly one run, created: {created:?}"
+        "concurrent same-key starts must admit exactly one run"
+    );
+    assert_eq!(
+        run_count(&state_b).await,
+        1,
+        "both racers must observe that same single run"
     );
 }
 
@@ -1338,7 +1326,7 @@ async fn idempotency_capacity_refuses_without_evicting_a_pending_claim() {
 }
 
 #[tokio::test]
-async fn history_pages_descend_without_gaps_and_reject_an_invalid_since() {
+async fn history_pages_descend_without_gaps() {
     // B12: newest-first pages with a real advancing cursor. Three runs
     // across two pages must cover every id exactly once in
     // non-increasing time order.
@@ -1404,11 +1392,15 @@ async fn history_pages_descend_without_gaps_and_reject_an_invalid_since() {
         times.windows(2).all(|pair| pair[0] >= pair[1]),
         "descending pages must not go back in time"
     );
+}
 
+#[tokio::test]
+async fn history_rejects_an_invalid_since_naming_the_field() {
     // An unparsable `since` bound is a caller error: the listing names the
     // offending field instead of failing generically.
+    let (_runs, state) = fixture_state_in("history-since");
     let invalid_since = list_runs(
-        State(Arc::clone(&state)),
+        State(state),
         Query(api::RunListQuery {
             since: Some("not-a-date".into()),
             ..api::RunListQuery::default()
