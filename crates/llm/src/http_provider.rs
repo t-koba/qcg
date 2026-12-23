@@ -1374,23 +1374,18 @@ mod loopback_stream_tests {
     }
 
     #[tokio::test]
-    async fn raw_stream_limit_rejects_unfinished_data_line_before_eof() {
-        assert_raw_stream_limit(vec![format!("data: {}", "x".repeat(65))], 64).await;
-    }
-
-    #[tokio::test]
-    async fn raw_stream_limit_counts_cumulative_data_lines_without_terminator() {
-        // Each line is below the cap; there is never a blank event terminator.
-        assert_raw_stream_limit(vec!["data: x\n".to_owned(); 12], 64).await;
-    }
-
-    #[tokio::test]
-    async fn raw_stream_limit_counts_comments_before_eof() {
-        assert_raw_stream_limit(vec![": heartbeat\n".to_owned(); 8], 64).await;
-    }
-
-    #[tokio::test]
-    async fn raw_stream_limit_accepts_complete_stream_at_and_below_limit() {
+    async fn raw_stream_body_limit_bounds_the_body_before_eof() {
+        // The cap counts bytes that arrived, not terminated events: an
+        // unfinished data line, cumulative data lines and comment lines all
+        // count toward it.
+        for body_parts in [
+            vec![format!("data: {}", "x".repeat(65))],
+            vec!["data: x\n".to_owned(); 12],
+            vec![": heartbeat\n".to_owned(); 8],
+        ] {
+            assert_raw_stream_limit(body_parts, 64).await;
+        }
+        // A complete stream at and just below the cap still publishes.
         let body = format!(
             ": heartbeat\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
             chat_chunk("hello, ", None),
@@ -1464,13 +1459,16 @@ mod loopback_stream_tests {
             assert!(crate::validate_route_capabilities(&provider, &req).is_err());
             provider.spec.capabilities.json_schema_string_length = true;
         }
-        for invalid in [
-            json!({"type":"integer","minLength":1}),
-            json!({"type":"string","maxLength":-1}),
-        ] {
-            req.response_schema.as_mut().unwrap()["$defs"]["name"] = invalid;
-            assert!(provider.prepare_request(&mut req).is_err());
-        }
+        // The capability admits length keywords, not impossible bounds.
+        req.response_schema.as_mut().unwrap()["$defs"]["name"] =
+            json!({"type": "string", "maxLength": -1});
+        let error = provider
+            .prepare_request(&mut req)
+            .expect_err("negative maxLength must be refused");
+        assert!(
+            error.to_string().contains("response_schema is invalid"),
+            "{error}"
+        );
     }
 
     fn sample_stream_request() -> ChatRequest {
@@ -1544,9 +1542,9 @@ mod loopback_stream_tests {
             std::env::remove_var("TEST_LOOPBACK_CRED_SPLIT");
         }
         let error = result.expect_err("split credential must fail the stream");
-        assert!(
-            error.to_string().contains("credential"),
-            "unexpected error: {error}"
+        assert_eq!(
+            error.to_string(),
+            "loopback provider stream contained its configured credential"
         );
         assert!(
             !published.contains(CANARY),
@@ -1619,19 +1617,11 @@ mod loopback_stream_tests {
 #[cfg(test)]
 mod stream_credential_tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn split_and_escaped_credential_reflection_is_detected() {
-        // A08: single-chunk raw matching misses split and escaped reflection.
+    fn escaped_credential_reflection_is_detected_after_decoding() {
         let key = "sk-secret-credential-12345";
-        // Split across two decoded chunks: neither chunk alone contains the
-        // key. Cross-chunk reassembly is the text gate's job now.
-        let first = json!({"delta": "sk-secret-"});
-        let second = json!({"delta": "credential-12345"});
-        assert!(!json_contains_credential(&first, key, 0));
-        assert!(!json_contains_credential(&second, key, 0));
-        // JSON-escaped reflection decodes before inspection.
+        // The raw text never contains the key; only the decoded JSON does.
         let escaped = serde_json::from_str::<Value>(
             r#"{"text": "prefix \u0073k-secret-credential-12345 suffix"}"#,
         )
