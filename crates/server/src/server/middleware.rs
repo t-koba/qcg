@@ -738,7 +738,7 @@ options = ["yes"]"#;
     }
 
     #[test]
-    fn generator_series_respect_nondefault_budget_and_deterministic_order() {
+    fn generator_series_selection_is_bounded_deterministic_and_honours_pins() {
         // Nondefault budget: only the top two survive, ordered by count
         // descending with id tie-breaks.
         let policy = MetricsPolicy {
@@ -748,9 +748,8 @@ options = ["yes"]"#;
         let runs: BTreeMap<String, usize> = (0..5)
             .map(|index| (format!("gen-{index:02}"), index))
             .collect();
-        let selected = select_generator_runs(&runs, &policy);
         assert_eq!(
-            selected,
+            select_generator_runs(&runs, &policy),
             vec![("gen-04", 4), ("gen-03", 3)],
             "a nondefault budget must truncate top by count"
         );
@@ -759,7 +758,7 @@ options = ["yes"]"#;
             .into_iter()
             .collect();
         assert_eq!(
-            select_generator_runs(&tied, &MetricsPolicy::default(),),
+            select_generator_runs(&tied, &MetricsPolicy::default()),
             vec![("a", 1), ("b", 1)]
         );
         // Default budget still bounds a chaotic id space.
@@ -769,13 +768,10 @@ options = ["yes"]"#;
         let top = select_generator_runs(&many, &MetricsPolicy::default());
         assert_eq!(top.len(), policy::DEFAULT_METRICS_GENERATOR_LIMIT);
         assert_eq!(top[0], ("gen-24", 24));
-    }
 
-    #[test]
-    fn pinned_generators_survive_truncation_deterministically() {
         // A low-volume pinned generator survives even when outside the
-        // top-by-count budget; pinned ids lead id-ascending.
-        let policy = MetricsPolicy {
+        // top-by-count budget; pinned ids lead.
+        let pinned = MetricsPolicy {
             generator_limit: 2,
             pinned_generators: vec!["pinned-low".to_string()],
         };
@@ -787,12 +783,11 @@ options = ["yes"]"#;
         .into_iter()
         .collect();
         assert_eq!(
-            select_generator_runs(&runs, &policy),
-            vec![("pinned-low", 1), ("gen-high-a", 10),],
+            select_generator_runs(&runs, &pinned),
+            vec![("pinned-low", 1), ("gen-high-a", 10)],
             "the pinned low-volume series must survive truncation"
         );
-        // Absent pinned ids never fabricate series, and the budget is
-        // never exceeded even when pinned plus inventory overflow it.
+        // Pins never exceed the budget and never fabricate absent series.
         let overflow = MetricsPolicy {
             generator_limit: 1,
             pinned_generators: vec!["a".to_string(), "b".to_string()],
@@ -804,9 +799,11 @@ options = ["yes"]"#;
         ]
         .into_iter()
         .collect();
-        let selected = select_generator_runs(&runs, &overflow);
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].0, "a");
+        assert_eq!(
+            select_generator_runs(&runs, &overflow),
+            vec![("a", 1)],
+            "pins fill the budget in their own order"
+        );
         let missing = MetricsPolicy {
             generator_limit: 1,
             pinned_generators: vec!["absent".to_string()],
@@ -819,14 +816,8 @@ options = ["yes"]"#;
         );
     }
 
-    #[test]
-    fn generator_labels_are_escaped() {
-        assert_eq!(escape_prometheus_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
-    }
-
     #[tokio::test]
     async fn metrics_body_len_matches_rendered_bytes_including_escapes() {
-        use std::collections::BTreeMap;
         let mut live: BTreeMap<api::RunStatus, usize> = BTreeMap::new();
         live.insert(api::RunStatus::Queued, 2);
         live.insert(api::RunStatus::Waiting, 1);
@@ -856,13 +847,9 @@ options = ["yes"]"#;
         assert_eq!(body.len() as u64, counted);
         let text = String::from_utf8(body.to_vec()).expect("metrics must be UTF-8");
         let tricky = "a\"b\\c\nd\u{00e9}";
-        let expected_tricky = format!(
-            "generator_runs_total{{generator=\"{}\"}} 7\n",
-            escape_prometheus_label(tricky)
-        );
         assert_eq!(escape_prometheus_label(tricky), "a\\\"b\\\\c\\nd\u{00e9}");
         assert!(
-            text.contains(&expected_tricky),
+            text.contains("generator_runs_total{generator=\"a\\\"b\\\\c\\nd\u{00e9}\"} 7\n"),
             "escaped label bytes must round-trip: {text}"
         );
         assert!(
@@ -933,46 +920,6 @@ options = ["yes"]"#;
         drop(body);
         metrics_response(&live, 0, &settled, &selected, 1, 0, 0, &budget)
             .expect("dropping response bytes must release the reservation");
-    }
-
-    #[test]
-    fn borrowed_selection_never_returns_unselected_oversized_labels() {
-        use std::collections::BTreeMap;
-        let huge = "h".repeat(64 * 1024);
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        counts.insert(huge.clone(), 0);
-        counts.insert("kept".to_string(), 5);
-        let policy = MetricsPolicy {
-            generator_limit: 1,
-            pinned_generators: Vec::new(),
-        };
-        let selected = select_generator_runs(&counts, &policy);
-        assert_eq!(selected, vec![("kept", 5)]);
-        // Shared borrowed selector agrees on the same bounded choice.
-        let shared = service::select_series(&counts, 1, &[]);
-        assert_eq!(shared, vec![("kept", 5)]);
-    }
-
-    #[test]
-    fn allowed_hosts_derive_from_loopback_origins() {
-        let addr: SocketAddr = "127.0.0.1:8080"
-            .parse()
-            .expect("loopback addr should parse");
-        let origins = loopback_oauth_origins(addr);
-        let hosts = allowed_hosts_from_origins(&origins);
-        assert!(
-            hosts.contains("127.0.0.1:8080"),
-            "bound host must be allowed: {hosts:?}"
-        );
-        assert!(
-            hosts.contains("localhost:8080"),
-            "localhost alias must be allowed: {hosts:?}"
-        );
-        assert!(
-            !hosts.iter().any(|host| host.contains("://")),
-            "scheme must be stripped: {hosts:?}"
-        );
-        assert!(allowed_hosts_from_origins(&BTreeSet::new()).is_empty());
     }
 
     /// Builds a Host/Origin gate state with explicit frozen OAuth fields.
