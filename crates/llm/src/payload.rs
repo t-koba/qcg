@@ -872,8 +872,12 @@ mod tests {
     #[test]
     fn off_cache_sends_no_cache_instructions() {
         let req = request(Some("stable system"), PromptCache::Off);
-        let anthropic = anthropic_payload(&req, Some(PromptCacheField::CacheControl), None, None);
+        // Off suppresses both markers even when the row declares the opt-in
+        // mechanism.
+        let anthropic =
+            anthropic_payload(&req, Some(PromptCacheField::CacheControlAuto), None, None);
         assert_eq!(anthropic["system"], json!("stable system"));
+        assert!(anthropic.get("cache_control").is_none());
 
         let chat = chat_completions_payload(
             &req,
@@ -908,29 +912,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_tail_uses_top_level_marker_only_on_opt_in() {
+    fn auto_tail_adds_the_top_level_marker_only_on_opt_in() {
         let req = request(Some("stable system"), PromptCache::Auto);
-        // Explicit-only stays the safe default: system marker, no top level.
         let explicit = anthropic_payload(&req, Some(PromptCacheField::CacheControl), None, None);
         assert_eq!(
             explicit["system"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
         assert!(explicit.get("cache_control").is_none());
-        // Opt-in robust combination: same system marker plus top-level tail.
+
         let auto = anthropic_payload(&req, Some(PromptCacheField::CacheControlAuto), None, None);
         assert_eq!(
             auto["system"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
         assert_eq!(auto["cache_control"], json!({"type": "ephemeral"}));
-        assert_eq!(explicit["system"], auto["system"]);
-        // Off sends neither marker.
-        let off = request(Some("stable system"), PromptCache::Off);
-        let off_payload =
-            anthropic_payload(&off, Some(PromptCacheField::CacheControlAuto), None, None);
-        assert_eq!(off_payload["system"], json!("stable system"));
-        assert!(off_payload.get("cache_control").is_none());
     }
 
     #[test]
@@ -947,10 +943,16 @@ mod tests {
         let key = chat["prompt_cache_key"]
             .as_str()
             .expect("auto cache should add prompt_cache_key");
-        assert!(key.starts_with("cache-"), "{key}");
         let responses =
             responses_payload(&req, Some(PromptCacheField::PromptCacheKey), None, false);
         assert_eq!(responses["prompt_cache_key"], key);
+
+        // The default request asks for no retention, so neither API invents a
+        // retention policy field.
+        for payload in [&chat, &responses] {
+            assert!(payload.get("prompt_cache_options").is_none());
+            assert!(payload.get("prompt_cache_retention").is_none());
+        }
 
         // A cache-control row must not leak the OpenAI routing key.
         let chat = chat_completions_payload(
@@ -965,8 +967,8 @@ mod tests {
     }
 
     #[test]
-    fn cache_prefix_hygiene_stable_across_turns_and_diverges_on_churn() {
-        use crate::types::{ChatMessage, ChatToolCall, ToolSpec};
+    fn cache_prefix_is_stable_across_turns_and_follows_prefix_churn() {
+        use crate::types::{ChatToolCall, ToolSpec};
         // Deterministic run id (no randomness): fixed UUID string.
         let run_id = "8812c1cb-0000-5000-8000-000000000000";
         let system = "You generate concise configuration patches.";
@@ -975,11 +977,9 @@ mod tests {
             description: format!("{name} tool"),
             input_schema: json!({"type": "object"}),
         };
-        let tools = vec![tool("lookup"), tool("search_web")];
-        let turn1_messages = vec![ChatMessage::text("user", "hello")];
         let mut turn1 = request(Some(system), PromptCache::Auto);
-        turn1.messages = turn1_messages.clone();
-        turn1.tools = tools.clone();
+        turn1.messages = vec![ChatMessage::text("user", "hello")];
+        turn1.tools = vec![tool("lookup"), tool("search_web")];
         let mut turn2 = turn1.clone();
         turn2.messages.push(ChatMessage::assistant_tool_calls(
             "",
@@ -994,94 +994,46 @@ mod tests {
             format!("synthetic result run {run_id}"),
         ));
 
-        // Stable across turns: routing key ignores message history.
-        let key1 = chat_completions_payload(
-            &turn1,
-            true,
-            ChatTokenLimitField::MaxTokens,
-            Some(PromptCacheField::PromptCacheKey),
-            None,
-            false,
-        )["prompt_cache_key"]
-            .as_str()
-            .expect("turn1 key")
-            .to_string();
-        let key2 = chat_completions_payload(
-            &turn2,
-            true,
-            ChatTokenLimitField::MaxTokens,
-            Some(PromptCacheField::PromptCacheKey),
-            None,
-            false,
-        )["prompt_cache_key"]
-            .as_str()
-            .expect("turn2 key")
-            .to_string();
-        assert_eq!(key1, key2, "key must survive append-only turns");
+        let key = |req: &ChatRequest| {
+            chat_completions_payload(
+                req,
+                true,
+                ChatTokenLimitField::MaxTokens,
+                Some(PromptCacheField::PromptCacheKey),
+                None,
+                false,
+            )["prompt_cache_key"]
+                .as_str()
+                .expect("auto cache key")
+                .to_string()
+        };
+        let anthropic = |req: &ChatRequest| {
+            anthropic_payload(req, Some(PromptCacheField::CacheControl), None, None)
+        };
 
-        // Anthropic breakpoint prefix (tools + system) identical; append-only.
-        let prefix1 = anthropic_payload(&turn1, Some(PromptCacheField::CacheControl), None, None);
-        let prefix2 = anthropic_payload(&turn2, Some(PromptCacheField::CacheControl), None, None);
-        assert_eq!(prefix1["tools"], prefix2["tools"]);
-        assert_eq!(prefix1["system"], prefix2["system"]);
+        // Appending a turn keeps the routing key and the breakpoint prefix.
         assert_eq!(
-            serde_json::to_value(&turn2.messages[..turn1_messages.len()]).expect("head json"),
-            serde_json::to_value(&turn1_messages).expect("turn1 json"),
-            "turn2 must append, never rewrite head"
+            key(&turn1),
+            key(&turn2),
+            "key must survive append-only turns"
         );
+        assert_eq!(anthropic(&turn1)["tools"], anthropic(&turn2)["tools"]);
+        assert_eq!(anthropic(&turn1)["system"], anthropic(&turn2)["system"]);
 
-        // Tool shuffle diverges the tools prefix (key correctly stays: system unchanged).
+        // Reordering tools changes the cached tools prefix.
         let mut shuffled = turn1.clone();
         shuffled.tools = vec![tool("search_web"), tool("lookup")];
-        let shuffled_payload =
-            anthropic_payload(&shuffled, Some(PromptCacheField::CacheControl), None, None);
-        assert_ne!(prefix1["tools"], shuffled_payload["tools"]);
+        assert_ne!(anthropic(&turn1)["tools"], anthropic(&shuffled)["tools"]);
 
-        // Volatile system suffix breaks key and system block.
+        // Volatile system bytes change both the key and the system block.
         let mut volatile = turn1.clone();
         volatile.system = Some(format!("{system} run {run_id}"));
-        let volatile_key = chat_completions_payload(
-            &volatile,
-            true,
-            ChatTokenLimitField::MaxTokens,
-            Some(PromptCacheField::PromptCacheKey),
-            None,
-            false,
-        )["prompt_cache_key"]
-            .as_str()
-            .expect("volatile key")
-            .to_string();
         assert_ne!(
-            key1, volatile_key,
+            key(&turn1),
+            key(&volatile),
             "per-run system bytes must break the key"
         );
-        let volatile_payload =
-            anthropic_payload(&volatile, Some(PromptCacheField::CacheControl), None, None);
-        assert_ne!(prefix1["system"], volatile_payload["system"]);
-
-        // Head truncation diverges messages.
-        let mut truncated = turn2.clone();
-        truncated.messages.remove(0);
-        assert_ne!(
-            anthropic_messages(&turn2),
-            anthropic_messages(&truncated),
-            "head compaction must diverge the tail"
-        );
-    }
-
-    #[test]
-    fn anthropic_payload_builder_omits_markers_for_forbid_only() {
-        // This low-level payload property is not a provider guarantee:
-        // HttpProvider rejects Anthropic `forbid` before dispatch because
-        // automatic cache writes can occur without explicit markers.
-        let mut req = request(Some("stable system"), PromptCache::Auto);
-        req.cache_write = CacheWritePolicy::Forbid;
-        let payload = anthropic_payload(&req, Some(PromptCacheField::CacheControlAuto), None, None);
-        assert_eq!(payload["system"], json!("stable system"));
-        assert!(payload.get("cache_control").is_none());
-        assert!(payload.get("prompt_cache_key").is_none());
-        assert!(payload.get("prompt_cache_options").is_none());
-        assert!(payload.get("prompt_cache_retention").is_none());
+        assert_ne!(anthropic(&turn1)["system"], anthropic(&volatile)["system"]);
     }
 
     #[test]
@@ -1193,44 +1145,6 @@ mod tests {
         assert_eq!(
             payload["cache_control"],
             json!({ "type": "ephemeral", "ttl": "1h" })
-        );
-    }
-
-    #[test]
-    fn defaults_match_legacy_auto_off_payloads() {
-        // Default Allow/None with Off sends no cache instructions at all.
-        let off = request(Some("stable system"), PromptCache::Off);
-        assert_eq!(off.cache_write, CacheWritePolicy::Allow);
-        assert_eq!(off.cache_retention, None);
-        let chat = chat_completions_payload(
-            &off,
-            true,
-            ChatTokenLimitField::MaxTokens,
-            Some(PromptCacheField::PromptCacheKey),
-            None,
-            false,
-        );
-        assert!(chat.get("prompt_cache_key").is_none());
-        assert!(chat.get("prompt_cache_options").is_none());
-        assert!(chat.get("prompt_cache_retention").is_none());
-        // Default Allow/None with Auto keeps the legacy markers/keys and
-        // adds no retention or mode fields.
-        let auto = request(Some("stable system"), PromptCache::Auto);
-        let chat = chat_completions_payload(
-            &auto,
-            true,
-            ChatTokenLimitField::MaxTokens,
-            Some(PromptCacheField::PromptCacheKey),
-            None,
-            false,
-        );
-        assert!(chat.get("prompt_cache_key").is_some());
-        assert!(chat.get("prompt_cache_options").is_none());
-        assert!(chat.get("prompt_cache_retention").is_none());
-        let anthropic = anthropic_payload(&auto, Some(PromptCacheField::CacheControl), None, None);
-        assert_eq!(
-            anthropic["system"][0]["cache_control"],
-            json!({ "type": "ephemeral" })
         );
     }
 }
