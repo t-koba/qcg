@@ -1226,30 +1226,13 @@ mod tests {
         }
     }
 
-    /// Fixed check for the accepted `MAX_TOTAL_STEPS` finding: the CLI's
-    /// startup resolver and the serve flag both freeze one non-default
-    /// ceiling, and both real execution paths journal and enforce it.
-    ///
-    /// Executed here: `CliDeployment::from_env` (the `qcg run` startup
-    /// resolver), clap's real `qcg serve` argument/env binding,
-    /// `local_cli_service` plus the real direct
-    /// `run_generator_path_with_events`, real `resolve_server_policy` + an
-    /// in-process `serve` HTTP listener, and its `POST /api/runs` admission.
-    /// Not executed: the `qcg` executable; `tests/max_total_steps.rs`
-    /// covers the literal binary separately.
-    #[tokio::test]
-    async fn max_total_steps_ceiling_matches_on_cli_and_serve_boots() {
-        if env_process::isolated() {
-            return;
-        }
-        let root = temp_root("max-steps-parity");
+    /// Write the three-step generator both execution-path ceiling tests run
+    /// against a ceiling of two: three deterministic steps, so the third is
+    /// always the one the ceiling refuses. Returns the generators directory.
+    fn three_step_generator(root: &Utf8PathBuf) -> Utf8PathBuf {
         let generators = root.join("generators");
-        let cli_runs = root.join("cli-runs");
-        let serve_runs = root.join("serve-runs");
         std::fs::create_dir_all(generators.join("tiny-three-steps"))
             .expect("generator directory should create");
-        // Three deterministic steps against a ceiling of two: both paths
-        // must record the same effective budget and refuse the third step.
         std::fs::write(
             generators
                 .join("tiny-three-steps")
@@ -1290,78 +1273,179 @@ output_file = "three.txt"
 "#,
         )
         .expect("fixture manifest should write");
+        generators
+    }
 
-        let variable = "MAX_TOTAL_STEPS";
-        // The served half must travel the same production mapping as the
-        // binary's `Command::Serve` arm. Parse a literal `qcg serve` and build
-        // the config with `server_config_from_serve`; only the test's directory
-        // fixtures are substituted afterwards. Dropping the ceiling at that
-        // handoff, or removing the Serve arg's clap/env binding, fails here.
-        let served_half_config = |expected: Option<usize>| -> server::ServerConfig {
-            let cli = Cli::try_parse_from(["qcg", "serve"])
-                .expect("bare qcg serve should parse for the served half");
-            let Command::Serve {
-                max_total_steps, ..
-            } = &cli.command
-            else {
-                panic!("bare serve should parse as the Serve command");
-            };
-            assert_eq!(max_total_steps, &expected, "Serve clap/env ceiling binding");
-            let mut config = server_config_from_serve(&cli.command, None, None);
-            assert_eq!(
-                config.max_total_steps, expected,
-                "production Serve-to-ServerConfig handoff must carry the ceiling"
-            );
-            config.generators_dir = generators.clone();
-            config.runs_dir = serve_runs.clone();
-            config.max_active_runs = 1;
-            config
+    /// The effective policy origin both execution paths must record for a
+    /// ceiling of two.
+    fn expected_ceiling_origin() -> String {
+        format!(
+            "service-ceiling:2 caps contract:{}",
+            engine::RunOptions::default_max_total_steps()
+        )
+    }
+
+    /// Assert one run journal recorded the ceiling of two and refused the
+    /// third step at it; `label` names the execution path on failure.
+    fn assert_ceiling_refused(label: &str, events: &[serde_json::Value]) {
+        let queued = event(events, "run_queued");
+        assert_eq!(
+            queued["effective_max_total_steps"], 2,
+            "{label} effective ceiling"
+        );
+        assert_eq!(
+            queued["effective_policy_origin"],
+            expected_ceiling_origin(),
+            "{label} policy origin"
+        );
+        let finished = event(events, "run_finished");
+        assert_eq!(finished["status"], "failed", "{label} status");
+        assert_eq!(
+            finished["failures"][0]["failure"]["code"], "budget_exceeded",
+            "{label} failure code"
+        );
+        assert_eq!(
+            finished["failures"][0]["failure"]["exhaustion"]["allowed"], 2,
+            "{label} exhaustion budget"
+        );
+    }
+
+    /// Build the served half through the same production mapping as the
+    /// binary's `Command::Serve` arm: parse a literal `qcg serve` and map it
+    /// with `server_config_from_serve`; only the test's directory fixtures are
+    /// substituted afterwards. Dropping the ceiling at that handoff, or
+    /// removing the Serve arg's clap/env binding, fails here.
+    fn served_config(
+        generators: &Utf8PathBuf,
+        runs: &Utf8PathBuf,
+        expected: Option<usize>,
+    ) -> server::ServerConfig {
+        let cli = Cli::try_parse_from(["qcg", "serve"])
+            .expect("bare qcg serve should parse for the served half");
+        let Command::Serve {
+            max_total_steps, ..
+        } = &cli.command
+        else {
+            panic!("bare serve should parse as the Serve command");
         };
+        assert_eq!(max_total_steps, &expected, "Serve clap/env ceiling binding");
+        let mut config = server_config_from_serve(&cli.command, None, None);
+        assert_eq!(
+            config.max_total_steps, expected,
+            "production Serve-to-ServerConfig handoff must carry the ceiling"
+        );
+        config.generators_dir = generators.clone();
+        config.runs_dir = runs.clone();
+        config.max_active_runs = 1;
+        config
+    }
+
+    /// MAX_TOTAL_STEPS means the same thing at both startup paths: the CLI
+    /// resolver and clap's `qcg serve` binding resolve one effective ceiling,
+    /// and both refuse zero or an unparseable value.
+    #[test]
+    fn max_total_steps_ceiling_resolves_identically_on_cli_and_serve_boots() {
+        if env_process::isolated() {
+            return;
+        }
+        let root = temp_root("max-steps-resolution");
+        let generators = root.join("generators");
+        let serve_runs = root.join("serve-runs");
+        std::fs::create_dir_all(&generators).expect("generators directory should create");
+        let variable = "MAX_TOTAL_STEPS";
+
+        // Every accepted value resolves to the same ceiling on both paths.
+        for (value, expected) in [(None, None), (Some("2"), Some(2))] {
+            // SAFETY: the isolated child process owns this environment.
+            match value {
+                Some(value) => unsafe { std::env::set_var(variable, value) },
+                None => unsafe { std::env::remove_var(variable) },
+            }
+            let cli = CliDeployment::from_env(None).expect("valid ceiling should boot via CLI");
+            assert_eq!(cli.max_total_steps, expected, "CLI ceiling for {value:?}");
+            let config = served_config(&generators, &serve_runs, expected);
+            let server =
+                server::resolve_server_policy(&config).expect("valid ceiling should resolve");
+            assert_eq!(
+                server.max_total_steps, expected,
+                "serve ceiling for {value:?}"
+            );
+        }
+
+        // Zero is refused by both startup paths for the same reason.
+        // SAFETY: the isolated child process owns this environment.
+        unsafe { std::env::set_var(variable, "0") };
+        let zero_cli = match CliDeployment::from_env(None) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("zero ceiling must refuse CLI startup"),
+        };
+        let zero_serve =
+            server::resolve_server_policy(&served_config(&generators, &serve_runs, Some(0)))
+                .expect_err("zero ceiling must refuse serve startup");
+        assert!(
+            zero_cli.contains("MAX_TOTAL_STEPS must be greater than zero"),
+            "{zero_cli}"
+        );
+        assert!(
+            zero_serve.contains("MAX_TOTAL_STEPS must be greater than zero"),
+            "{zero_serve}"
+        );
+
+        // An unparseable value is refused by both startup paths.
+        // SAFETY: the isolated child process owns this environment.
+        unsafe { std::env::set_var(variable, "many") };
+        let bad_cli = match CliDeployment::from_env(None) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("unparseable ceiling must refuse CLI startup"),
+        };
+        assert!(bad_cli.contains("MAX_TOTAL_STEPS"), "{bad_cli}");
+        let bad_serve = Cli::try_parse_from(["qcg", "serve"])
+            .expect_err("an unparseable serve ceiling must refuse clap parsing")
+            .to_string();
+        assert!(bad_serve.contains("MAX_TOTAL_STEPS"), "{bad_serve}");
 
         // SAFETY: the isolated child process owns this environment.
         unsafe { std::env::remove_var(variable) };
-        let default_cli = CliDeployment::from_env(None).expect("unset ceiling should boot via CLI");
-        assert_eq!(default_cli.max_total_steps, None);
-        let config = served_half_config(None);
-        let default_server = server::resolve_server_policy(&config).expect("unset should resolve");
-        assert_eq!(default_server.max_total_steps, None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
+    /// A direct CLI run is refused at the effective ceiling and journals the
+    /// same budget it enforced, so the recorded policy is the one that ran.
+    #[tokio::test]
+    async fn direct_run_refuses_steps_over_the_max_total_steps_ceiling() {
+        if env_process::isolated() {
+            return;
+        }
+        let root = temp_root("max-steps-direct");
+        let generators = three_step_generator(&root);
+        let runs = root.join("runs");
         // SAFETY: the isolated child process owns this environment.
-        unsafe { std::env::set_var(variable, "2") };
+        unsafe { std::env::set_var("MAX_TOTAL_STEPS", "2") };
         let deployment = CliDeployment::from_env(None).expect("valid ceiling should boot via CLI");
         assert_eq!(deployment.max_total_steps, Some(2));
-        let config = served_half_config(Some(2));
-        let server_boot =
-            server::resolve_server_boot(&config).expect("valid ceiling should resolve");
-        assert_eq!(server_boot.policy().max_total_steps, Some(2));
-
-        let request = api::StartRun {
-            generator_id: "tiny-three-steps".into(),
-            ..Default::default()
-        };
-        let cli_service = local_cli_service(generators.clone(), cli_runs.clone(), deployment)
+        let service = local_cli_service(generators.clone(), runs.clone(), deployment)
             .expect("CLI service should construct");
-        let cli_output = cli_runs.join("tiny-three-steps-direct");
-        let cli_meta = service::direct_run_meta_dir(&cli_output);
-        let cli_run_dir = cli_meta
+        let output = runs.join("tiny-three-steps-direct");
+        let run_dir = service::direct_run_meta_dir(&output)
             .parent()
-            .expect("direct run meta should have a run dir");
-        let cli_runs_dir = cli_run_dir
+            .expect("direct run meta should have a run dir")
+            .to_owned();
+        let runs_dir = run_dir
             .parent()
             .expect("direct run dir should have a store")
             .to_owned();
-        let cli_id = cli_run_dir
+        let run_id = run_dir
             .file_name()
             .expect("direct run dir should have an id")
             .to_owned();
         // The literal CLI run path: a DirectRun through the service's direct
         // pipeline, not an API admission standing in for it.
-        let cli_direct_error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            cli_service
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            service
                 .run_generator_path_with_events(DirectRun {
                     generator_path: generators.join("tiny-three-steps"),
                     inputs: BTreeMap::new(),
-                    output_dir: cli_output,
+                    output_dir: output,
                     json_events: false,
                     interactive: false,
                     answers: BTreeMap::new(),
@@ -1376,10 +1460,34 @@ output_file = "three.txt"
         .expect_err("the over-ceiling third step should refuse the direct run")
         .to_string();
         assert!(
-            cli_direct_error.contains("global step budget exceeded: 2 >= 2"),
-            "{cli_direct_error}"
+            error.contains("global step budget exceeded: 2 >= 2"),
+            "{error}"
         );
-        drop(cli_service);
+        drop(service);
+        let events = wait_for_terminal_events(runs_dir, run_id).await;
+        assert_ceiling_refused("direct run", &events);
+        // SAFETY: the isolated child process owns this environment.
+        unsafe { std::env::remove_var("MAX_TOTAL_STEPS") };
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A run admitted over the real serve HTTP API is refused at the same
+    /// effective ceiling and journals the same budget, so admission and
+    /// direct execution cannot enforce different policies.
+    #[tokio::test]
+    async fn served_run_refuses_steps_over_the_max_total_steps_ceiling() {
+        if env_process::isolated() {
+            return;
+        }
+        let root = temp_root("max-steps-serve");
+        let generators = three_step_generator(&root);
+        let serve_runs = root.join("serve-runs");
+        // SAFETY: the isolated child process owns this environment.
+        unsafe { std::env::set_var("MAX_TOTAL_STEPS", "2") };
+        let config = served_config(&generators, &serve_runs, Some(2));
+        let server_boot =
+            server::resolve_server_boot(&config).expect("valid ceiling should resolve");
+        assert_eq!(server_boot.policy().max_total_steps, Some(2));
 
         // Real serve listener: the same policy resolution and service
         // construction the binary uses, with the flag carried by config.
@@ -1424,6 +1532,10 @@ output_file = "three.txt"
             .json()
             .await
             .expect("generator detail should deserialize");
+        let request = api::StartRun {
+            generator_id: "tiny-three-steps".into(),
+            ..Default::default()
+        };
         // On Windows CI a freshly booted in-process server was observed
         // answering a start with 503 where 201 was expected. The original job
         // did not capture the response body or error code, so the cause
@@ -1489,69 +1601,18 @@ output_file = "three.txt"
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .find(|name| name.starts_with("tiny-three-steps-"))
             .expect("the listener should have admitted one run");
-        let cli_events = wait_for_terminal_events(cli_runs_dir, cli_id).await;
-        let serve_events = wait_for_terminal_events(serve_runs.clone(), serve_id).await;
-        // Tear the listener down only after both admitted runs have reached a
+        let events = wait_for_terminal_events(serve_runs.clone(), serve_id).await;
+        // Tear the listener down only after the admitted run reached a
         // terminal journal event. Aborting the server drops `ResidentTasks`,
         // whose Drop aborts in-flight engine tasks; doing that while a run is
         // still executing strands it mid-step with no `run_finished`. Keep the
-        // listener alive until both runs settle (Windows yields inside the
+        // listener alive until the run settles (Windows yields inside the
         // atomic write, so the window is observable there).
         server_task.abort();
         let _ = server_task.await;
-
-        let expected_origin = format!(
-            "service-ceiling:2 caps contract:{}",
-            engine::RunOptions::default_max_total_steps()
-        );
-        for events in [&cli_events, &serve_events] {
-            let queued = event(events, "run_queued");
-            assert_eq!(queued["effective_max_total_steps"], 2);
-            assert_eq!(queued["effective_policy_origin"], expected_origin);
-            // The over-ceiling third step is refused at the same recorded
-            // budget on both paths, not merely reported in the journal.
-            let finished = event(events, "run_finished");
-            assert_eq!(finished["status"], "failed");
-            assert_eq!(
-                finished["failures"][0]["failure"]["code"],
-                "budget_exceeded"
-            );
-            assert_eq!(
-                finished["failures"][0]["failure"]["exhaustion"]["allowed"],
-                2
-            );
-        }
-        // Same startup boundary refuses an invalid ceiling on both paths.
+        assert_ceiling_refused("served run", &events);
         // SAFETY: the isolated child process owns this environment.
-        unsafe { std::env::set_var(variable, "0") };
-        let zero_cli = match CliDeployment::from_env(None) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("zero ceiling must refuse CLI startup"),
-        };
-        let zero_config = served_half_config(Some(0));
-        let zero_serve = server::resolve_server_policy(&zero_config)
-            .expect_err("zero ceiling must refuse serve startup");
-        assert!(
-            zero_cli.contains("MAX_TOTAL_STEPS must be greater than zero"),
-            "{zero_cli}"
-        );
-        assert!(
-            zero_serve.contains("MAX_TOTAL_STEPS must be greater than zero"),
-            "{zero_serve}"
-        );
-        // SAFETY: the isolated child process owns this environment.
-        unsafe { std::env::set_var(variable, "many") };
-        let bad_cli = match CliDeployment::from_env(None) {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("unparseable ceiling must refuse CLI startup"),
-        };
-        assert!(bad_cli.contains("MAX_TOTAL_STEPS"), "{bad_cli}");
-        let bad_serve = Cli::try_parse_from(["qcg", "serve"])
-            .expect_err("an unparseable serve ceiling must refuse clap parsing")
-            .to_string();
-        assert!(bad_serve.contains("MAX_TOTAL_STEPS"), "{bad_serve}");
-        // SAFETY: the isolated child process owns this environment.
-        unsafe { std::env::remove_var(variable) };
+        unsafe { std::env::remove_var("MAX_TOTAL_STEPS") };
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1678,9 +1739,9 @@ params = { content = "x", output_file = "x.txt" }
     }
 
     #[test]
-    fn confirmation_inputs_parse_decisions_and_are_bounded() {
-        // Q1: confirmation ids are 3-part content or 4-part invocation
-        // scope; malformed decisions and separators fail closed.
+    fn confirmation_decisions_parse_approve_and_deny_and_fail_closed() {
+        // Confirmation ids are 3-part content or 4-part invocation scope;
+        // malformed decisions and separators fail closed.
         let digest = "a".repeat(64);
         let other_digest = "b".repeat(64);
         let parsed = load_confirmations(
@@ -1708,9 +1769,10 @@ params = { content = "x", output_file = "x.txt" }
                 .to_string()
                 .contains("ID=approve|deny")
         );
+    }
 
-        // The file reader behind them accepts exactly the limit and refuses
-        // one byte more.
+    #[test]
+    fn confirmation_input_reader_accepts_the_limit_and_refuses_one_byte_more() {
         let mut exact = std::io::Cursor::new(format!("{}\n", "x".repeat(MAX_CONFIRM_INPUT_BYTES)));
         assert_eq!(
             read_bounded_confirmation(&mut exact)
