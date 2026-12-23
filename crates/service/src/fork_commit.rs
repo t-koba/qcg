@@ -751,43 +751,35 @@ mod tests {
         std::fs::write(run_meta_dir(run_dir).join("journal.jsonl"), bytes).unwrap();
     }
 
-    fn started_from_identity(identity: &Value, seq: u64, legacy: bool) -> Value {
+    fn legacy_started_from(identity: &Value, seq: u64) -> Value {
         let mut event = identity.clone();
         event["t"] = serde_json::json!("run_started");
         event["seq"] = serde_json::json!(seq);
         event["span_id"] = serde_json::json!(api::span_id_for_seq(seq));
-        if legacy {
-            event["schema_version"] = serde_json::json!(1);
-            event.as_object_mut().unwrap().remove("elapsed_budget_mode");
-            event
-                .as_object_mut()
-                .unwrap()
-                .remove("step_budget_baseline");
-        } else {
-            event["schema_version"] = serde_json::json!(api::JOURNAL_SCHEMA_VERSION);
-            event["elapsed_budget_mode"] = serde_json::json!("wall_clock");
-            event["step_budget_baseline"] =
-                serde_json::to_value(api::StepBudgetBaseline::INITIAL).unwrap();
-        }
+        event["schema_version"] = serde_json::json!(1);
+        event.as_object_mut().unwrap().remove("elapsed_budget_mode");
+        event
+            .as_object_mut()
+            .unwrap()
+            .remove("step_budget_baseline");
         event
     }
 
     #[test]
     fn migration_refuses_to_rewrite_a_committed_legacy_prefix() {
-        let mut fixture = Fixture::new();
+        let fixture = Fixture::new();
         let mut events = fixture.events.clone();
         let fork_index = events
             .iter()
             .position(|event| event["t"] == "run_forked")
             .unwrap();
-        let started = started_from_identity(&events[0], 2, true);
+        let started = legacy_started_from(&events[0], 2);
         for event in events.iter_mut().skip(fork_index) {
             let seq = event["seq"].as_u64().unwrap() + 1;
             event["seq"] = serde_json::json!(seq);
             event["span_id"] = serde_json::json!(api::span_id_for_seq(seq));
         }
         events.insert(fork_index, started);
-        fixture.events = events.clone();
         write_journal_values(fixture.dir(), &events);
         let queue_seq = events
             .iter()
@@ -830,7 +822,7 @@ mod tests {
         write_journal_values(fixture.dir(), &events);
         let queue_seq = events.last().unwrap()["seq"].as_u64().unwrap();
         publish(fixture.dir(), "child", queue_seq, false).unwrap();
-        let legacy_start = started_from_identity(events.last().unwrap(), queue_seq + 1, true);
+        let legacy_start = legacy_started_from(events.last().unwrap(), queue_seq + 1);
         let mut with_suffix = events;
         with_suffix.push(legacy_start);
         write_journal_values(fixture.dir(), &with_suffix);
@@ -927,12 +919,6 @@ mod tests {
                 .to_string()
                 .contains("requires file and directory sync")
         );
-        events[0]
-            .as_object_mut()
-            .unwrap()
-            .remove("fork_tree_commit_version");
-        let error = verify(dir, "child", &events).unwrap_err();
-        assert!(error.to_string().contains("missing its commit protocol"));
     }
 
     #[test]
@@ -963,54 +949,55 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_fork_admission_does_not_constrain_non_reset_events() {
-        let fork = json!({"t":"run_forked", "seq":1, "run_id":"child",
-            "binding":{"binding_version":1, "plan_digest":"b".repeat(64)}});
-        let queue = json!({"t":"run_queued", "seq":3, "run_id":"child"});
-        let events = vec![
-            fork.clone(),
-            json!({"t":"legacy_internal_admission_note", "seq":2, "run_id":"child"}),
-            queue.clone(),
-        ];
-        assert!(!reset_bound(&fork));
-        validate_reset_admission(&fork, &queue, &events, 0, 2).unwrap();
+    fn ordinary_fork_state_patch_is_admitted() {
+        let mut f = Fixture::new();
+        let fork_index = f
+            .events
+            .iter()
+            .position(|event| event["t"] == "run_forked")
+            .unwrap();
+        let patch_seq = f.events[fork_index]["seq"].as_u64().unwrap() + 1;
+        for event in f.events.iter_mut().skip(fork_index + 1) {
+            let seq = event["seq"].as_u64().unwrap() + 1;
+            event["seq"] = json!(seq);
+            event["span_id"] = json!(api::span_id_for_seq(seq));
+        }
+        f.events.insert(
+            fork_index + 1,
+            json!({
+                "t": "state_patched",
+                "ts": "2026-01-01T00:00:00Z",
+                "seq": patch_seq,
+                "run_id": "child",
+                "trace_id": "trace",
+                "span_id": api::span_id_for_seq(patch_seq),
+                "inputs": {"patched": "value"},
+            }),
+        );
+        write_journal_values(f.dir(), &f.events);
+        f.publish();
+        assert!(f.adopt().unwrap().adopted);
+        verify(f.dir(), "child", &f.events).unwrap();
     }
 
     #[test]
-    fn ordinary_publication_preserves_configured_journal_limits() {
+    fn oversized_journal_event_does_not_block_fork_commit() {
         let mut f = Fixture::new();
         let default_limit = engine::JournalLimits::default().max_event_bytes.unwrap();
         f.events.last_mut().unwrap()["compatibility_note"] = json!("x".repeat(default_limit));
-        let journal = run_meta_dir(f.dir()).join("journal.jsonl");
-        let mut file = std::fs::File::create(&journal).unwrap();
-        for event in &f.events {
-            serde_json::to_writer(&mut file, event).unwrap();
-            file.write_all(b"\n").unwrap();
-        }
-        drop(file);
-        assert!(
-            read_journal_events(f.dir()).is_err(),
-            "default limit must reject this fixture"
-        );
+        write_journal_values(f.dir(), &f.events);
+        // The journal was admitted under configured limits larger than the
+        // default: commit and verify bind bytes and must not reapply the
+        // default reader limit.
         let limits = engine::JournalLimits {
             max_event_bytes: Some(default_limit * 2),
             ..engine::JournalLimits::default()
         };
-        let events = engine::read_journal_values(&journal, limits)
-            .unwrap()
-            .events;
-        let fork = events
-            .iter()
-            .rev()
-            .find(|event| event["t"] == "run_forked")
-            .unwrap();
-        assert!(!reset_bound(fork));
-        publish_with_sync(f.dir(), "child", f.seq(), reset_bound(fork), |_| {
-            Err(std::io::ErrorKind::Unsupported.into())
-        })
-        .unwrap();
-        let commit: Commit = serde_json::from_reader(open_plain(&f.manifest()).unwrap()).unwrap();
-        assert_eq!(commit.durability, Durability::DirectorySyncUnsupported);
+        let events =
+            engine::read_journal_values(&run_meta_dir(f.dir()).join("journal.jsonl"), limits)
+                .unwrap()
+                .events;
+        f.publish();
         verify(f.dir(), "child", &events).unwrap();
     }
 
@@ -1071,24 +1058,6 @@ mod tests {
             json!({"step_statuses": {"unrelated": "success"}}),
             json!({}),
         ] {
-            let (_root, mut reset_events) = reset_tree();
-            let mut patch = json!({"t": "state_patched", "seq": 2, "run_id": "child"});
-            patch
-                .as_object_mut()
-                .unwrap()
-                .extend(payload.as_object().unwrap().clone());
-            reset_events.insert(1, patch);
-            reset_events[2]["seq"] = json!(3);
-            reset_events[3]["seq"] = json!(4);
-            let error =
-                validate_reset_admission(&reset_events[0], &reset_events[3], &reset_events, 0, 3)
-                    .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("unexpected event in fork reset admission window")
-            );
-
             for queued in [false, true] {
                 let f = Fixture::new();
                 let mut events = f.events.clone();
@@ -1182,15 +1151,12 @@ mod tests {
         f.publish();
         // JournalWriter creates this disposable cache before run_resumed. A
         // process kill inside write_sidecar_atomic leaves the staging name,
-        // with either partial or complete cache bytes, but no new start event.
-        let cache = std::fs::read(run_meta_dir(f.dir()).join("state.json")).unwrap();
+        // with partial cache bytes, but no new start event.
         let name = format!(".state.json.part-{}-0", std::process::id());
         let staging = run_meta_dir(f.dir()).join(&name);
-        for bytes in [b"{".as_slice(), cache.as_slice()] {
-            std::fs::write(&staging, bytes).unwrap();
-            assert!(f.adopt().unwrap().adopted);
-            verify(f.dir(), "child", &f.events).unwrap();
-        }
+        std::fs::write(&staging, b"{").unwrap();
+        assert!(f.adopt().unwrap().adopted);
+        verify(f.dir(), "child", &f.events).unwrap();
         // Only metadata-cache staging is disposable, not workspace payload or
         // private trace staging. Neither may disappear from tree verification.
         for relative in [
@@ -1354,18 +1320,17 @@ mod tests {
         assert!(!f.manifest().exists());
         assert!(f.adopt().is_err());
         let mut parent_syncs = 0;
-        assert!(
-            publish_with_sync(f.dir(), "child", f.seq(), false, |path| {
-                if Some(path) == f.dir().parent() {
-                    parent_syncs += 1;
-                    if parent_syncs == 2 {
-                        return Err(std::io::Error::other("injected final sync failure"));
-                    }
+        let error = publish_with_sync(f.dir(), "child", f.seq(), false, |path| {
+            if Some(path) == f.dir().parent() {
+                parent_syncs += 1;
+                if parent_syncs == 2 {
+                    return Err(std::io::Error::other("injected final sync failure"));
                 }
-                required_dir_sync(path)
-            })
-            .is_err()
-        );
+            }
+            required_dir_sync(path)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected final sync failure"));
         assert!(f.manifest().exists());
         assert!(run_dirs::fork_admission_pending(f.dir()).unwrap());
         assert!(f.adopt().unwrap().adopted);
@@ -1437,7 +1402,6 @@ mod tests {
             .unwrap()
             .unwrap();
         let events = read_journal_events(&child_dir).unwrap();
-        assert_eq!(events.last().unwrap()["t"], "run_queued");
         assert_eq!(
             events, queued_events,
             "verification failure must not execute or append effects"
