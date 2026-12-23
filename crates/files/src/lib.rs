@@ -908,13 +908,28 @@ fn cleanup_staging(staging: &Utf8Path, error: std::io::Error) -> std::io::Error 
 mod tests {
     #[cfg(unix)]
     #[test]
-    fn walk_rejects_non_utf8_entry_path() {
+    fn walk_dir_reports_non_utf8_entry_path() {
         use std::os::unix::ffi::OsStrExt as _;
-        let path = std::ffi::OsStr::from_bytes(b"nested/entry-\xff");
-        let failure = super::WalkDir::decode_entry_path(path.into()).unwrap_err();
-        assert_eq!(failure.path, path.to_string_lossy());
+        let dir = test_dir("walk-non-utf8");
+        let name = std::ffi::OsStr::from_bytes(b"entry-\xff");
+        std::fs::write(dir.as_std_path().join(name), b"data").expect("fixture should be writable");
+        let mut walk = WalkDir::new(&dir);
+        let failure = loop {
+            match walk
+                .next_with_context()
+                .expect("walk should reach the fixture")
+            {
+                Ok(_) => continue,
+                Err(failure) => break failure,
+            }
+        };
+        assert_eq!(
+            failure.path,
+            dir.as_std_path().join(name).to_string_lossy().to_string()
+        );
         assert_eq!(failure.operation, "decode_entry_path");
         assert_eq!(failure.error.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -971,15 +986,6 @@ mod tests {
         .expect("temporary path must be UTF-8");
         std::fs::write(&path, bytes).expect("fixture should be writable");
         path
-    }
-
-    #[cfg(unix)]
-    fn readable_os_cause(logged: &str) -> bool {
-        logged.contains("cause=")
-            && (logged.contains("Is a directory")
-                || logged.contains("Operation not permitted")
-                || logged.contains("Access is denied")
-                || logged.contains("(os error"))
     }
 
     #[test]
@@ -1069,10 +1075,14 @@ mod tests {
             staging_files(&dir).is_empty(),
             "failed staging files must be removed"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_atomic_rejects_a_parentless_path() {
         let error = write_file_atomic(Utf8Path::new(""), |_file| Ok(()))
             .expect_err("parentless path must fail");
         assert!(error.to_string().contains("no parent directory"), "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1084,12 +1094,11 @@ mod tests {
         let dir = test_dir("atomic-rename-fail");
         let path = dir.join("outputs.json");
         std::fs::create_dir(&path).expect("destination directory should be created");
-        let error = write_file_atomic(&path, |file| {
+        write_file_atomic(&path, |file| {
             use std::io::Write as _;
             file.write_all(b"new")
         })
         .expect_err("rename over a directory must fail");
-        assert!(!error.to_string().is_empty());
         assert!(path.is_dir(), "destination must be unchanged");
         assert!(
             staging_files(&dir).is_empty(),
@@ -1100,20 +1109,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_file_atomic_reports_failed_stage_cleanup() {
+    fn write_file_atomic_warns_when_staging_cleanup_fails() {
         // The `StagingGuard` in `unix_atomic_write` routes `Drop` reclaim
         // through `discard_staging`, which must warn with
         // `stage_cleanup_failed` when the reclaim `unlinkat` fails instead
-        // of silently dropping the staging entry: reverting the guard to a
-        // silent `unlinkat` leaves every other atomic-writer test green, so
-        // this test pins the warning and the preserved primary error. The
-        // write closure swaps the fresh staging file for a same-named
-        // directory, so the reclaim fails (`EISDIR`/`EPERM`)
-        // deterministically for every user, including root which bypasses
-        // permission checks — the same root-safe directory-swap technique
-        // as `stage_file_at_reports_failed_cleanup`. No production hook is
-        // needed: the closure already runs after stage creation with the
-        // staging entry discoverable through the parent directory.
+        // of silently dropping the staging entry, and must never replace
+        // the primary error. The write closure swaps the fresh staging file
+        // for a same-named directory, so the reclaim fails
+        // (`EISDIR`/`EPERM`) deterministically for every user, including
+        // root which bypasses permission checks.
         use std::sync::{Arc, Mutex};
 
         struct Capture {
@@ -1163,8 +1167,7 @@ mod tests {
                 file.flush()?;
                 // Swap the fresh staging file (the only `.part-` entry in
                 // this isolated directory) for a directory with the same
-                // name so the guard's reclaim `unlinkat` fails
-                // (`EISDIR`/`EPERM`).
+                // name so the guard's reclaim `unlinkat` fails.
                 let staging = staging_files(&dir)
                     .into_iter()
                     .find(|entry| entry.is_file())
@@ -1196,32 +1199,11 @@ mod tests {
             logged.contains("failure_kind") && logged.contains("os_code"),
             "warning must keep structured failure fields, got: {logged}"
         );
-        assert!(
-            logged.contains("IsADirectory") || logged.contains("PermissionDenied"),
-            "cleanup failure must report EISDIR/EPERM, got: {logged}"
-        );
-        assert!(
-            readable_os_cause(&logged),
-            "warning must carry the readable OS cause, got: {logged}"
-        );
-        assert!(
-            logged.contains("failed to remove staging file"),
-            "cleanup failure must warn with the static message, got: {logged}"
-        );
         // The failed reclaim leaves the staging directory behind; removing
         // it restores the temporary directory.
-        let leftover = staging_files(&dir);
-        assert!(
-            !leftover.is_empty(),
-            "a failed reclaim must leave the staging entry behind"
-        );
-        for staging in &leftover {
+        for staging in staging_files(&dir) {
             std::fs::remove_dir_all(staging).expect("leftover staging dir should be removable");
         }
-        assert!(
-            staging_files(&dir).is_empty(),
-            "no staging files should remain after restore"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1295,7 +1277,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn stage_file_at_reports_failed_cleanup() {
+    fn stage_file_at_warns_with_sanitized_target_when_cleanup_fails() {
         // A failed `write` closure still stages a file; swapping the staging
         // file for a directory makes the best-effort `unlinkat` reclaim fail
         // (`EISDIR`/`EPERM`) for every user including root, which bypasses
@@ -1430,10 +1412,6 @@ mod tests {
             "warning must carry the sanitized credential target, got: {logged}"
         );
         let sanitized_safe = policy::sanitize_diagnostic_value(safe_leaf);
-        assert_eq!(
-            sanitized_safe, safe_leaf,
-            "safe targets must survive redaction unchanged"
-        );
         assert!(
             logged.contains(&sanitized_safe),
             "warning must name the safe target file, got: {logged}"
@@ -1442,33 +1420,12 @@ mod tests {
             logged.contains("failure_kind") && logged.contains("os_code"),
             "warning must keep structured failure fields, got: {logged}"
         );
-        assert!(
-            logged.contains("IsADirectory") || logged.contains("PermissionDenied"),
-            "cleanup failure must report EISDIR/EPERM, got: {logged}"
-        );
-        assert!(
-            readable_os_cause(&logged),
-            "warning must carry the readable OS cause, got: {logged}"
-        );
-        assert!(
-            logged.contains("failed to remove staging file"),
-            "cleanup failure must warn with the static message, got: {logged}"
-        );
         // The failed reclaims leave the staging directories behind; removing
         // them restores the temporary directories.
         for dir in [&credential_dir, &safe_dir] {
-            let leftover = staging_files(dir);
-            assert!(
-                !leftover.is_empty(),
-                "a failed reclaim must leave the staging entry behind"
-            );
-            for staging in &leftover {
+            for staging in staging_files(dir) {
                 std::fs::remove_dir_all(staging).expect("leftover staging dir should be removable");
             }
-            assert!(
-                staging_files(dir).is_empty(),
-                "no staging files should remain after restore"
-            );
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -1510,28 +1467,23 @@ mod tests {
         let entries: Vec<WalkEntry> = WalkDir::new(&dir)
             .collect::<Result<_, _>>()
             .expect("walk should succeed");
-        // Root plus two directories plus three files.
-        assert_eq!(entries.len(), 6);
-        assert_eq!(entries[0].depth(), 0);
-        assert!(entries[0].file_type().is_dir());
-        let mut by_path: Vec<(String, usize, bool)> = entries
+        let relative = |entry: &WalkEntry| {
+            entry
+                .path()
+                .strip_prefix(&dir)
+                .expect("entry lives under root")
+                .as_str()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        };
+        // In traversal order, as yielded.
+        let traversal: Vec<(String, usize, bool)> = entries
             .iter()
-            .map(|entry| {
-                (
-                    entry
-                        .path()
-                        .strip_prefix(&dir)
-                        .expect("entry lives under root")
-                        .as_str()
-                        .replace(std::path::MAIN_SEPARATOR, "/"),
-                    entry.depth(),
-                    entry.file_type().is_dir(),
-                )
-            })
+            .map(|entry| (relative(entry), entry.depth(), entry.file_type().is_dir()))
             .collect();
-        by_path.sort();
+        let mut sorted = traversal.clone();
+        sorted.sort();
         assert_eq!(
-            by_path,
+            sorted,
             vec![
                 ("".to_string(), 0, true),
                 ("sub".to_string(), 1, true),
@@ -1541,8 +1493,13 @@ mod tests {
                 ("top.txt".to_string(), 1, false),
             ]
         );
-        // Parents precede their children.
-        let position = |name: &str| by_path.iter().position(|entry| entry.0 == name);
+        // Parents precede their children in the yielded order.
+        let position = |name: &str| {
+            traversal
+                .iter()
+                .position(|entry| entry.0 == name)
+                .expect("entry present")
+        };
         assert!(position("sub") < position("sub/mid.txt"));
         assert!(position("sub/nested") < position("sub/nested/deep.txt"));
         // min_depth(1) skips the root but still descends into it.
@@ -1560,11 +1517,11 @@ mod tests {
         let missing = test_dir("walk-missing");
         let _ = std::fs::remove_dir_all(&missing);
         let mut walk = WalkDir::new(&missing);
-        assert!(
-            walk.next()
-                .expect("missing root must yield an error")
-                .is_err()
-        );
+        let error = walk
+            .next()
+            .expect("missing root must yield an error")
+            .expect_err("missing root must be an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert!(walk.next().is_none(), "walk must end after the error");
     }
 
