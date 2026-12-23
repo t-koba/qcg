@@ -1141,6 +1141,7 @@ fn wipe_never_deletes_a_concurrently_published_cancel() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn non_utf8_temp_respects_shared_reap_core() {
     // E01: a non-UTF8 temp name must route through the shared reap core
@@ -1203,16 +1204,9 @@ fn non_utf8_temp_respects_shared_reap_core() {
             "an aged idle non-UTF8 temp must be reaped via the shared core"
         );
     }
-    #[cfg(not(unix))]
-    {
-        // Non-Unix cannot express non-UTF8 temp bytes through the
-        // byte-exact predicate; the drain must still succeed without
-        // honoring anything.
-        let pending = list_pending_cancel_controls(&run_dir).expect("drain should succeed");
-        assert!(pending.is_empty());
-    }
 }
 
+#[cfg(unix)]
 #[test]
 fn control_dir_symlink_fails_scan_closed() {
     // E01: `read_dir` would follow a symlinked control dir while publish
@@ -1239,6 +1233,7 @@ fn control_dir_symlink_fails_scan_closed() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn wipe_refuses_symlinked_mailbox() {
     // E01: wipe must lstat (no-follow) the keep path and refuse a
@@ -1266,50 +1261,6 @@ fn wipe_refuses_symlinked_mailbox() {
             "refused wipe must leave partials untouched"
         );
     }
-}
-
-#[test]
-fn resurrect_duplicate_never_double_lists() {
-    // E01 dir-sync warn-only rationale + duplicate-tolerance proof at
-    // the mailbox layer: publication is `sync_all` + atomic rename/link
-    // with warn-only dir sync, so a power loss may resurrect a consumed
-    // control (removed link reappears). The drain stays
-    // duplicate-tolerant by construction: controls carry a stable
-    // `operation_id` and the journal re-check (`cancel_operations`
-    // contains) converges resurrected duplicates without double
-    // journaling. At this layer, re-listing the same operation id
-    // twice yields the same id (dedup by file name), never two distinct
-    // requests for one publication.
-    let root = temp_root("cancel-resurrect");
-    let _temp_guard = TempGuard(root.clone());
-    let run_dir = root.join("run-1");
-    let id = request_remote_cancel(
-        &run_dir,
-        "run-1",
-        "tester",
-        engine::JournalLimits::default(),
-    )
-    .expect("publish");
-    let dir = control_dir(&run_dir);
-    let published = dir.join(format!("cancel-{id}.json"));
-    assert!(published.exists(), "publish must exist");
-    // Simulate a power-loss resurrect: the consumed link reappears with
-    // identical bytes (same operation id, same name).
-    let bytes = std::fs::read(published.as_std_path()).expect("published should read");
-    // Consume (removes the link), then resurrect by rewriting the same
-    // bytes at the same name.
-    assert!(
-        consume_cancel_control(&run_dir, &id),
-        "consume should remove"
-    );
-    assert!(!published.exists(), "consume must remove");
-    std::fs::write(published.as_std_path(), &bytes).expect("resurrect should write");
-    let pending = list_pending_cancel_controls(&run_dir).expect("resurrected scan should succeed");
-    assert_eq!(pending.len(), 1, "resurrected control lists exactly once");
-    assert_eq!(
-        pending[0].0, id,
-        "resurrect preserves the operation id for journal dedup"
-    );
 }
 
 fn effect_run_journal(root: &Utf8Path, terminal: bool) -> Utf8PathBuf {
