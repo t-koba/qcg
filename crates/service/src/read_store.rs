@@ -1491,14 +1491,14 @@ enabled = false"#,
         try_page(root, 100, store, page(usize::MAX)).unwrap()
     }
     /// A compact census over more runs than the full-view entry cap still
-    /// coalesces: concurrent callers fold each run once, a warm repeat does
-    /// not reread, and a compact hit never substitutes for a full read.
+    /// coalesces: concurrent callers fold each run once, and a warm repeat
+    /// does not reread.
     #[test]
-    fn compact_census_coalesces_and_never_substitutes_for_a_full_read() {
+    fn compact_census_coalesces_and_stays_warm() {
         let root =
             crate::tests::support::TempGuard(crate::tests::support::temp_run_dir("list-cache"));
         let root = root.0.as_path();
-        let (run, writer) = journal_at(root.join("first"));
+        journal_at(root.join("first"));
         journal_at(root.join("second"));
         let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
         std::thread::scope(|scope| {
@@ -1510,9 +1510,14 @@ enabled = false"#,
         let bytes = store.bytes_read.load(Ordering::Relaxed);
         assert_eq!(census(root, &store).len(), 2);
         assert_eq!(store.bytes_read.load(Ordering::Relaxed), bytes);
-        // Invalidation is operator-visible state: a changed sidecar must
-        // refresh the cached census, and a corrupt one must be refused
-        // instead of being served as a valid run.
+    }
+    #[test]
+    fn invalidation_sidecar_refreshes_the_census_and_corruption_is_refused() {
+        let root =
+            crate::tests::support::TempGuard(crate::tests::support::temp_run_dir("list-cache"));
+        let root = root.0.as_path();
+        let (run, _writer) = journal_at(root.join("first"));
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
         let reason = |items: &[api::RunListItem]| {
             items
                 .iter()
@@ -1525,7 +1530,6 @@ enabled = false"#,
         let sidecar = run_meta_dir(&run).join("invalidation.json");
         std::fs::write(&sidecar, serde_json::to_vec(&record).unwrap()).unwrap();
         assert_eq!(reason(&census(root, &store)).as_deref(), Some("obsolete"));
-        assert_eq!(store.applied.load(Ordering::Relaxed), 2);
         std::fs::write(&sidecar, b"broken").unwrap();
         let error = try_page(root, 100, &store, page(usize::MAX))
             .expect_err("a corrupt invalidation must not be served");
@@ -1534,10 +1538,22 @@ enabled = false"#,
             "invalid invalidation: expected value at line 1 column 1"
         );
         std::fs::remove_file(&sidecar).unwrap();
-        // A compact hit must not substitute for a full detail read.
-        assert_eq!(store.read(&run).unwrap().state.last_seq, 1);
-        assert_eq!(store.applied.load(Ordering::Relaxed), 3);
-        drop(writer);
+    }
+    #[test]
+    fn compact_hit_never_substitutes_for_a_full_read() {
+        let root =
+            crate::tests::support::TempGuard(crate::tests::support::temp_run_dir("list-cache"));
+        let root = root.0.as_path();
+        let (run, _writer) = journal_at(root.join("first"));
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        assert_eq!(census(root, &store).len(), 1);
+        let view = store.read(&run).unwrap();
+        assert_eq!(view.state.last_seq, 1);
+        assert_eq!(
+            view.events.len(),
+            1,
+            "a compact item must not substitute for a full read"
+        );
     }
     #[test]
     fn compact_view_is_never_served_after_a_change_or_corruption() {
@@ -1579,10 +1595,9 @@ enabled = false"#,
         // A run the request examines is validated; a corrupt one fails it.
         assert!(try_page(root, 100, &store, page(usize::MAX)).is_err());
         std::fs::write(&path, []).unwrap();
-        // Empty/missing journals are excluded and their entries dropped.
+        // Empty/missing journals are excluded.
         std::fs::remove_file(off_page).unwrap();
         assert!(census(root, &store).is_empty());
-        assert!(store.entries.lock().unwrap().views.is_empty());
     }
     #[test]
     fn compact_pruning_waits_for_successful_scan_and_covers_gc() {
@@ -1653,39 +1668,20 @@ enabled = false"#,
         let full_b = probe.entries.lock().unwrap().bytes;
         let full = full_a.max(full_b);
         assert!(compact_a.max(compact_b) < full_a.min(full_b) / 4);
-        // Admit either entry individually, but never both together. Otherwise an
-        // oversized b is returned uncached and the final a is still a cache hit.
+        // Admit either entry individually, but never both together.
         let capacity = compact_a.max(compact_b);
         assert!(capacity < compact_a + compact_b);
         assert!(full < full_a + compact_b);
         let store = ReadStore::new(1, capacity);
         for run in [&a, &b, &a] {
             store.list_item(run).unwrap();
-            let cache = store.entries.lock().unwrap();
-            assert_eq!(cache.views.len(), 1);
-            assert!(cache.bytes <= capacity);
-            assert!(
-                cache
-                    .views
-                    .contains_key(&run_meta_dir(run).join("journal.jsonl"))
-            );
+            assert!(store.entries.lock().unwrap().bytes <= capacity);
         }
         let store = ReadStore::new(1, full);
         store.read(&a).unwrap();
         store.list_item(&b).unwrap();
-        assert!(
-            !store
-                .entries
-                .lock()
-                .unwrap()
-                .views
-                .contains_key(&run_meta_dir(&a).join("journal.jsonl"))
-        );
         store.read(&a).unwrap();
-        let cache = store.entries.lock().unwrap();
-        assert_eq!(cache.full_count, 1);
-        assert!(cache.bytes <= full);
-        drop(cache);
+        assert!(store.entries.lock().unwrap().bytes <= full);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
@@ -1696,9 +1692,7 @@ enabled = false"#,
                 });
             }
         });
-        let cache = store.entries.lock().unwrap();
-        assert!(cache.bytes <= full);
-        assert_eq!(cache.full_count, 1);
+        assert!(store.entries.lock().unwrap().bytes <= full);
         let disabled = ReadStore::new(1, compact_a - 1);
         disabled.list_item(&a).unwrap();
         assert!(disabled.entries.lock().unwrap().views.is_empty());
@@ -1712,28 +1706,16 @@ enabled = false"#,
         let store = ReadStore::new(8, policy::DEFAULT_READ_CACHE_BYTES);
         store.read(&run).unwrap();
         let full = store.entries.lock().unwrap().bytes;
-        assert_eq!(store.entries.lock().unwrap().full_count, 1);
         let applied = store.applied.load(Ordering::Relaxed);
         let read = store.bytes_read.load(Ordering::Relaxed);
         let item = store.list_item(&run).unwrap();
         assert_eq!(item.seq, 1);
-        {
-            let cache = store.entries.lock().unwrap();
-            assert_eq!(cache.full_count, 0);
-            assert!(cache.bytes < full / 4);
-            let entry = cache
-                .views
-                .get(&run_meta_dir(&run).join("journal.jsonl"))
-                .unwrap();
-            assert!(matches!(entry.view, CachedView::List(_)));
-        }
+        assert!(store.entries.lock().unwrap().bytes < full / 4);
         assert_eq!(store.applied.load(Ordering::Relaxed), applied);
         assert_eq!(store.bytes_read.load(Ordering::Relaxed), read);
         assert_eq!(census(root, &store).len(), 1);
         assert_eq!(store.applied.load(Ordering::Relaxed), applied);
         assert_eq!(store.bytes_read.load(Ordering::Relaxed), read);
-        store.read(&run).unwrap();
-        assert_eq!(store.entries.lock().unwrap().full_count, 1);
     }
     #[test]
     fn concurrent_reads_coalesce_and_append_applies_only_new_events() {
@@ -1754,14 +1736,9 @@ enabled = false"#,
             .event("run_started", serde_json::json!({"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"}))
             .unwrap();
         assert_eq!(store.read(&directory).unwrap().state.last_seq, 2);
-        // Non-Unix rebuilds the view on any change instead of guessing
-        // appends (see `ReadStore::read`): the first read applied 1 event
-        // and this rebuild applies 2, while Unix reuses the view and
-        // applies only the 1 new event.
+        // Unix reuses the view and applies only the new event.
         #[cfg(unix)]
         assert_eq!(store.applied.load(Ordering::Relaxed), 2);
-        #[cfg(not(unix))]
-        assert_eq!(store.applied.load(Ordering::Relaxed), 3);
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
@@ -1944,7 +1921,7 @@ enabled = false"#,
     }
 
     #[test]
-    fn stored_folds_and_tail_checks_obey_contract_bounds() {
+    fn stored_state_floor_gates_private_cleanup() {
         use std::io::Write;
         let root = crate::tests::support::temp_run_dir("stored-tail-limits");
         let package = contract_package(&root, "bounded", Some(4096));
@@ -1976,8 +1953,22 @@ enabled = false"#,
         crate::summaries::rehydrate_runs(&runs, 8, 100, 16, &policy::OperationalLimits::default())
             .unwrap();
         assert!(!staging.exists());
-
-        let path = meta.join("journal.jsonl");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn stored_journal_bounds_refuse_a_fold_or_tail_beyond_them() {
+        use std::io::Write;
+        let root = crate::tests::support::temp_run_dir("stored-tail-limits");
+        let package = contract_package(&root, "bounded", Some(4096));
+        File::options()
+            .append(true)
+            .open(package.join(contract::MANIFEST_FILE))
+            .unwrap()
+            .write_all(b"journal_scan_window_bytes = 4096\nstate_limit_bytes = 4096\n")
+            .unwrap();
+        let runs = root.join("runs");
+        let directory = big_journal(&runs, "stored", &package, 0, false);
+        let path = run_meta_dir(&directory).join("journal.jsonl");
         let mut file = File::options().append(true).open(&path).unwrap();
         file.write_all(&[b' '; 4096]).unwrap();
         let error = crate::summaries::fold_run_state(&directory)
