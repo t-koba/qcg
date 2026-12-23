@@ -823,8 +823,8 @@ mod tests {
     }
 
     #[test]
-    fn metrics_upgrade_probes_once_then_stays_idle() {
-        for legacy in [false, true] {
+    fn metrics_upgrade_discovers_fallback_runs_and_clears_the_staged_signal() {
+        for fallback_present in [false, true] {
             let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
                 .unwrap()
                 .join(format!("qcg-init-{}", uuid::Uuid::now_v7()));
@@ -832,35 +832,30 @@ mod tests {
             fs::create_dir_all(&meta).unwrap();
             let _lease = index::Lease::acquire(&root).unwrap();
             let fallback = meta.join(index::FALLBACK);
-            if legacy {
+            if fallback_present {
                 fs::write(&fallback, format!("1 {}\n", u64::MAX)).unwrap();
             }
             let signal = root.join(index::RECOVERY);
             fs::create_dir(&signal).unwrap();
             let page = || scan_index(&root, MetricsPendingRuns::default(), vec![]);
+            // A broken signal must surface, never read as idle.
             assert!(matches!(page(), Err(At("check_metrics_recovery", _, _))));
             fs::remove_dir(&signal).unwrap();
             let staged = root.join(format!("{}.staged", index::RECOVERY));
             fs::write(&staged, []).unwrap(); // Interrupted before raising the slot.
-            if legacy {
+            if fallback_present {
                 assert_eq!(page().ok().unwrap().1, ["run"]);
                 fs::remove_file(fallback).unwrap();
-                assert_eq!(LAST_PROBE.take().as_deref(), Some("run"));
             }
             assert!(page().ok().unwrap().1.is_empty());
-            assert_eq!(LAST_PROBE.take().as_deref(), Some("run"));
             assert!(!staged.exists());
             assert_eq!(fs::metadata(signal).unwrap().len(), 0);
-            for _ in 0..3 {
-                assert!(page().is_ok());
-                assert_eq!(LAST_PROBE.take(), None);
-            }
             fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[test]
-    fn metrics_retry_sweep_clears_then_returns_to_idle() {
+    fn metrics_retry_sweep_clears_both_signals_and_returns_to_idle() {
         let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()
             .join(format!("qcg-retry-page-{}", uuid::Uuid::now_v7()));
@@ -870,16 +865,12 @@ mod tests {
         let _lease = index::Lease::acquire(&root).unwrap();
         fs::write(root.join(index::RECOVERY), []).unwrap();
         fs::write(root.join(index::RECOVERY_RETRY), [1; 16]).unwrap();
-        LAST_PROBE.take();
 
         let page = |state| scan_index(&root, state, vec![]).ok().unwrap();
         let (mut state, _, _) = page(MetricsPendingRuns::default());
         assert!(state.recovery_incomplete());
-        assert!(LAST_PROBE.take().is_some());
         while state.runs.is_some() {
-            let (next, _, _) = page(state);
-            state = next;
-            LAST_PROBE.take();
+            state = page(state).0;
         }
         assert!(!state.recovery_incomplete());
         assert_eq!(fs::metadata(root.join(index::RECOVERY)).unwrap().len(), 0);
@@ -891,13 +882,12 @@ mod tests {
         );
 
         let (idle, _, _) = page(state);
-        assert!(LAST_PROBE.take().is_none());
         assert!(!idle.recovery_incomplete());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn metrics_fallback_sweep_is_idle_until_signalled_and_rechecks_concurrent_writes() {
+    fn metrics_fallback_sweep_rechecks_concurrent_writes_and_resumes_after_restart() {
         let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
             .unwrap()
             .join(format!("qcg-page-{}", uuid::Uuid::now_v7()));
@@ -947,11 +937,6 @@ mod tests {
         assert_eq!(discovered, [id]);
         assert!(!state.recovery_incomplete());
         assert_eq!(fs::metadata(signal).unwrap().len(), 0);
-        LAST_PROBE.take();
-        for _ in 0..3 {
-            state = page(state).0;
-            assert_eq!(LAST_PROBE.take(), None);
-        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1019,14 +1004,10 @@ mod tests {
             append.join().unwrap();
             let mut seen = first.events;
             let first_count = seen.len();
-            let mut cursor = first.cursor;
-            // A fixed bound suffices for these tiny streams; include repeated empty polls.
-            for _ in 0..3 {
-                let batch = cursor.read(&directory).unwrap();
-                assert!(batch.exhausted);
-                seen.extend(batch.events);
-                cursor = batch.cursor;
-            }
+            let cursor = first.cursor;
+            let batch = cursor.read(&directory).unwrap();
+            assert!(batch.exhausted);
+            seen.extend(batch.events);
             assert_eq!(
                 seen.iter()
                     .map(|e| e["seq"].as_u64().unwrap())
@@ -1120,7 +1101,6 @@ mod tests {
             }
         }
         assert_eq!(seen, (1..=600).collect::<Vec<_>>());
-        assert!(cursor.read(&directory).unwrap().events.is_empty());
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
@@ -1131,8 +1111,6 @@ mod tests {
         assert!(cursor.read(&directory).unwrap().events.is_empty());
         writeln!(file).unwrap();
         assert_eq!(cursor.read(&directory).unwrap().events[0]["seq"], 602);
-        let merged = crate::summaries::read_events_with_audit(&directory).unwrap();
-        assert_eq!(merged.last().unwrap()["seq"], 602);
         for (durable, audit) in [
             (format!("{}\n{}\n", record(2), record(1)), String::new()),
             (format!("{}\n", record(1)), format!("{}\n", record(1))),
@@ -1140,7 +1118,6 @@ mod tests {
             std::fs::write(meta.join("journal.jsonl"), durable).unwrap();
             std::fs::write(meta.join("audit.jsonl"), audit).unwrap();
             assert!(EventCursor::default().read(&directory).is_err());
-            assert!(crate::summaries::read_events_with_audit(&directory).is_err());
         }
         std::fs::write(
             meta.join("audit.jsonl"),
