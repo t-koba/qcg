@@ -16,7 +16,7 @@ test exists under that path — not the substance of its assertions.
 | F03 | Discovery reflection screening rejects credential echo | `catalog::tests::discovery_reflection_screening_rejects_credential_echo` |
 | F07a | Ordinary execution errors reach failure hooks | `engine::tests::ordinary_execution_errors_reach_failure_hooks` |
 | F07b | Warned run-started hook does not rerun after HITL resume | `engine::tests::warned_run_started_hook_does_not_rerun_after_hitl_resume` |
-| F08 | Digest truncation never panics on any UTF-8 boundary | `prompting::tests::truncate_with_digest_never_panics_on_any_boundary` |
+| F08 | Digest truncation never panics on any UTF-8 boundary | `prompting::tests::truncate_with_digest_keeps_a_bounded_utf8_prefix_and_the_full_digest` |
 | F09a | Catalog staleness returns after TTL and the view agrees | `catalog::tests::staleness_returns_after_ttl_and_view_agrees` |
 | F09b | Cache entries from other sources are ignored | `catalog::tests::advisory_cache_survives_an_unavailable_source` |
 | F09c | Cache save failures are reported, not silent | `catalog::tests::cache_save_failures_are_reported_not_silent` |

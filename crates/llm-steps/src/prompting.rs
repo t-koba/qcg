@@ -1235,61 +1235,60 @@ mod tests {
     use super::*;
     use sha2::Digest as _;
 
+    /// A journaled title is shortened to a UTF-8-safe prefix of at most
+    /// `limit` bytes plus the digest of the full text; a title that already
+    /// fits is journaled unchanged. The cut always lands on a character
+    /// boundary, so no multi-byte title can panic the task.
     #[test]
-    fn truncate_with_digest_never_panics_on_any_boundary() {
-        // F08-01: every byte length around and beyond the limit, across
-        // Japanese, emoji, and ASCII mixes, must shorten without panicking
-        // and stay valid UTF-8 within the byte budget.
+    fn truncate_with_digest_keeps_a_bounded_utf8_prefix_and_the_full_digest() {
         const LIMIT: usize = 256;
         let units = ["あ", "ア", "😀", "a", "é", "\u{2000B}"];
-        for unit in units {
-            for len in 0..=300 {
-                let text = unit.repeat(len);
-                let shortened = truncate_with_digest(&text, LIMIT);
-                // The digest suffix may make barely-over-limit titles
-                // longer in total; the budget applies to the head below.
-                if text.len() <= LIMIT {
-                    assert_eq!(shortened, text, "short titles stay identical");
-                } else {
-                    let head = shortened
-                        .strip_suffix(&format!(
-                            "...[sha256:{}]",
-                            hex::encode(sha2::Sha256::digest(text.as_bytes()))
-                        ))
-                        .expect("long titles carry shape plus hash");
-                    assert!(
-                        head.len() <= LIMIT,
-                        "unit {unit:?} x{len}: head exceeds the byte budget"
-                    );
-                    assert!(
-                        text.starts_with(head),
-                        "unit {unit:?} x{len}: head must be a prefix"
-                    );
-                }
-            }
-        }
-        // F08-02: the audit's case, 86 hiragana (258 bytes), plus a mixed
-        // title: stable across calls and bound to the full content.
-        let hiragana = "あ".repeat(86);
-        assert_eq!(hiragana.len(), 258);
-        let first = truncate_with_digest(&hiragana, LIMIT);
-        assert_eq!(first, truncate_with_digest(&hiragana, LIMIT));
-        assert!(
-            first.len() < hiragana.len() + 80,
-            "suffix overhead must stay bounded"
-        );
+        // Mixed widths put boundaries at sums of different unit widths, not
+        // only at multiples of one.
         let mixed = format!(
             "{}-{}-{}",
             "あ".repeat(60),
             "😀".repeat(20),
             "x".repeat(100)
         );
-        let shortened = truncate_with_digest(&mixed, LIMIT);
-        assert!(shortened.len() < mixed.len());
+        let cases = units
+            .iter()
+            .flat_map(|unit| (0..=300).map(move |len| unit.repeat(len)))
+            .chain([mixed]);
+        for text in cases {
+            let shortened = truncate_with_digest(&text, LIMIT);
+            if text.len() <= LIMIT {
+                assert_eq!(shortened, text, "titles within the limit stay unchanged");
+                continue;
+            }
+            let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));
+            let head = shortened
+                .strip_suffix(&format!("...[sha256:{digest}]"))
+                .unwrap_or_else(|| {
+                    panic!("long titles carry the digest of the full text: {shortened:?}")
+                });
+            assert!(
+                head.len() <= LIMIT,
+                "head exceeds the byte budget: {head:?}"
+            );
+            assert!(
+                text.starts_with(head),
+                "head must be a prefix of the title: {head:?}"
+            );
+        }
+    }
+
+    /// The digest binds the whole title, not only the kept head: two titles
+    /// that share their first `limit` bytes still shorten differently, so
+    /// distinct journal entries never collapse into one identity.
+    #[test]
+    fn truncate_with_digest_distinguishes_titles_that_share_a_head() {
+        const LIMIT: usize = 256;
+        let shared = format!("{}-{}", "あ".repeat(60), "x".repeat(100));
         assert_ne!(
-            truncate_with_digest(&format!("{mixed}!"), LIMIT),
-            shortened,
-            "different content must hash differently"
+            truncate_with_digest(&format!("{shared}😀"), LIMIT),
+            truncate_with_digest(&format!("{shared}ア"), LIMIT),
+            "titles differing only beyond the kept head must not collide"
         );
     }
 }
