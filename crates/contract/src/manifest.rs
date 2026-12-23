@@ -24,26 +24,46 @@ mod tests {
 
     #[test]
     fn asset_path_sets_reject_collisions_and_reserved_subtrees() {
-        let mut manifest = manifest_with_llm_settings("");
-        for pair in [
-            ["Report.md", "report.md"],
-            ["Maße", "MASSE"],
-            ["é", "e\u{301}"],
-            ["A", "a/x"],
-        ] {
-            manifest.assets.files = pair.map(String::from).to_vec();
-            assert!(assets::AssetRule.validate(&manifest).is_err(), "{pair:?}");
+        type AssetCase = (
+            &'static [&'static str],
+            &'static [&'static str],
+            &'static str,
+        );
+        let cases: [AssetCase; 8] = [
+            (
+                &["Report.md", "report.md"],
+                &[],
+                "unsafe or colliding path set",
+            ),
+            (&["Maße", "MASSE"], &[], "unsafe or colliding path set"),
+            (&["é", "e\u{301}"], &[], "unsafe or colliding path set"),
+            (&["A", "a/x"], &[], "unsafe or colliding path set"),
+            (&["A/x", "a/y"], &[], "unsafe or colliding path set"),
+            (
+                &["a/x", "a/y"],
+                &["a"],
+                "path set uses a file as a directory",
+            ),
+            (&["a/x", "a/y"], &["A/x"], "unsafe or colliding path set"),
+            (
+                &[],
+                &["é", "e\u{301}/child"],
+                "unsafe or colliding path set",
+            ),
+        ];
+        for (files, dirs, expected) in cases {
+            let mut manifest = manifest_with_llm_settings("");
+            manifest.assets.files = files.iter().map(|path| String::from(*path)).collect();
+            manifest.assets.dirs = dirs.iter().map(|path| String::from(*path)).collect();
+            let error = assets::AssetRule
+                .validate(&manifest)
+                .expect_err("colliding or reserved asset paths must be rejected");
+            assert_eq!(
+                error.to_string(),
+                format!("invalid manifest: {expected}"),
+                "files {files:?} dirs {dirs:?}"
+            );
         }
-        manifest.assets.files = vec!["A/x".into(), "a/y".into()];
-        assert!(assets::AssetRule.validate(&manifest).is_err());
-        manifest.assets.files = vec!["a/x".into(), "a/y".into()];
-        for dirs in [vec!["a".into()], vec!["A/x".into()]] {
-            manifest.assets.dirs = dirs;
-            assert!(assets::AssetRule.validate(&manifest).is_err());
-        }
-        manifest.assets.files.clear();
-        manifest.assets.dirs = vec!["é".into(), "e\u{301}/child".into()];
-        assert!(assets::AssetRule.validate(&manifest).is_err());
     }
 
     use super::*;
@@ -439,44 +459,59 @@ version = "0.1.0"
         invalid_default
             .validate()
             .expect_err("invalid default should fail contract validation");
-        let custom = manifest_with_field(InputField {
+    }
+    #[test]
+    fn custom_input_fields_require_a_valid_identifier_and_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["lat", "lon"],
+            "properties": {
+                "lat": { "type": "number" },
+                "lon": { "type": "number" }
+            }
+        });
+        let valid = manifest_with_field(InputField {
             id: "coordinates".into(),
             kind: FieldType::Custom("geo.point".into()),
             required: true,
             options_from: None,
-            schema: Some(serde_json::json!({
-                "type": "object",
-                "required": ["lat", "lon"],
-                "properties": {
-                    "lat": { "type": "number" },
-                    "lon": { "type": "number" }
-                }
-            })),
+            schema: Some(schema.clone()),
             ..input_field_defaults()
         });
-        custom
+        valid
             .resolve_inputs(BTreeMap::from([(
                 "coordinates".into(),
                 serde_json::json!({ "lat": 35.0, "lon": 139.0 }),
             )]))
             .expect("custom fields should derive their value shape from schema");
-        for kind in ["geo.point", "Geo Point"] {
-            let manifest = manifest_with_field(InputField {
-                id: "coordinates".into(),
-                kind: FieldType::Custom(kind.into()),
-                required: true,
-                options_from: None,
-                schema: None,
-                ..input_field_defaults()
-            });
-            let error = manifest
-                .validate()
-                .expect_err("custom fields without a valid kind and schema must fail");
-            assert!(
-                error.to_string().contains("requires schema")
-                    || error.to_string().contains("invalid custom field type")
-            );
-        }
+        let error = manifest_with_field(InputField {
+            id: "coordinates".into(),
+            kind: FieldType::Custom("geo.point".into()),
+            required: true,
+            options_from: None,
+            schema: None,
+            ..input_field_defaults()
+        })
+        .validate()
+        .expect_err("custom fields without schema must fail");
+        assert_eq!(
+            error.to_string(),
+            "invalid manifest: input `coordinates` custom field type `geo.point` requires schema"
+        );
+        let error = manifest_with_field(InputField {
+            id: "coordinates".into(),
+            kind: FieldType::Custom("Geo Point".into()),
+            required: true,
+            options_from: None,
+            schema: Some(schema),
+            ..input_field_defaults()
+        })
+        .validate()
+        .expect_err("custom field type must be a namespaced identifier");
+        assert_eq!(
+            error.to_string(),
+            "invalid manifest: input `coordinates` has invalid custom field type: identifier `Geo Point` must use only lowercase ASCII letters, digits, `_`, and `.`"
+        );
     }
     #[test]
     fn validates_on_exhausted_forms_inside_reusable_blocks() {
@@ -520,29 +555,42 @@ version = "0.1.0"
                 .validate()
                 .expect("reasoning effort should validate");
         }
-        for field in ["temperature = 0.5", "seed = 42"] {
+        let error = manifest_with_llm_settings("reasoning_effort = \"ludicrous\"")
+            .validate()
+            .expect_err("an unknown reasoning effort must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid manifest: [llm].reasoning_effort `ludicrous` is neither a known effort nor a template"
+        );
+        for field in ["temperature = 0.5", "top_p = 0.9", "seed = 42"] {
             let manifest =
                 manifest_with_llm_settings(&format!("reasoning_effort = \"high\"\n{field}"));
             let error = manifest
                 .validate()
                 .expect_err("reasoning and sampling controls must not be mixed");
-            assert!(error.to_string().contains("must be omitted"));
+            assert!(
+                error.to_string().contains("must be omitted"),
+                "{field}: {error}"
+            );
         }
     }
     #[test]
     fn llm_limits_reject_invalid_values() {
-        for settings in [
-            "max_tokens = 0",
-            "temperature = -0.1",
-            "temperature = 2.1",
-            "max_context_bytes = 0",
-            "max_context_tokens = 0",
-            "max_media_bytes = 0",
+        for (settings, field) in [
+            ("max_tokens = 0", "max_tokens"),
+            ("temperature = -0.1", "temperature"),
+            ("temperature = 2.1", "temperature"),
+            ("max_context_bytes = 0", "max_context_bytes"),
+            ("max_context_tokens = 0", "max_context_tokens"),
+            ("max_media_bytes = 0", "max_media_bytes"),
         ] {
             let error = manifest_with_llm_settings(settings)
                 .validate()
                 .expect_err("invalid LLM limits must be rejected");
-            assert!(error.to_string().contains("[llm]."));
+            assert!(
+                error.to_string().contains(&format!("[llm].{field}")),
+                "{settings}: {error}"
+            );
         }
         // Explicit large limits have no mechanistic ceiling.
         for settings in [
@@ -638,28 +686,24 @@ unknown_instruction = "nope"
             .expect("structured output with tools is a declared provider capability");
     }
     #[test]
-    fn model_price_rules_are_defined_once_for_every_caller() {
+    fn cache_rates_fall_back_to_input_and_keep_an_explicit_zero() {
         let model = ModelRef {
             provider: "p".into(),
             model: "m".into(),
             input_cost_per_million_usd: Some(2.0),
             cache_creation_input_cost_per_million_usd: None,
             cache_read_input_cost_per_million_usd: Some(0.5),
-            output_cost_per_million_usd: Some(4.0),
+            output_cost_per_million_usd: None,
             web_search_call_cost_usd: None,
             cost_tiers: Vec::new(),
         };
-        assert_eq!(model.invalid_price(), None);
         // An absent cache rate bills at the ordinary input rate, and an
         // explicit zero stays zero.
         assert_eq!(model.cache_read_rate(), Some(0.5));
         assert_eq!(model.cache_creation_rate(), Some(2.0));
-        let mut zero = model.clone();
+        let mut zero = model;
         zero.cache_read_input_cost_per_million_usd = Some(0.0);
         assert_eq!(zero.cache_read_rate(), Some(0.0));
-        let mut invalid = model.clone();
-        invalid.output_cost_per_million_usd = Some(f64::NAN);
-        assert_eq!(invalid.invalid_price(), Some("output_cost_per_million_usd"));
     }
     #[test]
     fn model_cost_tiers_must_be_valid_and_ordered() {
@@ -768,14 +812,23 @@ input_cost_per_million_usd = -1.0
     }
     #[test]
     fn llm_model_names_must_not_be_empty() {
-        for model in [
-            "model = { provider = \"\", model = \"gpt\" }",
-            "model = { provider = \"openai\", model = \"\" }",
+        for (model, name) in [
+            ("model = { provider = \"\", model = \"gpt\" }", "model"),
+            ("model = { provider = \"openai\", model = \"\" }", "model"),
+            ("models = [{ provider = \"\", model = \"gpt\" }]", "models"),
+            (
+                "models = [{ provider = \"openai\", model = \"\" }]",
+                "models",
+            ),
         ] {
             let error = manifest_with_llm_settings(model)
                 .validate()
                 .expect_err("empty model identifiers must fail");
-            assert!(error.to_string().contains("must not be empty"));
+            assert_eq!(
+                error.to_string(),
+                format!("invalid manifest: [llm].{name} provider and model must not be empty"),
+                "{model}"
+            );
         }
     }
     #[test]
@@ -792,15 +845,19 @@ input_cost_per_million_usd = -1.0
         manifest
             .validate()
             .expect("the maximum scan window should validate");
-        manifest.runtime.journal_scan_window_bytes =
-            Some(policy::MIN_JOURNAL_SCAN_WINDOW_BYTES - 1);
-        let error = manifest
-            .validate()
-            .expect_err("an undersized scan window must be rejected");
-        assert!(
-            error.to_string().contains("journal_scan_window_bytes"),
-            "{error}"
-        );
+        for window in [
+            policy::MIN_JOURNAL_SCAN_WINDOW_BYTES - 1,
+            policy::MAX_JOURNAL_SCAN_WINDOW_BYTES + 1,
+        ] {
+            manifest.runtime.journal_scan_window_bytes = Some(window);
+            let error = manifest
+                .validate()
+                .expect_err("an out-of-range scan window must be rejected");
+            assert!(
+                error.to_string().contains("journal_scan_window_bytes"),
+                "{window}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -831,44 +888,55 @@ max_bytes = 1024
         .validate()
         .expect("a complete run_ref should validate");
 
-        let error = manifest(
-            r#"
+        type RunRefCase = (&'static str, &'static str);
+        let cases: [RunRefCase; 4] = [
+            (
+                r#"
+[resources.prev.params]
+selector = {}
+artifact = "report.txt"
+max_bytes = 1024
+"#,
+                "resource `prev` type `run_ref` requires exactly one selector: run_id, latest_success, or latest_terminal",
+            ),
+            (
+                r#"
 [resources.prev.params]
 selector = { run_id = "run-1", latest_success = "producer" }
 artifact = "report.txt"
 max_bytes = 1024
 "#,
-        )
-        .validate()
-        .expect_err("two selectors must be rejected");
-        assert!(
-            error.to_string().contains("exactly one selector"),
-            "{error}"
-        );
-
-        let error = manifest(
-            r#"
+                "resource `prev` type `run_ref` requires exactly one selector: run_id, latest_success, or latest_terminal",
+            ),
+            (
+                r#"
 [resources.prev.params]
 selector = { run_id = "run-1" }
 artifact = "../escape.txt"
 max_bytes = 1024
 "#,
-        )
-        .validate()
-        .expect_err("an escaping artifact must be rejected");
-        assert!(error.to_string().contains("safe relative path"), "{error}");
-
-        let error = manifest(
-            r#"
+                "resource `prev` type `run_ref` artifact must be a safe relative path",
+            ),
+            (
+                r#"
 [resources.prev.params]
 selector = { run_id = "run-1" }
 artifact = "report.txt"
 max_bytes = 0
 "#,
-        )
-        .validate()
-        .expect_err("a zero bound must be rejected");
-        assert!(error.to_string().contains("max_bytes"), "{error}");
+                "resource `prev` type `run_ref` max_bytes must be greater than zero",
+            ),
+        ];
+        for (params, expected) in cases {
+            let error = manifest(params)
+                .validate()
+                .expect_err("invalid run_ref params must fail");
+            assert_eq!(
+                error.to_string(),
+                format!("invalid manifest: {expected}"),
+                "{params}"
+            );
+        }
     }
 
     #[test]
@@ -1490,12 +1558,26 @@ path = "resource"
         }
     }
     #[test]
-    fn step_type_classifies_ids() {
+    fn step_type_accepts_only_canonical_lowercase_ids() {
         let step_type = StepType::parse("llm.generate").expect("step type should be valid");
         assert_eq!(step_type.as_str(), "llm.generate");
-        assert!(StepType::parse("Llm.Generate").is_err());
-        assert!(StepType::parse("llm-generate").is_err());
-        assert!(StepType::parse("").is_err());
+        for (invalid, expected) in [
+            (
+                "Llm.Generate",
+                "step type `Llm.Generate` must use only lowercase ASCII letters, digits, `_`, and `.`",
+            ),
+            (
+                "llm-generate",
+                "step type `llm-generate` must use only lowercase ASCII letters, digits, `_`, and `.`",
+            ),
+            ("", "step type must not be empty"),
+        ] {
+            assert_eq!(
+                StepType::parse(invalid).expect_err("invalid step type must be rejected"),
+                expected,
+                "{invalid:?}"
+            );
+        }
     }
     #[test]
     fn node_def_rejects_step_params_outside_params_table() {
@@ -1574,6 +1656,20 @@ output_file = "draft.md"
             })]
         );
         assert_eq!(node.params_json()["context"][0]["resource"], "todo_api");
+        let error = toml::from_str::<NodeDef>(
+            r#"
+id = "draft"
+type = "llm.generate"
+context = [{ resource = "todo_api", unknown = "value" }]
+"#,
+        )
+        .expect_err("unknown resource selector fields must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("data did not match any variant of untagged enum ContextRef"),
+            "{error}"
+        );
     }
     #[test]
     fn failure_policy_resolves_kind_and_node_override() {
@@ -1760,7 +1856,7 @@ on_indeterminate = "fail"
     }
 
     #[test]
-    fn manifest_reader_stops_at_the_configured_byte_limit() {
+    fn manifest_reader_enforces_byte_limit_and_classifies_read_failures() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock must follow the Unix epoch")
