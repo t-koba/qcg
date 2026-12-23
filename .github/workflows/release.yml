@@ -1,5 +1,14 @@
 name: Release Bundles
 
+# One run per workflow and ref: a request made while a run is in progress
+# waits instead of starting a second full run, and a newer request replaces
+# the waiting one. A run that can still pass is never cancelled
+# (cancel-in-progress: false). The ref keeps release tags, other branches and
+# pull requests in separate groups from development-branch runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 on:
   push:
     tags:
