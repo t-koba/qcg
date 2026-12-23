@@ -2792,10 +2792,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn anthropic_provider_state_checkpoint_is_private_and_restorable() {
-        let run_id = format!("agent-anthropic-state-{}", std::process::id());
-        let (_temp, journal, journal_path) = execute_level_journal("anthropic-state", &run_id);
+    /// Shared execute-level setup: a journal and run context for the agent
+    /// node in a fresh temp root, so each execute-level test states only
+    /// the behaviour it exercises.
+    fn execute_level_run(
+        dir_name: &str,
+        run_id: &str,
+    ) -> (TempDir, engine::JournalWriter, engine::RunContext, NodeDef) {
+        let (temp, journal, journal_path) = execute_level_journal(dir_name, run_id);
         let root = journal_path.parent().expect("journal parent");
         let workspace = root.join("workspace");
         let metadata = root.join("meta");
@@ -2823,7 +2827,7 @@ mod tests {
             params: Default::default(),
         };
         let run = engine::RunContext::for_tests(
-            run_id,
+            run_id.into(),
             workspace,
             metadata,
             contract,
@@ -2831,6 +2835,14 @@ mod tests {
             BTreeMap::new(),
         )
         .expect("run");
+        (temp, journal, run, node)
+    }
+
+    /// Journals a checkpoint whose transcript carries Anthropic provider
+    /// state with encrypted content, and returns the journal-side pieces
+    /// the privacy and restore contracts inspect.
+    fn journaled_anthropic_checkpoint()
+    -> (TempDir, engine::JournalWriter, engine::RunContext, Value) {
         let state = json!([{
             "type":"qcg.anthropic_messages",
             "provider":"anthropic",
@@ -2854,6 +2866,8 @@ mod tests {
             used_calls: BTreeMap::new(),
             removed_files: BTreeSet::new(),
         };
+        let run_id = format!("agent-anthropic-state-{}", std::process::id());
+        let (temp, journal, run, node) = execute_level_run("anthropic-state", &run_id);
         let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
         let ctx = engine::StepContext {
             run: &run,
@@ -2863,6 +2877,12 @@ mod tests {
         };
         record_agent_checkpoint(&ctx, &node, 1, "turn_completed", &checkpoint, &[])
             .expect("checkpoint should journal");
+        (temp, journal, run, state)
+    }
+
+    #[test]
+    fn anthropic_provider_state_is_redacted_from_the_journaled_checkpoint() {
+        let (_temp, journal, _run, _state) = journaled_anthropic_checkpoint();
         let journal_state = journal.state();
         let saved = journal_state.checkpoints[&model::NodePath::root("agent")]["messages"][0]
             ["provider_state"]
@@ -2873,9 +2893,20 @@ mod tests {
                 .unwrap()
                 .contains("encrypted_content")
         );
+    }
 
+    #[test]
+    fn anthropic_provider_state_restores_from_the_journaled_checkpoint() {
+        let (_temp, journal, run, state) = journaled_anthropic_checkpoint();
+        let mut vars = contract::ValueBag::with_inputs(BTreeMap::new());
+        let ctx = engine::StepContext {
+            run: &run,
+            journal: &journal,
+            vars: &mut vars,
+            llm: None,
+        };
         let mut messages: Vec<llm::ChatMessage> = serde_json::from_value(
-            journal_state.checkpoints[&model::NodePath::root("agent")]["messages"].clone(),
+            journal.state().checkpoints[&model::NodePath::root("agent")]["messages"].clone(),
         )
         .expect("checkpoint messages should decode");
         restore_anthropic_transcript(&ctx, &mut messages).expect("private state should restore");
@@ -2893,42 +2924,7 @@ mod tests {
         // record_agent_checkpoint stamps the authoritative run-wide set from
         // folded journal state.
         let run_id = format!("agent-checkpoint-removal-{}", std::process::id());
-        let (_temp, journal, journal_path) = execute_level_journal("checkpoint-removal", &run_id);
-        let root = journal_path.parent().expect("journal parent");
-        let workspace = root.join("workspace");
-        let metadata = root.join("meta");
-        std::fs::create_dir_all(&workspace).expect("workspace");
-        std::fs::create_dir_all(&metadata).expect("metadata");
-        std::fs::write(
-            root.join(contract::MANIFEST_FILE),
-            "[generator]\nid = \"t\"\nname = \"t\"\nversion = \"0.1.0\"\n\n[llm]\nmodel = { provider = \"fake\", model = \"test\" }\nmax_tokens = 8\n\n[[flow]]\nid = \"agent\"\ntype = \"llm.agent\"\n\n[flow.params]\nprompt = \"p\"\nmax_iterations = 1\nmax_tokens_total = 8\n",
-        )
-        .expect("manifest");
-        let contract = contract::Contract::load(root).expect("contract");
-        let node = NodeDef {
-            id: "agent".into(),
-            kind: contract::StepType::literal("llm.agent"),
-            needs: vec![],
-            when: None,
-            on_deps: contract::OnDeps::AllSucceeded,
-            context: vec![],
-            output: None,
-            artifact: None,
-            on_fail: None,
-            failure: None,
-            retry: None,
-            reuse: None,
-            params: Default::default(),
-        };
-        let run = engine::RunContext::for_tests(
-            run_id,
-            workspace,
-            metadata,
-            contract,
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-        .expect("run");
+        let (_temp, journal, run, node) = execute_level_run("checkpoint-removal", &run_id);
         journal
             .event(
                 "agent_file_changes",
