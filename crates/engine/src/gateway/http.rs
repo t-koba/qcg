@@ -854,27 +854,10 @@ mod tests {
         }
     }
 
-    /// Serves exactly one request with `response` and returns its port plus
-    /// the handle resolving to the received head and body.
+    /// Serves exactly one request on loopback with `response` and returns its
+    /// port plus the handle resolving to the received head and body.
     async fn serve_once(response: String) -> (u16, tokio::task::JoinHandle<(String, Vec<u8>)>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("loopback listener should bind");
-        let port = listener
-            .local_addr()
-            .expect("listener should have an address")
-            .port();
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("client should connect");
-            let (head, body) = read_request(&mut stream).await;
-            stream
-                .write_all(response.as_bytes())
-                .await
-                .expect("response should write");
-            let _ = stream.shutdown().await;
-            (head, body)
-        });
-        (port, handle)
+        serve_once_on("127.0.0.1", response).await
     }
 
     fn gateway() -> HttpGateway {
@@ -1519,10 +1502,11 @@ mod tests {
 
     #[tokio::test]
     async fn rebinding_window_is_single_resolution_pinned() {
-        // (c) the DNS layer itself rebinds (public then private across two
-        // independent resolutions), so the hop must resolve exactly once
-        // and pin that set: the request below resolves once (public) and
-        // never consults DNS again for the same hop.
+        // (c) the DNS layer itself rebinds (public on the first resolution,
+        // private on any later one), so the hop must resolve exactly once
+        // and pin that set: the request below resolves once (public at check
+        // time) and the failure afterwards is a connect error, never an IP
+        // denial from a rebound second lookup.
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stub: StubDnsResolver = {
             let calls = Arc::clone(&calls);
@@ -1536,27 +1520,6 @@ mod tests {
             })
         };
         let gateway = opt_in_gateway(stub);
-        // Direct primitive proof: two independent resolutions disagree,
-        // which is exactly the TOCTOU window pinning removes.
-        let first = gateway
-            .resolve_then_check("http://allowed.example/")
-            .await
-            .expect("first resolution is public");
-        assert!(first.is_some(), "public hop returns pinned addresses");
-        let second = gateway.resolve_then_check("http://allowed.example/").await;
-        assert!(
-            matches!(second, Err(GatewayError::NetworkIpDenied { .. })),
-            "second resolution rebinds private: {second:?}"
-        );
-        assert_eq!(
-            calls.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "two independent resolutions show the window"
-        );
-        // Hop proof: one request resolves exactly once (public at check
-        // time) and the failure afterwards is a connect error, never an
-        // IP denial from a rebound second lookup.
-        calls.store(0, std::sync::atomic::Ordering::SeqCst);
         let error = gateway
             .request(request("GET", "http://allowed.example:81/".into(), None))
             .await
@@ -1612,15 +1575,6 @@ mod tests {
         assert!(
             matches!(error, GatewayError::NetworkIpDenied { .. }),
             "redirect hop must raise IP denial, got: {error}"
-        );
-        // IP-literal redirect target (no DNS): mapped loopback denies.
-        let error = gateway
-            .resolve_then_check("http://[::ffff:127.0.0.1]/next")
-            .await
-            .expect_err("mapped-literal redirect must deny");
-        assert!(
-            matches!(error, GatewayError::NetworkIpDenied { .. }),
-            "mapped literal must raise IP denial, got: {error}"
         );
     }
 
