@@ -1542,12 +1542,15 @@ mod tests {
         .unwrap();
         assert_eq!(tools.len(), 2, "both tools fit the exact byte limit");
 
-        let mut bounded_tools = vec![first];
+        // The multibyte tool must be the one that crosses the limit: a
+        // character-counting accumulator would accept it here, while byte
+        // counting rejects, so this case fails if the limit stops counting bytes.
+        let mut bounded_tools = vec![second];
         let mut bounded_size = serde_json::to_vec(&bounded_tools).unwrap().len();
         let error = append_tool_within_response_limit(
             &mut bounded_tools,
             &mut bounded_size,
-            second,
+            first,
             exact_limit - 1,
             "size-test",
         )
