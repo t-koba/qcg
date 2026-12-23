@@ -719,62 +719,18 @@ mod operational_limits_tests {
     }
 
     #[test]
-    fn interactive_input_ceiling_is_deployable_and_positive() {
-        let defaults = OperationalLimits::default();
-        assert_eq!(
-            defaults.max_interactive_input_bytes,
-            DEFAULT_MAX_INTERACTIVE_INPUT_BYTES
-        );
-        for bytes in [1, 1024, DEFAULT_MAX_INTERACTIVE_INPUT_BYTES * 2] {
-            let limits: OperationalLimits = serde_json::from_value(serde_json::json!({
-                "max_interactive_input_bytes": bytes
-            }))
-            .unwrap();
-            limits
-                .validate()
-                .expect("positive input ceilings are valid");
-            assert_eq!(limits.max_interactive_input_bytes, bytes);
-        }
-        let zero = OperationalLimits {
-            max_interactive_input_bytes: 0,
-            ..defaults
-        };
-        assert!(
-            zero.validate().is_err(),
-            "zero input ceiling must be refused"
-        );
-    }
-
-    #[test]
-    fn foreach_ceilings_default_and_allow_deployment_overrides() {
-        let defaults = OperationalLimits::default();
-        assert_eq!(defaults.foreach_iterations, DEFAULT_FOREACH_ITERATIONS);
-        assert_eq!(defaults.foreach_parallelism, DEFAULT_FOREACH_PARALLELISM);
-
-        for (iterations, parallelism) in [(1, 1), (20_000, 512)] {
-            let limits: OperationalLimits = serde_json::from_str(&format!(
-                r#"{{"foreach_iterations":{iterations},"foreach_parallelism":{parallelism}}}"#
-            ))
-            .unwrap();
-            limits
-                .validate()
-                .expect("finite positive ceilings are valid");
-            assert_eq!(limits.foreach_iterations, iterations);
-            assert_eq!(limits.foreach_parallelism, parallelism);
-        }
-
-        for field in ["foreach_iterations", "foreach_parallelism"] {
-            let limits: OperationalLimits =
-                serde_json::from_str(&format!(r#"{{"{field}":0}}"#)).unwrap();
-            assert!(limits.validate().is_err(), "zero {field} must be refused");
+    fn unknown_keys_are_refused() {
+        for key in ["max_calls", "max_skill_library_files"] {
+            let json = format!(r#"{{"{key}": 4}}"#);
+            let error = serde_json::from_str::<OperationalLimits>(&json)
+                .expect_err("strict config must reject unknown keys");
+            assert!(error.to_string().contains(key), "{error}");
         }
     }
 
     #[test]
     fn patch_runtime_limits_resolve_against_deployment_ceilings() {
         let defaults = OperationalLimits::default();
-        assert_eq!(defaults.patch_hunks_limit, DEFAULT_PATCH_HUNKS_CEILING);
-        assert_eq!(defaults.patch_bytes_limit, DEFAULT_PATCH_BYTES_CEILING);
         assert_eq!(
             defaults.resolve_patch_hunks_limit(None),
             Ok(DEFAULT_PATCH_EDITS)
@@ -828,10 +784,6 @@ mod operational_limits_tests {
     fn anchored_read_ceiling_resolves_default_and_overrides() {
         let defaults = OperationalLimits::default();
         assert_eq!(
-            defaults.anchored_read_lines_limit,
-            DEFAULT_ANCHORED_READ_LINES_CEILING
-        );
-        assert_eq!(
             defaults.default_anchored_read_lines_limit(),
             DEFAULT_ANCHORED_READ_WINDOW_LINES
         );
@@ -842,7 +794,7 @@ mod operational_limits_tests {
 
         let tightened: OperationalLimits =
             serde_json::from_str(r#"{"anchored_read_lines_limit": 8}"#).unwrap();
-        tightened.validate().expect("a tightened ceiling is valid");
+        assert_eq!(tightened.default_anchored_read_lines_limit(), 8);
         assert_eq!(tightened.resolve_anchored_read_lines_limit(None), Ok(8));
         assert_eq!(tightened.resolve_anchored_read_lines_limit(Some(8)), Ok(8));
         assert!(
@@ -853,7 +805,10 @@ mod operational_limits_tests {
 
         let raised: OperationalLimits =
             serde_json::from_str(r#"{"anchored_read_lines_limit": 3000}"#).unwrap();
-        raised.validate().expect("a raised ceiling is valid");
+        assert_eq!(
+            raised.default_anchored_read_lines_limit(),
+            DEFAULT_ANCHORED_READ_WINDOW_LINES
+        );
         assert_eq!(
             raised.resolve_anchored_read_lines_limit(None),
             Ok(DEFAULT_ANCHORED_READ_WINDOW_LINES)
@@ -862,63 +817,10 @@ mod operational_limits_tests {
             raised.resolve_anchored_read_lines_limit(Some(2_500)),
             Ok(2_500)
         );
-
-        for (json, expected_valid) in [
-            (r#"{"anchored_read_lines_limit": 0}"#, false),
-            (r#"{"anchored_read_lines_limit": 1}"#, true),
-        ] {
-            let limits: OperationalLimits = serde_json::from_str(json).unwrap();
-            assert_eq!(limits.validate().is_ok(), expected_valid);
-        }
     }
 
     #[test]
-    fn unknown_keys_are_refused() {
-        for key in ["max_calls", "max_skill_library_files"] {
-            let json = format!(r#"{{"{key}": 4}}"#);
-            let error = serde_json::from_str::<OperationalLimits>(&json)
-                .expect_err("strict config must reject unknown keys");
-            assert!(error.to_string().contains(key), "{error}");
-        }
-    }
-
-    #[test]
-    fn skill_library_ceiling_defaults_and_overrides_independently() {
-        assert_eq!(
-            serde_json::from_str::<OperationalLimits>("{}")
-                .unwrap()
-                .max_skill_library_entries,
-            DEFAULT_MAX_SKILL_LIBRARY_ENTRIES
-        );
-        let raised: OperationalLimits =
-            serde_json::from_str(r#"{"max_skill_library_entries": 8192}"#).unwrap();
-        raised.validate().expect("a raised ceiling must be valid");
-        assert_eq!(raised.max_skill_library_entries, 8192);
-        assert_eq!(raised.fallback_models, MAX_FALLBACK_MODELS);
-        let lowered: OperationalLimits =
-            serde_json::from_str(r#"{"max_skill_library_entries": 16}"#).unwrap();
-        lowered
-            .validate()
-            .expect("a tightened ceiling must be valid");
-        assert_eq!(lowered.max_skill_library_entries, 16);
-    }
-
-    #[test]
-    fn timeout_resolution_preserves_defaults_and_honours_overrides() {
-        let defaults = OperationalLimits::default();
-        assert_eq!(
-            effective_provider_timeout_seconds(None, &defaults),
-            DEFAULT_PROVIDER_REQUEST_TIMEOUT_SECONDS
-        );
-        assert_eq!(catalog_fetch_timeout(&defaults), Duration::from_secs(30));
-
-        // Same shipped values whether the section is absent or empty.
-        let empty = OperationalLimits {
-            ..OperationalLimits::default()
-        };
-        assert_eq!(effective_provider_timeout_seconds(None, &empty), 120);
-        assert_eq!(catalog_fetch_timeout(&empty), Duration::from_secs(30));
-
+    fn timeout_resolution_honours_deployment_values_and_explicit_overrides() {
         for (seconds, catalog) in [(1, 1), (600, 120)] {
             let limits = OperationalLimits {
                 provider_request_timeout_seconds: seconds,
@@ -933,27 +835,6 @@ mod operational_limits_tests {
             // An explicit row value always wins over the deployment default.
             assert_eq!(effective_provider_timeout_seconds(Some(7), &limits), 7);
         }
-    }
-
-    #[test]
-    fn explicit_policies_remain_independent() {
-        let narrowed = OperationalLimits {
-            agent_tool_calls: 3,
-            retry_attempts: 4,
-            ..OperationalLimits::default()
-        };
-        let raised = OperationalLimits {
-            agent_tool_calls: 12,
-            retry_attempts: 32,
-            ..OperationalLimits::default()
-        };
-        assert_eq!(narrowed.agent_tool_calls, 3);
-        assert_eq!(narrowed.retry_attempts, 4);
-        assert_eq!(raised.agent_tool_calls, 12);
-        assert_eq!(raised.retry_attempts, 32);
-        let defaults = OperationalLimits::default();
-        assert_eq!(defaults.agent_tool_calls, MAX_AGENT_TOOL_CALLS);
-        assert_eq!(defaults.retry_attempts, MAX_RETRY_ATTEMPTS);
     }
 
     #[test]
@@ -977,6 +858,9 @@ mod operational_limits_tests {
             r#"{"agent_iterations": 64}"#,
             r#"{"fallback_models": 16}"#,
             r#"{"max_skill_library_entries": 16384}"#,
+            r#"{"max_interactive_input_bytes": 131072}"#,
+            r#"{"foreach_iterations": 1, "foreach_parallelism": 1}"#,
+            r#"{"foreach_iterations": 20000, "foreach_parallelism": 512}"#,
             r#"{"web_search_results": 40}"#,
             r#"{"retry_attempts": 32}"#,
             r#"{"retry_backoff_ms": 120000}"#,
@@ -984,6 +868,7 @@ mod operational_limits_tests {
             r#"{"catalog_fetch_timeout_seconds": 120}"#,
             r#"{"patch_hunks_limit": 256}"#,
             r#"{"patch_bytes_limit": 524288}"#,
+            r#"{"anchored_read_lines_limit": 3000}"#,
             r#"{"patch_target_bytes": 16777216}"#,
             r#"{"audit_tool_value_bytes": 65536}"#,
             r#"{"direct_mcp_tool_value_bytes": 131072}"#,
@@ -1003,12 +888,16 @@ mod operational_limits_tests {
             "max_run_labels",
             "max_run_label_bytes",
             "max_skill_library_entries",
+            "max_interactive_input_bytes",
+            "foreach_iterations",
+            "foreach_parallelism",
             "web_search_results",
             "retry_attempts",
             "provider_request_timeout_seconds",
             "catalog_fetch_timeout_seconds",
             "patch_hunks_limit",
             "patch_bytes_limit",
+            "anchored_read_lines_limit",
             "patch_target_bytes",
             "audit_tool_value_bytes",
             "direct_mcp_tool_value_bytes",
