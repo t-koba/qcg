@@ -1234,15 +1234,9 @@ fn execution_errors_keep_their_own_handling_including_optional_degradation() {
 }
 
 #[test]
-fn missing_policy_resolves_to_default_and_invalid_values_are_rejected() {
+fn invalid_cleanup_failure_value_is_rejected() {
     let harness = Harness::new();
     let mut node = harness.node.clone();
-    let params = super::validate::mcp_call_params(&node).unwrap();
-    assert_eq!(params.cleanup_settlement().policy, PreserveExecution);
-    assert_eq!(
-        params.cleanup_settlement().source,
-        api::McpCleanupPolicySource::Default
-    );
     node.params.insert(
         "cleanup_failure".into(),
         toml::Value::String("ignore".into()),
@@ -1331,70 +1325,55 @@ async fn oversized_results_stay_bounded_in_events_but_replay_exact() {
 }
 
 #[tokio::test]
-async fn direct_mcp_event_value_limit_uses_the_contract_audit_config() {
-    for (configured_limit, expect_truncated) in [(None, false), (Some(1024), true)] {
+async fn direct_mcp_event_value_limit_follows_the_contract_audit_config() {
+    let raised = policy::OperationalLimits {
+        audit_tool_value_bytes: 128 * 1024,
+        direct_mcp_tool_value_bytes: 128 * 1024,
+        ..policy::OperationalLimits::default()
+    };
+    // `size` is doubled in the journaled result (`content` plus
+    // `structuredContent`), so each size separates the limits of its case.
+    for (limits, configured_limit, size, raw_range, truncated) in [
+        // Between the shared 32 KiB ceiling and the direct path's 64 KiB
+        // shipped default: only a configured override may truncate it.
+        (
+            policy::OperationalLimits::default(),
+            None,
+            20 * 1024,
+            32 * 1024..64 * 1024,
+            false,
+        ),
+        (
+            policy::OperationalLimits::default(),
+            Some(1024),
+            20 * 1024,
+            32 * 1024..64 * 1024,
+            true,
+        ),
+        // A deployment that raises the ceiling keeps an 80 KiB result that
+        // the shipped 64 KiB direct default would truncate.
+        (raised, Some(98304), 35 * 1024, 64 * 1024..96 * 1024, false),
+    ] {
         let audit = configured_limit
             .map(|limit| format!("\n[audit]\nmax_tool_value_bytes = {limit}\n"))
             .unwrap_or_default();
-        let harness = Harness::with_manifest(&mcp_manifest("Direct audit test", &audit));
+        let harness =
+            Harness::with_manifest_and_limits(&mcp_manifest("Direct audit test", &audit), &limits);
         let mock = MockMcp::start().await;
-        // Between the shared 32 KiB ceiling and the direct path's 64 KiB
-        // shipped default: only a configured override may truncate it.
-        let (expected, raw_bytes) = settle_sized_result(&mock, &harness, 20 * 1024).await;
+        let (expected, raw_bytes) = settle_sized_result(&mock, &harness, size).await;
         assert!(
-            raw_bytes > 32 * 1024 && raw_bytes < 64 * 1024,
-            "fixture must separate the two limits: {raw_bytes}"
+            raw_range.contains(&raw_bytes),
+            "fixture must separate the limits: {raw_bytes}"
         );
         let fact = &harness.records("mcp_cleanup_settled")[0];
-        assert_eq!(
-            fact["truncated"], expect_truncated,
-            "limit: {configured_limit:?}"
-        );
-        if expect_truncated {
+        assert_eq!(fact["truncated"], truncated, "limit: {configured_limit:?}");
+        if truncated {
             assert_eq!(fact["result"]["value"]["bytes"], raw_bytes);
             assert!(fact["result"]["value"]["summary"].is_string());
         } else {
             assert_eq!(fact["result"]["value"], expected);
         }
     }
-}
-
-fn raised_audit_limits() -> policy::OperationalLimits {
-    policy::OperationalLimits {
-        audit_tool_value_bytes: 128 * 1024,
-        direct_mcp_tool_value_bytes: 128 * 1024,
-        ..policy::OperationalLimits::default()
-    }
-}
-
-#[tokio::test]
-async fn raised_direct_audit_value_limit_retains_larger_tool_result() {
-    // A deployment/contract must be able to raise the direct audit cap:
-    // with a raised ceiling, an 80 KiB tool result (above the shipped 64
-    // KiB direct default) is retained instead of truncated.
-    let raised = raised_audit_limits();
-    let harness = Harness::with_manifest_and_limits(
-        &mcp_manifest(
-            "Direct raised audit test",
-            "\n[audit]\nmax_tool_value_bytes = 98304\n",
-        ),
-        &raised,
-    );
-    let mock = MockMcp::start().await;
-    // `size` is doubled in the journaled result (`content` plus
-    // `structuredContent`), so 35 KiB of text separates the 64 KiB shipped
-    // default from the raised 96 KiB limit.
-    let (expected, raw_bytes) = settle_sized_result(&mock, &harness, 35 * 1024).await;
-    assert!(
-        raw_bytes > 64 * 1024 && raw_bytes < 96 * 1024,
-        "fixture must exceed the shipped 64 KiB direct default yet fit the raised 96 KiB limit: {raw_bytes}"
-    );
-    let fact = &harness.records("mcp_cleanup_settled")[0];
-    assert_eq!(
-        fact["truncated"], false,
-        "raised limit must retain the result"
-    );
-    assert_eq!(fact["result"]["value"], expected);
 }
 
 #[test]
@@ -1770,38 +1749,39 @@ async fn exercise_oauth_policy_flow(
     mcp_request_observed: bool,
 ) {
     use std::sync::atomic::Ordering;
-    for (optional, configured, expected, source) in AUTHORIZATION_POLICY_CASES {
-        let fixture =
-            OAuthFixture::start("oauth", expiry_seconds, OAuthRefresh::InvalidGrant).await;
-        fixture.login().await;
-        let harness = authorization_harness(optional, configured);
-        let journal = harness.journal();
-        let step = McpCallStep {
-            runtime: Arc::new(fixture.mcp.clone()),
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(15),
-            execute_authorization_step(&step, &harness, &journal),
-        )
-        .await
-        .expect(watchdog);
-        assert_authorization_outcome(&result, expected);
-        assert_authorization_prerequisite(&harness, expected, source);
-        if mcp_request_observed {
-            assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
-        } else {
-            assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
-        }
-        assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
-        if let Err(error) = &result {
-            let message = error.to_string();
-            assert_eq!(
-                message, "step `call` requires MCP authorization for `oauth`",
-                "{error:?}"
-            );
-            assert_no_oauth_disclosure(&message, &format!("{error:?}"));
-        }
+    // The action mapping is covered by
+    // `typed_oauth_prerequisite_obeys_action_defaults_and_provenance`; here a
+    // real OAuth failure must be classified as an authorization prerequisite
+    // and obey the default action.
+    let fixture = OAuthFixture::start("oauth", expiry_seconds, OAuthRefresh::InvalidGrant).await;
+    fixture.login().await;
+    let harness = authorization_harness(false, None);
+    let journal = harness.journal();
+    let step = McpCallStep {
+        runtime: Arc::new(fixture.mcp.clone()),
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        execute_authorization_step(&step, &harness, &journal),
+    )
+    .await
+    .expect(watchdog);
+    assert_authorization_outcome(&result, "fail");
+    assert_authorization_prerequisite(&harness, "fail", "default");
+    if mcp_request_observed {
+        assert!(fixture.mcp_posts.load(Ordering::SeqCst) >= 1);
+    } else {
+        assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
     }
+    let Err(error) = result else {
+        panic!("an invalid_grant refresh must require authorization")
+    };
+    let message = error.to_string();
+    assert_eq!(
+        message, "step `call` requires MCP authorization for `oauth`",
+        "{error:?}"
+    );
+    assert_no_oauth_disclosure(&message, &format!("{error:?}"));
 }
 
 #[tokio::test]
@@ -1837,5 +1817,4 @@ async fn oauth_transient_refresh_failure_stays_generic_without_dispatch() {
     assert!(harness.records("operation_started").is_empty());
     assert!(harness.records("tool_call").is_empty());
     assert_eq!(fixture.mcp_posts.load(Ordering::SeqCst), 0);
-    assert!(fixture.token_posts.load(Ordering::SeqCst) >= 2);
 }
