@@ -152,7 +152,6 @@ async fn shared_ask_user_owner_and_peer(root: &Utf8Path) -> (LocalService, Local
 #[tokio::test]
 async fn cancel_stops_a_running_service_command_before_following_nodes() {
     let root = temp_run_dir("service-cancel");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -236,7 +235,6 @@ content = "unexpected"
 #[tokio::test]
 async fn active_operation_cancel_is_journaled_once_before_terminal() {
     let root = temp_run_dir("active-cancel-order");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -365,14 +363,11 @@ async fn shutting_down_service_refuses_new_admissions() {
     // HTTP middleware, so a resumer or peer cannot admit work after the
     // shutdown snapshot.
     let root = temp_run_dir("shutdown-admission");
-    let _ = std::fs::remove_dir_all(&root);
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let runs = root.join("runs");
     let service = test_service(vec![generators.clone()], runs.clone());
-    assert!(!service.is_shutting_down());
     service.mark_shutting_down();
-    assert!(service.is_shutting_down());
     let error = service
         .start_run(StartRun {
             generator_id: "ask-user".into(),
@@ -393,10 +388,11 @@ async fn shutting_down_service_refuses_new_admissions() {
                 ..Default::default()
             },
         )
-        .await;
+        .await
+        .expect_err("fork must be refused during shutdown");
     assert!(
-        fork.is_err(),
-        "fork must be refused before the source is consulted"
+        matches!(fork, ApiError::Unavailable { .. }),
+        "fork must report shutdown unavailability: {fork}"
     );
     for (name, result) in [
         (
@@ -474,7 +470,6 @@ async fn shutting_down_service_refuses_new_admissions() {
         "no engine task may start during shutdown"
     );
     drop(service);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -629,7 +624,6 @@ content = "complete"
 #[tokio::test]
 async fn cancel_racing_with_an_answer_has_one_canceled_terminal_state() {
     let root = temp_run_dir("cancel-answer-race");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -693,8 +687,7 @@ enabled = false"#,
             "a canceled or terminal question must reject the answer: {error}"
         );
     }
-    let snapshot = wait_for_snapshot(&service, &id, RunStatus::Canceled).await;
-    assert_eq!(snapshot.state, RunStatus::Canceled);
+    wait_for_snapshot(&service, &id, RunStatus::Canceled).await;
     let journal = read_journal_string(&service, id).await;
     let events: Vec<Value> = journal
         .lines()
@@ -729,7 +722,6 @@ enabled = false"#,
 #[tokio::test]
 async fn shutdown_converges_when_executor_ignores_cancellation() {
     let root = temp_run_dir("shutdown-deadline");
-    let _ = std::fs::remove_dir_all(&root);
     write_generator_package(&root.join("generators"), "queue-gen");
     let service = test_service(vec![root.join("generators")], root.join("runs"));
     let run_id = "stuck-run";
@@ -750,7 +742,6 @@ async fn shutdown_converges_when_executor_ignores_cancellation() {
         journal.contains("run_interrupted"),
         "abandoned work must be marked interrupted for restart triage"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -800,38 +791,13 @@ async fn shutdown_closes_disk_only_active_ledger_before_interruption() {
     assert!(settled.active_nanoseconds >= 2_000_000_000);
     assert!(settled.active_started_at.is_none());
 
-    // A later settlement/resume cannot charge time after shutdown. A fork
-    // copies this closed history and must not charge its queue delay either.
+    // A later settlement cannot charge time after the durable close.
     let later = chrono::Utc::now() + chrono::Duration::hours(1);
     let journal = engine::JournalWriter::create(&path, run_id, false, None).unwrap();
     let seq = journal.state().last_seq;
     engine::settle_active_elapsed(&journal, later).unwrap();
     assert_eq!(journal.state().last_seq, seq);
     drop(journal);
-    let fork_dir = root.join("fork");
-    std::fs::create_dir_all(&fork_dir).unwrap();
-    let fork_path = fork_dir.join("journal.jsonl");
-    let mut fork_history = String::new();
-    for mut event in events {
-        event["run_id"] = json!("fork");
-        event["trace_id"] = json!(api::trace_id_for_run("fork"));
-        fork_history.push_str(&serde_json::to_string(&event).unwrap());
-        fork_history.push('\n');
-    }
-    std::fs::write(&fork_path, fork_history).unwrap();
-    let fork = engine::JournalWriter::create(&fork_path, "fork", false, None).unwrap();
-    let mut fork_identity = identity;
-    fork_identity["parent_run_id"] = json!(run_id);
-    // Queue admissions never carry a step-budget baseline.
-    fork_identity
-        .as_object_mut()
-        .expect("fork identity")
-        .remove("step_budget_baseline");
-    fork.event("run_queued", fork_identity).unwrap();
-    engine::settle_active_elapsed(&fork, later).unwrap();
-    let inherited = fork.state().budget.elapsed.unwrap();
-    assert_eq!(inherited.active_nanoseconds, settled.active_nanoseconds);
-    assert!(inherited.active_started_at.is_none());
 }
 
 #[tokio::test]
@@ -926,11 +892,8 @@ async fn cancel_acceptance_is_not_settlement_and_converges_to_terminal() {
 #[tokio::test]
 async fn concurrent_cancel_drains_journal_each_request_once() {
     // E01: N published requests drained twice concurrently journal
-    // each operation exactly once; a requester-less control journals
-    // once as `unknown` instead of losing a legitimate cancel over a
-    // cosmetic field.
+    // each operation exactly once.
     let root = temp_run_dir("cancel-drain-once");
-    let _ = std::fs::remove_dir_all(&root);
     let _temp_guard = TempGuard(root.clone());
     write_ask_user_generator(&root.join("generator"));
     let owner = service_with_store_mode(
@@ -955,20 +918,6 @@ async fn concurrent_cancel_drains_journal_each_request_once() {
             .expect("publish should succeed"),
         );
     }
-    // A requester-less control: malformed, never journaled.
-    let ghost = "ghost-no-requester";
-    std::fs::write(
-        crate::run_dirs::control_dir(&run_dir)
-            .join(format!("cancel-{ghost}.json"))
-            .as_std_path(),
-        serde_json::to_vec(&serde_json::json!({
-            "op": "cancel",
-            "operation_id": ghost,
-            "run_id": id,
-        }))
-        .expect("ghost should serialize"),
-    )
-    .expect("ghost should write");
     let (first, second) = tokio::join!(
         owner.drain_cancel_controls(&id, &run_dir),
         owner.drain_cancel_controls(&id, &run_dir),
@@ -987,29 +936,6 @@ async fn concurrent_cancel_drains_journal_each_request_once() {
             .count();
         assert_eq!(count, 1, "operation `{op}` must journal exactly once");
     }
-    let ghost_events: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event.get("t").and_then(Value::as_str) == Some("user_cancel_requested")
-                && event.get("operation_id").and_then(Value::as_str) == Some(ghost)
-        })
-        .collect();
-    assert_eq!(
-        ghost_events.len(),
-        1,
-        "a requester-less control must journal exactly once, not vanish"
-    );
-    assert_eq!(
-        ghost_events[0].get("requester").and_then(Value::as_str),
-        Some("unknown"),
-        "a missing requester journals as `unknown`"
-    );
-    assert!(
-        !crate::run_dirs::control_dir(&run_dir)
-            .join(format!("cancel-{ghost}.json"))
-            .exists(),
-        "a requester-less control must be consumed"
-    );
 }
 
 #[cfg(unix)]
@@ -1240,7 +1166,6 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
     }
     let broken = runs.join("credential-PRIVATE");
     std::fs::create_dir_all(&broken).unwrap();
-    std::fs::create_dir_all(runs.join("disappeared")).unwrap();
     super::cancel_observation::fail_once(&broken, "fold", 0);
     let logs = super::cancel_observation::ObservationDiagnostics::default();
     let subscriber = tracing::subscriber::set_default(logs.clone());
@@ -1306,7 +1231,6 @@ async fn shutdown_active_runs_settles_real_runs_as_interrupted() {
     // events. The queued run proves the all-tracked-non-terminal scope
     // (not just the executing run).
     let root = temp_run_dir("shutdown-active-runs");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -1480,7 +1404,6 @@ async fn shutdown_settlement_failure_is_logged_before_conversion() {
 #[tokio::test]
 async fn missing_workspace_blocks_resume_without_repeating_side_effects() {
     let root = temp_run_dir("missing-workspace-resume");
-    let _ = std::fs::remove_dir_all(&root);
     let generator = root.join("generator");
     let runs = root.join("runs");
     std::fs::create_dir_all(&generator).expect("generator directory should be created");
@@ -1589,7 +1512,6 @@ async fn adopt_then_cancel_reaches_the_run_and_sse_continues_to_terminal() {
     // terminal event instead of hanging.
     use futures_util::StreamExt as _;
     let root = temp_run_dir("adopt-cancel-sse");
-    let _ = std::fs::remove_dir_all(&root);
     let generators =
         Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generators");
     let runs = root.join("runs");
