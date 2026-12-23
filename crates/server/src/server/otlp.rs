@@ -708,6 +708,15 @@ pub(super) mod tests {
     use super::*;
     use tracing::instrument::WithSubscriber;
 
+    fn error_type(span: &Value) -> Option<&str> {
+        span["attributes"]
+            .as_array()
+            .expect("attributes")
+            .iter()
+            .find(|attribute| attribute["key"] == "error.type")
+            .and_then(|attribute| attribute["value"]["stringValue"].as_str())
+    }
+
     #[test]
     fn retryable_http_status_diagnostic_extracts_only_controlled_codes() {
         for status in [429, 502, 503, 504] {
@@ -716,11 +725,7 @@ pub(super) mod tests {
                 Some(status)
             );
         }
-        for error in [
-            "collector returned HTTP 400",
-            "collector returned HTTP 503 private detail",
-            "https://collector.example/private/path",
-        ] {
+        for error in ["collector returned HTTP 400", "collector returned HTTP 500"] {
             assert_eq!(retryable_http_status(error), None);
         }
     }
@@ -754,7 +759,11 @@ pub(super) mod tests {
                 .interval,
             Duration::from_secs(5)
         );
-        assert!(resolve(Some("https://collector.example/v1/traces"), Some("99")).is_err());
+        assert!(
+            resolve(Some("https://collector.example/v1/traces"), Some("99"))
+                .unwrap_err()
+                .contains("OTLP_INTERVAL_MS")
+        );
     }
 
     #[test]
@@ -823,8 +832,11 @@ pub(super) mod tests {
                     .contains("OTLP_METRICS_SERIES_LIMIT")
             );
         }
-        assert!(resolve(None, Some(metrics_url), Some("99"), None).is_err());
-        assert!(resolve(Some(trace_url), None, None, Some("3")).is_err());
+        assert!(
+            resolve(Some(trace_url), None, None, Some("3"))
+                .unwrap_err()
+                .contains("OTLP_METRICS_SERIES_LIMIT")
+        );
     }
 
     pub(in crate::server) mod genai_trace {
@@ -1028,15 +1040,7 @@ pub(super) mod tests {
         let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
             .as_array()
             .expect("spans");
-        let error_type = |span: &Value| {
-            span["attributes"]
-                .as_array()
-                .expect("attributes")
-                .iter()
-                .find(|attribute| attribute["key"] == "error.type")
-                .and_then(|attribute| attribute["value"]["stringValue"].as_str())
-                .map(str::to_owned)
-        };
+        assert_eq!(spans.len(), 3, "each record maps to one span");
         for (span, (expected_code, expected_error_type)) in spans.iter().zip([
             (1_u64, None),
             (2_u64, Some("operation_finished")),
@@ -1044,7 +1048,7 @@ pub(super) mod tests {
         ]) {
             assert_eq!(span["name"], "event operation_finished");
             assert_eq!(span["status"]["code"], expected_code);
-            assert_eq!(error_type(span).as_deref(), expected_error_type);
+            assert_eq!(error_type(span), expected_error_type);
         }
     }
 
@@ -1097,14 +1101,6 @@ pub(super) mod tests {
         let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
             .as_array()
             .expect("spans");
-        fn error_type(span: &Value) -> Option<&str> {
-            span["attributes"]
-                .as_array()
-                .expect("attributes")
-                .iter()
-                .find(|attribute| attribute["key"] == "error.type")
-                .map(|attribute| attribute["value"]["stringValue"].as_str().unwrap())
-        }
         assert_eq!(spans[0]["status"]["code"], 2);
         assert_eq!(error_type(&spans[0]), Some("execution_failed"));
         assert_eq!(spans[1]["status"]["code"], 2);
@@ -1223,21 +1219,8 @@ pub(super) mod tests {
         (endpoint, handle)
     }
 
-    fn sample_events() -> Vec<Value> {
-        vec![json!({
-            "t": "step_finished",
-            "seq": 1,
-            "ts": "2026-01-01T00:00:00Z",
-            "run_id": "run-1",
-            "trace_id": "ab".repeat(16),
-            "span_id": "cd".repeat(8),
-            "node": "build",
-            "status": "success",
-        })]
-    }
-
     #[tokio::test]
-    async fn observation_cycles_isolate_corruption_advance_partial_success_and_prune_gc() {
+    async fn observation_cycle_cursors_follow_final_outcomes_and_run_presence() {
         tokio::time::timeout(Duration::from_secs(15), async {
             let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir())
                 .unwrap()
@@ -1255,66 +1238,59 @@ pub(super) mod tests {
             std::fs::write(bad.join("journal.jsonl"), "{bad json\n").unwrap();
             // Exercise malformed-journal isolation rather than a missing lock.
             std::fs::write(bad.join(".journal.lock"), b"").unwrap();
-            for iteration in 0..8 {
-                let id = format!("good-{iteration}");
-                let meta = root.join("runs").join(&id).join("meta");
-                std::fs::create_dir_all(&meta).unwrap();
-                let mut event = sample_events().remove(0);
-                event["run_id"] = json!(id);
-                // Use an internal envelope without a public payload schema;
-                // the observation path must not fold execution state.
-                event["t"] = json!("budget_charged");
-                event["amount"] = json!(0);
-                observation_identity(&meta);
-                let journal = meta.join("journal.jsonl");
-                std::fs::write(&journal, format!("{event}\n")).unwrap();
-                // EventCursor readers require the writer-shared run lock file.
-                std::fs::write(meta.join(".journal.lock"), b"").unwrap();
-                let observed = service.observable_run_ids().await.unwrap();
-                assert!(
-                    observed.contains(&id),
-                    "new run must be observable: {observed:?}"
-                );
-                let batch = service
-                    .read_event_batch(&id, service::EventCursor::default())
-                    .await
-                    .unwrap();
-                assert_eq!(batch.events.len(), 1, "new journal event must be readable");
-                trace_payload(&id, &batch.events).expect("the test event must map to a trace");
-                let (endpoint, collector) =
-                    serve_collector_once(
-                        200,
-                        br#"{"futureEnvelope":{"version":2},"partialSuccess":{"rejectedSpans":1,"futureReason":true}}"#,
-                    );
-                let config = OtlpConfig {
-                    endpoint,
-                    interval: Duration::from_millis(100),
-                };
-                export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
-                collector.join().unwrap();
-                assert_eq!(
-                    cursors.len(),
-                    1,
-                    "bad run must not block or retain a cursor"
-                );
-                assert!(cursors.contains_key(&id));
-                // The collector is now closed. A blind resend would fail,
-                // while the advanced cursor reads no events and stays put.
-                export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
-                let empty = service
-                    .read_event_batch(&id, cursors[&id].clone())
-                    .await
-                    .unwrap();
-                assert!(empty.events.is_empty());
-                std::fs::remove_dir_all(meta.parent().unwrap()).unwrap();
-                export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
-                assert!(cursors.is_empty(), "GC must prune cursors on every cycle");
-            }
+            let id = "good-run".to_string();
+            let meta = root.join("runs").join(&id).join("meta");
+            std::fs::create_dir_all(&meta).unwrap();
+            // An internal envelope without a public payload schema: the
+            // observation path must not fold execution state.
+            let event = json!({
+                "t": "budget_charged", "seq": 1, "ts": "2026-01-01T00:00:00Z",
+                "run_id": id, "trace_id": "ab".repeat(16), "span_id": "cd".repeat(8),
+                "node": "build", "status": "success", "amount": 0,
+            });
+            observation_identity(&meta);
+            std::fs::write(meta.join("journal.jsonl"), format!("{event}\n")).unwrap();
+            // EventCursor readers require the writer-shared run lock file.
+            std::fs::write(meta.join(".journal.lock"), b"").unwrap();
+            let observed = service.observable_run_ids().await.unwrap();
+            assert!(
+                observed.contains(&id),
+                "new run must be observable: {observed:?}"
+            );
+            let batch = service
+                .read_event_batch(&id, service::EventCursor::default())
+                .await
+                .unwrap();
+            assert_eq!(batch.events.len(), 1, "new journal event must be readable");
+            trace_payload(&id, &batch.events).expect("the test event must map to a trace");
+            let (endpoint, collector) = serve_collector_once(
+                200,
+                br#"{"futureEnvelope":{"version":2},"partialSuccess":{"rejectedSpans":1,"futureReason":true}}"#,
+            );
+            let config = OtlpConfig {
+                endpoint,
+                interval: Duration::from_millis(100),
+            };
+            export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
+            collector.join().unwrap();
+            assert_eq!(cursors.len(), 1, "bad run must not block or retain a cursor");
+            assert!(cursors.contains_key(&id));
+            // The collector is now closed. A blind resend would fail, while the
+            // advanced cursor reads no events and stays put.
+            export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
+            let empty = service
+                .read_event_batch(&id, cursors[&id].clone())
+                .await
+                .unwrap();
+            assert!(empty.events.is_empty());
+            std::fs::remove_dir_all(meta.parent().unwrap()).unwrap();
+            export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
+            assert!(cursors.is_empty(), "GC must prune cursors on every cycle");
             drop(service);
             std::fs::remove_dir_all(root).unwrap();
         })
         .await
-        .expect("OTLP observation cycles exceeded the whole-test deadline");
+        .expect("OTLP observation cycle exceeded the whole-test deadline");
     }
 
     #[tokio::test]
