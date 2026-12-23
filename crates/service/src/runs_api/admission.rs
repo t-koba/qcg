@@ -1510,13 +1510,6 @@ mod fork_protocol_tests {
             .expect("engine task must not panic");
     }
 
-    fn assert_not_executed(events: &[Value]) {
-        assert!(!events.iter().any(|event| matches!(
-            event["t"].as_str(),
-            Some("run_started" | "run_resumed" | "step_started")
-        )));
-    }
-
     #[tokio::test]
     async fn reset_bound_admission_requires_supported_protocol() {
         // Presence of either marker (even malformed) must fail closed.
@@ -1723,7 +1716,10 @@ mod fork_protocol_tests {
         let queued_events = summaries::read_journal_events(&child.run_dir).unwrap();
         assert_eq!(queued_events.last().unwrap()["t"], "run_queued");
         assert!(!run_dirs::fork_admission_pending(&child.run_dir).unwrap());
-        assert_not_executed(&queued_events);
+        assert!(!queued_events.iter().any(|event| matches!(
+            event["t"].as_str(),
+            Some("run_started" | "run_resumed" | "step_started")
+        )));
         // Only the tree changes after successful publication: the reset-bound
         // dispatch must run the full verifier again before first execution.
         std::fs::write(
