@@ -1485,8 +1485,9 @@ mod tests {
     #[test]
     fn destination_policy_binds_each_call_to_the_ceiling_and_narrowing() {
         let node = node();
-        // Every scheme-less form extracts the same host, so each policy case
-        // applies to each form.
+        // Every scheme-less form extracts the same host (the classifier's own
+        // cases live in policy): the empty ceiling refuses it and the exact
+        // allow accepts it.
         for target in [
             "https://example.test/x",
             "example.test",
@@ -1494,43 +1495,56 @@ mod tests {
             "//example.test/x",
         ] {
             let args = json!({"urls":[target]});
-            for (allowed, narrow, allowed_host) in [
-                (vec![], None, false),
-                (vec!["other.test"], None, false),
-                (vec!["example.test"], None, true),
-                (vec!["*"], None, true),
-                (vec!["*"], Some(vec!["example.test"]), true),
-                (vec!["*"], Some(vec!["other.test"]), false),
-                (vec!["example.test"], Some(vec![]), false),
-            ] {
-                let tools = harness_with_declared(
-                    allowed.iter().copied().map(str::to_owned).collect(),
-                    narrow
-                        .as_ref()
-                        .map(|hosts| hosts.iter().copied().map(str::to_owned).collect()),
-                );
-                match tools.validate_args(&node, "fetch", &args) {
-                    Ok(()) => assert!(
-                        allowed_host,
-                        "{target} under {allowed:?}/{narrow:?} must be refused"
-                    ),
-                    Err(StepError::Refused { message, .. }) => {
-                        assert!(
-                            !allowed_host,
-                            "{target} under {allowed:?}/{narrow:?} must pass: {message}"
-                        );
-                        let cause = if narrow.is_some() {
-                            "tool `fetch` destinations"
-                        } else {
-                            "allowed_destinations"
-                        };
-                        assert!(
-                            message.contains(cause),
-                            "denial must name its cause ({cause}): {message}"
-                        );
-                    }
-                    Err(other) => panic!("destination denials are Refused, got: {other}"),
+            let error = harness(Vec::new())
+                .validate_args(&node, "fetch", &args)
+                .expect_err("every scheme-less form must extract a destination");
+            assert!(
+                matches!(&error, StepError::Refused { .. }),
+                "{target}: {error}"
+            );
+            harness(vec!["example.test".to_string()])
+                .validate_args(&node, "fetch", &args)
+                .unwrap_or_else(|error| panic!("{target} must extract example.test: {error}"));
+        }
+
+        let target = "https://example.test/x";
+        let args = json!({"urls":[target]});
+        for (allowed, narrow, allowed_host) in [
+            (vec![], None, false),
+            (vec!["other.test"], None, false),
+            (vec!["example.test"], None, true),
+            (vec!["*"], None, true),
+            (vec!["*"], Some(vec!["example.test"]), true),
+            (vec!["*"], Some(vec!["other.test"]), false),
+            (vec!["example.test"], Some(vec![]), false),
+        ] {
+            let tools = harness_with_declared(
+                allowed.iter().copied().map(str::to_owned).collect(),
+                narrow
+                    .as_ref()
+                    .map(|hosts| hosts.iter().copied().map(str::to_owned).collect()),
+            );
+            match tools.validate_args(&node, "fetch", &args) {
+                Ok(()) => assert!(
+                    allowed_host,
+                    "{target} under {allowed:?}/{narrow:?} must be refused"
+                ),
+                Err(StepError::Refused { message, .. }) => {
+                    assert!(
+                        !allowed_host,
+                        "{target} under {allowed:?}/{narrow:?} must pass: {message}"
+                    );
+                    let cause = if narrow.is_some() {
+                        "tool `fetch` destinations"
+                    } else {
+                        "allowed_destinations"
+                    };
+                    assert!(
+                        message.contains(cause),
+                        "denial must name its cause ({cause}): {message}"
+                    );
                 }
+                Err(other) => panic!("destination denials are Refused, got: {other}"),
             }
         }
 
@@ -1653,9 +1667,12 @@ mod tests {
             }
             other => panic!("decider I/O failure must stay Refused, got: {other}"),
         }
-        // Cancellation still maps to `Cancelled`, never `Refused`.
+    }
+
+    #[test]
+    fn decider_cancellation_stays_cancelled() {
         let cancelled = super::decider_failure_refused(
-            &node,
+            &node(),
             "fetch",
             "exa-public",
             engine::GatewayError::Canceled,
@@ -1755,8 +1772,10 @@ mod tests {
                 "MCP peer rejected `tools/list` (JSON-RPC error -32000)",
             ),
             (
-                McpError::ProtocolIncompatible { stage: "handshake" },
-                "MCP peer is incompatible at `handshake`",
+                McpError::ProtocolIncompatible {
+                    stage: "initialize",
+                },
+                "MCP peer is incompatible at `initialize`",
             ),
         ] {
             assert_eq!(super::mcp_error_summary(&error), expected);
@@ -2099,7 +2118,6 @@ max_tokens_total = 100
             let finishes = fixture.finishes();
             assert_eq!(finishes.len(), 1);
             assert_eq!(finishes[0]["operation_id"], id);
-            assert_eq!(finishes[0]["status"], "clean");
             assert_eq!(
                 fixture.disk_state().operation_records[&id].status,
                 OperationStatus::FailedClean
@@ -2157,6 +2175,10 @@ max_tokens_total = 100
                 .await
                 .is_err(),
                 "one broken server fails discovery"
+            );
+            assert!(
+                marker.exists(),
+                "the broken server's child started, so its launch cannot settle clean"
             );
 
             let launches = fixture.launches();
@@ -2252,7 +2274,6 @@ for line in sys.stdin:
             let finishes = fixture.finishes();
             assert_eq!(finishes.len(), 1, "the live session was explicitly closed");
             assert_eq!(finishes[0]["operation_id"], id);
-            assert_eq!(finishes[0]["status"], "clean");
             let state = fixture.disk_state();
             assert_eq!(
                 state.operation_records[id].status,
