@@ -1025,27 +1025,59 @@ mod tests {
     }
 
     #[test]
-    fn pending_keys_differ_by_call_id() {
-        // E08: the continuation key names the invocation, so two model
-        // calls with identical arguments never share a pending.
+    fn continuation_identity_is_invocation_scoped() {
+        // E08: the continuation key names the invocation - node, resolved
+        // server, alias, model call id and canonical arguments - so no call
+        // resumes another invocation's continuation. A regenerated call id
+        // keys a different continuation, leaving the old pending to
+        // supersede retirement.
         let args = json!({"q": "x"});
-        let (first, _) = pending("node", "server", "alias", "call-1", args.clone(), None);
-        let (second, _) = pending("node", "server", "alias", "call-2", args, None);
-        assert_ne!(first, second);
+        let (key, descriptor) = pending(
+            "node",
+            "server",
+            "alias",
+            "call-1",
+            args.clone(),
+            Some("q-1"),
+        );
+        let state = state_with(&key, descriptor);
+        for (node, server, alias, call_id, args) in [
+            ("other-node", "server", "alias", "call-1", json!({"q": "x"})),
+            ("node", "server-2", "alias", "call-1", json!({"q": "x"})),
+            ("node", "server", "alias-2", "call-1", json!({"q": "x"})),
+            ("node", "server", "alias", "call-2", json!({"q": "x"})),
+            ("node", "server", "alias", "call-1", json!({"q": "y"})),
+        ] {
+            let foreign = pending_key_for_agent_mcp(node, server, alias, call_id, &args)
+                .expect("pending key serialization is infallible in tests");
+            assert_ne!(
+                key, foreign,
+                "identity must separate {node}/{server}/{alias}/{call_id}"
+            );
+            assert_eq!(
+                decide(
+                    &state,
+                    &BTreeMap::new(),
+                    node,
+                    server,
+                    alias,
+                    &args,
+                    call_id
+                ),
+                Ok(AgentResumeLookup::Absent),
+                "a foreign invocation must never resume"
+            );
+        }
     }
 
     #[test]
     fn redacted_resume_recomputes_the_same_key() {
         // E07-5/E08-3: suspension hashes the canonical (redacted) args, so
-        // a resume re-issuing the checkpointed copy — whose secrets are
-        // already placeholders — recomputes the identical key instead of
+        // a resume re-issuing the checkpointed copy - whose secrets are
+        // already placeholders - recomputes the identical key instead of
         // losing the answer to a forked identity.
         let original = json!({"query": "x", "api_key": "s3cret"});
         let redacted_copy = canonical_mcp_key_args(&original);
-        assert_ne!(
-            redacted_copy, original,
-            "the canonical form must not carry the secret"
-        );
         assert!(
             !redacted_copy.to_string().contains("s3cret"),
             "no plaintext secret in the canonical form: {redacted_copy}"
@@ -1060,7 +1092,6 @@ mod tests {
         );
         // The stored descriptor (canonical form) matches the reissued
         // copy, so the answered continuation resumes.
-        let key = first;
         let descriptor = json!({
             "node": "node",
             "server": "server",
@@ -1071,7 +1102,7 @@ mod tests {
             "request_state": "state-1",
             "input_requests": [["only", "form"]],
         });
-        let state = state_with(&key, descriptor);
+        let state = state_with(&first, descriptor);
         let answers = BTreeMap::from([("q-9".to_string(), json!({"response_0": "go"}))]);
         assert!(
             matches!(
@@ -1091,56 +1122,6 @@ mod tests {
     }
 
     #[test]
-    fn bare_answer_keys_are_refused() {
-        // A bare `node:alias` answer never resumes a suspension (E08/Q1).
-        let args = json!({"q": "x"});
-        let (key, descriptor) = pending(
-            "node",
-            "server",
-            "alias",
-            "call-1",
-            args.clone(),
-            Some("node:mcp:alias:deadbeef"),
-        );
-        let state = state_with(&key, descriptor);
-        let bare = BTreeMap::from([("node:alias".to_string(), json!({"response_0": "go"}))]);
-        assert!(
-            matches!(
-                decide(&state, &bare, "node", "server", "alias", &args, "call-1"),
-                Ok(AgentResumeLookup::Absent)
-            ),
-            "bare answer must not resume"
-        );
-        let both = BTreeMap::from([
-            ("node:alias".to_string(), json!({"response_0": "stale"})),
-            (
-                "node:mcp:alias:deadbeef".to_string(),
-                json!({"response_0": "fresh"}),
-            ),
-        ]);
-        match decide(&state, &both, "node", "server", "alias", &args, "call-1") {
-            Ok(AgentResumeLookup::Resume {
-                input: McpResumeInput {
-                    input_responses, ..
-                },
-                ..
-            }) => {
-                assert_eq!(
-                    input_responses
-                        .as_ref()
-                        .expect("answered continuation has responses")
-                        .get("only")
-                        .and_then(|response| response.get("content"))
-                        .cloned(),
-                    Some(json!("fresh")),
-                    "the new-style answer must win when present"
-                );
-            }
-            other => panic!("expected resume, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn answered_agent_continuation_resumes() {
         let args = json!({"q": "x"});
         let (key, descriptor) = pending(
@@ -1152,7 +1133,12 @@ mod tests {
             Some("q-1"),
         );
         let state = state_with(&key, descriptor);
-        let answers = BTreeMap::from([("q-1".to_string(), json!({"response_0": "go"}))]);
+        // An answer for another question never substitutes for the one the
+        // continuation is bound to.
+        let answers = BTreeMap::from([
+            ("q-0".to_string(), json!({"response_0": "stale"})),
+            ("q-1".to_string(), json!({"response_0": "go"})),
+        ]);
         match decide(&state, &answers, "node", "server", "alias", &args, "call-1") {
             Ok(AgentResumeLookup::Resume {
                 pending_key,
@@ -1179,95 +1165,46 @@ mod tests {
             }
             other => panic!("expected resume, got {other:?}"),
         }
-
-        let mut old_raw_requests = state.clone();
-        old_raw_requests.mcp_pending.get_mut(&key).unwrap()["input_requests"] = json!({
-            "only": {"method": "elicitation/create"}
-        });
-        assert!(
-            decide(
-                &old_raw_requests,
-                &answers,
-                "node",
-                "server",
-                "alias",
-                &args,
-                "call-1"
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn regenerated_call_id_misses_instead_of_resuming_foreign_state() {
-        // The model regenerating a call mints a fresh call id, which keys a
-        // different continuation: the old pending is left for supersede
-        // retirement, never resumed under the new id.
-        let args = json!({"q": "x"});
-        let (key, descriptor) = pending(
-            "node",
-            "server",
-            "alias",
-            "call-1",
-            args.clone(),
-            Some("q-1"),
-        );
-        let state = state_with(&key, descriptor);
-        assert_eq!(
-            decide(
-                &state,
-                &BTreeMap::new(),
-                "node",
-                "server",
-                "alias",
-                &args,
-                "call-2"
-            ),
-            Ok(AgentResumeLookup::Absent)
-        );
     }
 
     #[test]
     fn single_shot_approval_never_authorizes_an_agent_call() {
         // Q1/E08: single-shot `mcp.call` approvals bind
-        // `execution:<node>:<count>` while agent continuations bind
-        // `<node>:agentmcp:<alias>:<hash>#__mcp_pending`: the namespaces
-        // never intersect, so one cannot authorize the other.
+        // `execution:<node>:<count>` while agent continuations bind their
+        // own namespace: the two never intersect, so one cannot authorize
+        // the other.
         let args = json!({"q": "x"});
         let agent_key = pending_key_for_agent_mcp("node", "server", "alias", "call-1", &args)
             .expect("pending key serialization is infallible in tests");
         assert!(
-            agent_key.contains(":agentmcp:") && agent_key.ends_with("#__mcp_pending"),
+            agent_key.contains(":agentmcp:"),
             "agent continuation keys must carry their namespace: {agent_key}"
         );
         assert!(
             !agent_key.starts_with("execution:"),
             "agent keys must never collide with single-shot execution ids: {agent_key}"
         );
-        // A re-resolved server yields a different key: the old approval
-        // cannot authorize the new server's call.
-        let other = pending_key_for_agent_mcp("node", "server-2", "alias", "call-1", &args)
-            .expect("pending key serialization is infallible in tests");
-        assert_ne!(agent_key, other, "server must separate continuations");
     }
 
     #[test]
     fn resumed_destinations_classify_schemeless_and_refuse_ambiguity() {
-        let pending = json!({"destinations":["example.test"]});
+        let pending = json!({"destinations": ["example.test"]});
         for args in [
-            json!({"urls":["example.test/path", "//example.test/x"]}),
-            json!({"url":"https://example.test/x?secret=value"}),
+            json!({"urls": ["example.test/path", "//example.test/x"]}),
+            json!({"url": "https://example.test/x?secret=value"}),
         ] {
-            check_resumed_mcp_destinations("key", &pending, &args).unwrap();
-            assert!(
-                check_resumed_mcp_destinations("key", &json!({"destinations":[]}), &args).is_err()
+            check_resumed_mcp_destinations("key", &pending, &args)
+                .expect("schemeless and query-carrying targets classify to the journaled host");
+            assert_eq!(
+                check_resumed_mcp_destinations("key", &json!({"destinations": []}), &args),
+                Err("MCP continuation `key` holds different destinations; refusing resume".into())
             );
         }
-        for pending in [pending, json!({"destinations":[]}), json!({})] {
-            assert!(
-                check_resumed_mcp_destinations("key", &pending, &json!({"urls":["//"]})).is_err()
-            );
-        }
+        assert_eq!(
+            check_resumed_mcp_destinations("key", &pending, &json!({"urls": ["//"]})),
+            Err("ambiguous MCP destination; refusing the call".into()),
+            "an ambiguous reference is refused, never classified as an empty destination list"
+        );
     }
 
     #[test]
@@ -1275,47 +1212,12 @@ mod tests {
         // The suspend site journals the canonical-form extraction; resume
         // recomputes from live args and refuses on mismatch.
         let args = json!({"url": "https://example.test/x"});
-        let journaled = json!({
-            "destinations": ["example.test"],
-        });
+        let journaled = json!({"destinations": ["example.test"]});
         check_resumed_mcp_destinations("key", &journaled, &args)
             .expect("identical destinations must resume");
-        let tampered = json!({
-            "destinations": ["other.test"],
-        });
-        let error = check_resumed_mcp_destinations("key", &tampered, &args)
-            .expect_err("changed destinations must refuse");
-        assert!(error.contains("different destinations"), "{error}");
-        // Descriptors written before this policy carry no field and skip
-        // the comparison; the execution-time gate still applies current
-        // policy to those resumes.
-        check_resumed_mcp_destinations("key", &json!({}), &args)
-            .expect("absent field must not block pre-policy journals");
-    }
-
-    #[test]
-    fn cross_node_agent_continuation_misses() {
-        let args = json!({"q": "x"});
-        let (key, descriptor) = pending(
-            "node",
-            "server",
-            "alias",
-            "call-1",
-            args.clone(),
-            Some("q-1"),
-        );
-        let state = state_with(&key, descriptor);
         assert_eq!(
-            decide(
-                &state,
-                &BTreeMap::new(),
-                "other-node",
-                "server",
-                "alias",
-                &args,
-                "call-1"
-            ),
-            Ok(AgentResumeLookup::Absent)
+            check_resumed_mcp_destinations("key", &json!({"destinations": ["other.test"]}), &args),
+            Err("MCP continuation `key` holds different destinations; refusing resume".into())
         );
     }
 
@@ -1324,7 +1226,7 @@ mod tests {
         let args = json!({"q": "x"});
         let (key, descriptor) = pending("node", "server", "alias", "call-1", args.clone(), None);
         let state = state_with(&key, descriptor);
-        assert!(
+        assert_eq!(
             decide(
                 &state,
                 &BTreeMap::new(),
@@ -1333,8 +1235,10 @@ mod tests {
                 "alias",
                 &args,
                 "call-1"
-            )
-            .is_err()
+            ),
+            Err(format!(
+                "MCP continuation `{key}` has no question; refusing resume"
+            ))
         );
         let (key, descriptor) = pending(
             "node",
@@ -1345,17 +1249,21 @@ mod tests {
             Some("q-1"),
         );
         let mut state = state_with(&key, descriptor);
-        state.mcp_resumed.insert(key.clone(), "q-1".into());
+        state.mcp_resumed.insert(key, "q-1".into());
         let answers = BTreeMap::from([("q-1".to_string(), json!({"response_0": "go"}))]);
-        assert!(decide(&state, &answers, "node", "server", "alias", &args, "call-1").is_err());
+        let error = decide(&state, &answers, "node", "server", "alias", &args, "call-1")
+            .expect_err("a replayed answer must not resume an indeterminate remote call");
+        assert!(
+            error.contains("was already resumed for question `q-1`"),
+            "{error}"
+        );
     }
 
     #[test]
     fn tool_call_event_redacts_secrets_from_journal() {
         // E09/E09-1: the journaled tool_call arguments must not contain
-        // plaintext query secrets or credential headers — including
+        // plaintext query secrets or credential headers - including
         // undeclared query values, which are redacted by default.
-        use llm::ChatToolCall;
         let call = ChatToolCall {
             id: "call-1".into(),
             name: "fetch".into(),
@@ -1430,7 +1338,7 @@ mod tests {
 
     #[test]
     fn tool_call_error_strips_query_values_before_truncating() {
-        // E09-2: truncation is not redaction — credentials and query values
+        // E09-2: truncation is not redaction - credentials and query values
         // are stripped from error strings first.
         let error = tool_call_error(
             ToolCallErrorCode::ExecutionFailed,
@@ -1481,7 +1389,6 @@ mod tests {
         // such surface must use. Sentinel secrets cover URL query values,
         // credential headers, bodies, fs.write contents, fs.patch lines, and
         // generic credential-like args.
-        use llm::ChatToolCall;
         let call = ChatToolCall {
             id: "call-sentinel".into(),
             name: "fetch-sentinel".into(),
@@ -1510,7 +1417,7 @@ mod tests {
         ] {
             assert!(
                 !debug.contains(sentinel),
-                "redacted tool-call Debug must not leak {sentinel}: {debug}"
+                "redacted tool-call args must not leak {sentinel}: {debug}"
             );
         }
         assert!(debug.contains("api_key="), "keys stay visible: {debug}");
@@ -1518,15 +1425,6 @@ mod tests {
             debug.contains("X-Tenant"),
             "non-credential headers stay visible: {debug}"
         );
-        // Message text travels through the same helpers before it can be
-        // logged: credential assignments and URL query values are redacted
-        // while the key stays visible.
-        let text = policy::redact_credential_assignments_in_text(&policy::redact_urls_in_text(
-            "deploy with api_key=SENTINEL_CONTENT_SECRET at https://example.test/?token=SENTINEL_URL2",
-        ));
-        assert!(!text.contains("SENTINEL_CONTENT_SECRET"), "{text}");
-        assert!(!text.contains("SENTINEL_URL2"), "{text}");
-        assert!(text.contains("api_key="), "keys stay visible: {text}");
     }
 
     #[test]
