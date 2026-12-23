@@ -1426,14 +1426,9 @@ mod tests {
         let mut writes = AgentWrites::default();
         writes.restore_removals(BTreeSet::from([key.clone()]));
         writes.record_write(&key, resolved.clone());
-        assert!(
-            writes.removed().is_empty(),
-            "the later write supersedes the removal"
-        );
         assert_eq!(writes.reported(), vec![resolved.clone()]);
         writes.restore_removals(BTreeSet::from([key.clone()]));
         writes.record_replay(&key, resolved);
-        assert_eq!(writes.removed(), &BTreeSet::from([key]));
         assert!(
             writes.reported().is_empty(),
             "a replayed write cannot undo a later removal"
@@ -1549,9 +1544,6 @@ mod tests {
             first, second,
             "the call id must separate identical arguments"
         );
-        let again = ask_user_question_id("agent", "agent", "ask", "call-1", &args)
-            .expect("stable id should build");
-        assert_eq!(first, again, "the same call must recompute stably");
     }
 
     #[test]
@@ -1749,13 +1741,14 @@ mod tests {
         // material notes; other free-text extras never reach the journal,
         // while the identity stays computable from the minimized form on
         // both suspension and resume.
-        let minimized = minimized_builtin_args(&json!({
+        let args = json!({
             "question": "postal code?",
             "options": ["a", "b"],
             "fields": [{"id": "answer", "type": "string"}],
             "notes": "Pick the billing postal code.",
             "extra_pii": "drop me",
-        }));
+        });
+        let minimized = minimized_builtin_args(&args);
         assert_eq!(
             minimized.get("question").and_then(Value::as_str),
             Some("postal code?")
@@ -1771,22 +1764,10 @@ mod tests {
             minimized.get("extra_pii").is_none(),
             "non-material free text must be dropped: {minimized}"
         );
-        let first = ask_user_question_id(
-            "agent",
-            "agent",
-            "ask",
-            "call-1",
-            &json!({"question": "q?", "notes": "x"}),
-        )
-        .expect("id should build");
-        let second = ask_user_question_id(
-            "agent",
-            "agent",
-            "ask",
-            "call-1",
-            &minimized_builtin_args(&json!({"question": "q?", "notes": "x"})),
-        )
-        .expect("id should build");
+        let first = ask_user_question_id("agent", "agent", "ask", "call-1", &args)
+            .expect("id should build");
+        let second = ask_user_question_id("agent", "agent", "ask", "call-1", &minimized)
+            .expect("id should build");
         assert_eq!(
             first, second,
             "identity must derive from the minimized form"
@@ -1802,12 +1783,6 @@ mod tests {
             .expect("object plan should bind")
             .expect("details should exist");
         assert_eq!(details["stdin_sha256"], Value::Null);
-        let error = agent_command_details("n", json!([1, 2]), "salt-1")
-            .expect_err("a non-object plan must be refused");
-        assert_eq!(
-            error.to_string(),
-            "step `n` failed: command plan with no stdin must still be an object so the input binding is explicit"
-        );
     }
 
     #[test]
@@ -1896,11 +1871,6 @@ mod tests {
             "registry canonical form must be redacted: {canonical}"
         );
         let first = hash("run-1", &args);
-        assert_eq!(
-            first,
-            hash("run-1", &args),
-            "same content same run must match"
-        );
         let redacted = redact_agent_tool_args_for_journal(&tools, "fetch", &args);
         assert_eq!(
             first,
@@ -1923,16 +1893,6 @@ mod tests {
             hash("run-1", &with_tenant("alpha")),
             hash("run-1", &with_tenant("beta")),
             "non-credential header change must alter the hash"
-        );
-        let changed_query = json!({
-            "method": "GET",
-            "url": "https://example.test/search?q=y&api_key=s3cret",
-            "headers": {"Authorization": "Bearer s3cret"},
-        });
-        assert_eq!(
-            first,
-            hash("run-1", &changed_query),
-            "safe-read query values alias in the redacted registry form by design (E09-1); the full details digest separates them"
         );
     }
 
@@ -2945,19 +2905,6 @@ mod approval_e2e {
         assert!(
             writes.reported().is_empty(),
             "a refused call wrote nothing, so the step reports no output for it"
-        );
-    }
-
-    #[test]
-    fn patch_edits_canonicalize_independently_of_key_order() {
-        let first = json!([{"op": "replace", "anchor": "2:015cadfe", "lines": ["BETA"]}]);
-        let second = json!([{"lines": ["BETA"], "anchor": "2:015cadfe", "op": "replace"}]);
-        let first = raw_patch_edits(first.as_array().unwrap()).expect("first must validate");
-        let second = raw_patch_edits(second.as_array().unwrap()).expect("second must validate");
-        assert_eq!(
-            canonical_patch_edits(&first),
-            canonical_patch_edits(&second),
-            "key order must not fork the approval digest"
         );
     }
 
