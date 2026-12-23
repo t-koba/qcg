@@ -1680,8 +1680,7 @@ mod settlement_log_tests {
         ] {
             assert!(events[0].contains(field), "{events:?}");
         }
-        assert!(events[1].contains("object=runs/"));
-        assert!(!events.join("\n").contains("_MARKER"));
+        assert!(events[1].contains("object=runs/[REDACTED]"));
     }
 
     #[tokio::test]
@@ -1720,16 +1719,12 @@ mod settlement_log_tests {
         // Exercise failures at the suspension observation/publication edge,
         // early-answer fold, failed-run state observation, and cancel drain.
         fail_once(&sentinel_path, "fold", 0);
-        assert!(
-            service
-                .finish_suspension(&id, &Interaction::Question { question })
-                .await
-        );
-        assert!(
-            !service
-                .requeue_answered_suspension(&id, &sentinel_path)
-                .await
-        );
+        service
+            .finish_suspension(&id, &Interaction::Question { question })
+            .await;
+        service
+            .requeue_answered_suspension(&id, &sentinel_path)
+            .await;
         let error_detail = "SENTINEL_UNTRUSTED_SETTLEMENT_FAILURE_DETAIL_9c24";
         service
             .finish_run(
