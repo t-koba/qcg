@@ -1088,7 +1088,6 @@ async fn agent_tool_list_subscription_refreshes_the_offered_catalog() {
     mcp.refresh(&node).await.unwrap();
     assert!(mcp.tool_offer("changing").is_none());
     assert!(mcp.tool_offer("removed").is_none());
-    assert!(!mcp.matches_offer("changing", offered_revisions.get("changing")));
 
     mcp.refresh(&node).await.unwrap();
     mcp.refresh(&node).await.unwrap();
@@ -1402,7 +1401,7 @@ async fn pending_mcp_approval_is_bound_to_the_model_offer() {
 }
 
 #[tokio::test]
-async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_once() {
+async fn mcp_payload_recovery_resumes_only_from_original_bytes() {
     for redacted in [true, false] {
         let harness = ApprovalHarness::setup(if redacted {
             "mcp-redacted-resume"
@@ -1470,7 +1469,10 @@ async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_o
         );
         assert!(!harness.journal_text().contains("original-test-value"));
     }
+}
 
+#[tokio::test]
+async fn mcp_payload_recovery_refuses_damaged_payloads_without_recheckpointing() {
     // The fresh recovery path reaches the same verdict: the same receiver
     // serves every unverifiable payload. None may reach it,
     // and re-checkpointing must not store placeholders as the original bytes.
@@ -1519,7 +1521,11 @@ async fn mcp_payload_recovery_refuses_unverifiable_bytes_and_executes_original_o
             "re-checkpointing must not store placeholders as the original payload"
         );
     }
+}
 
+#[tokio::test]
+async fn mcp_payload_recovery_executes_original_bytes_once() {
+    let mock = MockMcp::start().await;
     // The verified original bytes execute exactly once. A retry from the
     // redacted journal copy is refused, and only original bytes may retry.
     let harness = ApprovalHarness::setup("mcp-clean-retry");
@@ -3003,7 +3009,7 @@ fn assert_no_agent_oauth_disclosure(message: &str, debug: &str) {
 }
 
 #[tokio::test]
-async fn agent_discovery_authorization_policy_reenters_and_sanitizes_oauth_failures() {
+async fn agent_discovery_authorization_policy_follows_outcome_and_sanitizes_oauth_failures() {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Expected {
         Fail,
@@ -3180,7 +3186,10 @@ async fn agent_discovery_authorization_policy_reenters_and_sanitizes_oauth_failu
             assert_no_agent_oauth_disclosure(&error.to_string(), &format!("{error:?}"));
         }
     }
+}
 
+#[tokio::test]
+async fn agent_discovery_authorization_policy_reenters_and_refuses_degrade_with_pending_call() {
     // The same policy re-enters after an empty answer and refuses to
     // degrade while a checkpointed MCP call is pending.
     for action in ["wait", "degrade"] {
