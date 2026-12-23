@@ -1197,9 +1197,9 @@ mod tests {
     }
 
     #[test]
-    fn mcp_pending_events_project_only_safe_private_interactions() {
+    fn private_mcp_pending_projects_only_safe_prompts() {
         // A private URL reference projects a safe prompt that survives a crash
-        // before run_waiting; its explicit answer is journaled by question id.
+        // before run_waiting.
         let id = "mcp-url:restart";
         let mut url = RunState::default();
         url.apply(&json!({
@@ -1220,18 +1220,6 @@ mod tests {
         assert_eq!(question.title, "Private MCP URL interaction");
         assert!(question.mcp_urls.as_ref().is_some_and(Vec::is_empty));
         assert_eq!(url.pending_interactions.len(), 1);
-        url.apply(&json!({
-            "t": "user_answered",
-            "seq": 2,
-            "question_id": id,
-            "values": {"response_0": "decline"},
-        }))
-        .expect("explicit answer should be journaled");
-        assert_eq!(
-            url.mcp_url_answers.get(id),
-            Some(&json!({"response_0": "decline"}))
-        );
-        assert!(url.settled_pending().is_none());
 
         // A private form projects only its placeholder, never server-supplied
         // prompt or schema.
@@ -1255,7 +1243,39 @@ mod tests {
         assert!(question.fields.is_empty());
         assert!(question.mcp_urls.is_none());
         assert!(crate::is_private_mcp_question(&form, id));
+    }
 
+    #[test]
+    fn private_mcp_answer_is_journaled_and_retires_the_prompt() {
+        let id = "mcp-url:restart";
+        let mut url = RunState::default();
+        url.apply(&json!({
+            "t": "mcp_input_pending",
+            "seq": 1,
+            "node": "call",
+            "pending_key": "mcp:call:continuation",
+            "question_id": id,
+            "url_consent": true,
+            "operation_id": "mcp:call:operation",
+            crate::mcp_url_pending::PIN: "0".repeat(64),
+        }))
+        .expect("private URL reference should project a safe prompt");
+        url.apply(&json!({
+            "t": "user_answered",
+            "seq": 2,
+            "question_id": id,
+            "values": {"response_0": "decline"},
+        }))
+        .expect("explicit answer should be journaled");
+        assert_eq!(
+            url.mcp_url_answers.get(id),
+            Some(&json!({"response_0": "decline"}))
+        );
+        assert!(url.settled_pending().is_none());
+    }
+
+    #[test]
+    fn private_mcp_pending_without_its_reference_fails_closed() {
         // Without the private reference the pending event fails closed.
         let error = RunState::default()
             .apply(&json!({
@@ -1270,7 +1290,8 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("invalid private question reference")
+                .contains("invalid private question reference"),
+            "{error}"
         );
     }
 
@@ -1299,8 +1320,16 @@ mod tests {
             state.effect_unresolved_diagnosed,
             "the fold-only marker must record the durable diagnostic"
         );
+    }
+
+    #[test]
+    fn final_runs_reject_unrelated_events() {
+        let mut state = RunState::default();
+        state
+            .apply(&json!({"t": "run_canceled", "seq": 1}))
+            .expect("terminal event folds");
         let error = state
-            .apply(&json!({"t": "audit_degraded", "seq": 3}))
+            .apply(&json!({"t": "audit_degraded", "seq": 2}))
             .expect_err("final runs still reject unrelated events");
         assert!(
             error.to_string().contains("final run cannot accept"),
@@ -1448,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn operation_records_track_attempts_and_indeterminate_status() {
+    fn operation_attempts_count_each_start() {
         let mut state = RunState::default();
         state
             .apply(&operation_event(1, "operation_started", "op-a", None))
@@ -1459,6 +1488,34 @@ mod tests {
         state
             .apply(&operation_event(
                 3,
+                "operation_finished",
+                "op-a",
+                Some("clean"),
+            ))
+            .expect("finish should fold");
+        state
+            .apply(&operation_event(4, "operation_started", "op-a", None))
+            .expect("retry guard should fold");
+        assert_eq!(state.operation_attempts.get("op-a"), Some(&2));
+        assert_eq!(state.operation_attempts.get("op-b"), Some(&1));
+        assert!(matches!(
+            state
+                .operation_records
+                .get("op-a")
+                .map(|record| record.status),
+            Some(OperationStatus::Started)
+        ));
+    }
+
+    #[test]
+    fn unknown_operation_finish_status_is_indeterminate() {
+        let mut state = RunState::default();
+        state
+            .apply(&operation_event(1, "operation_started", "op-a", None))
+            .expect("guard should fold");
+        state
+            .apply(&operation_event(
+                2,
                 "operation_finished",
                 "op-a",
                 Some("error"),
@@ -1473,28 +1530,20 @@ mod tests {
                 .map(|record| record.status),
             Some(OperationStatus::FailedIndeterminate)
         ));
-        state
-            .apply(&operation_event(4, "operation_started", "op-a", None))
-            .expect("retry guard should fold");
-        assert_eq!(state.operation_attempts.get("op-a"), Some(&2));
-        assert_eq!(state.operation_attempts.get("op-b"), Some(&1));
-        assert!(matches!(
-            state
-                .operation_records
-                .get("op-a")
-                .map(|record| record.status),
-            Some(OperationStatus::Started)
-        ));
+    }
 
+    #[test]
+    fn spilled_operation_result_folds_only_its_reference() {
         // A large success result folds its `result_ref` sidecar name instead
         // of inline bytes; the dir-backed guard resolves it later.
+        let mut state = RunState::default();
         state
-            .apply(&operation_event(5, "operation_started", "op-big", None))
+            .apply(&operation_event(1, "operation_started", "op-big", None))
             .expect("spilled guard should fold");
         state
             .apply(&json!({
                 "t": "operation_finished",
-                "seq": 6,
+                "seq": 2,
                 "operation_id": "op-big",
                 "status": "success",
                 "result_ref": "abc123.json",
@@ -1553,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_seq_tracks_prompt_generation() {
+    fn interaction_events_require_an_owner() {
         for ownerless in [
             question_event(1, None, "q1", "first"),
             confirm_event(1, None, "c1"),
@@ -1567,11 +1616,11 @@ mod tests {
             assert!(unowned.pending_interactions.is_empty());
         }
 
+        // An ownerless update cannot be attached to a matching prompt identity.
         let mut existing = RunState::default();
         existing
             .apply(&question_event(1, Some("ask"), "q1", "first"))
             .expect("waiting should fold");
-        // An ownerless update cannot be attached to a matching prompt identity.
         let prior_identity = existing
             .pending
             .as_ref()
@@ -1598,7 +1647,10 @@ mod tests {
         );
         assert_eq!(existing.pending_seq, prior_seq);
         assert_eq!(existing.interaction_seqs, prior_sequences);
+    }
 
+    #[test]
+    fn pending_seq_tracks_prompt_generation() {
         let mut state = RunState::default();
         state
             .apply(&question_event(1, Some("ask"), "q1", "first"))
@@ -1695,89 +1747,74 @@ mod tests {
             .unwrap();
         assert!(state.removed_files.is_empty());
         assert_eq!(state.latest_file_pins["out/note.txt"], "def");
+    }
 
+    #[test]
+    fn agent_file_changes_reject_unsafe_paths() {
         // Unsafe paths fail closed instead of entering workspace facts.
-        let error = state
-            .apply(&change(9, vec!["../outside"], vec![]))
+        let error = RunState::default()
+            .apply(&json!({
+                "t": "agent_file_changes", "seq": 1, "ts": "2026-07-05T00:00:00Z",
+                "run_id": "run-1", "trace_id": "trace-1", "span_id": "span-1",
+                "node": "agent", "removed_files": ["../outside"], "written_files": []
+            }))
             .expect_err("unsafe file-change paths must fail closed");
         assert!(error.to_string().contains("unsafe agent file-change path"));
     }
 
     #[test]
-    fn persisted_state_requires_every_field() {
-        // E07: no `#[serde(default)]` compat shims. A persisted state with
-        // a missing field is corruption from an old or partial writer and
-        // fails closed instead of silently degrading to zero values.
-        let probe: Result<RunState, _> = serde_json::from_value(json!({}));
-        assert!(
-            probe.is_err(),
-            "an empty object must fail closed, got: {:?}",
-            probe.map(|state| state.last_seq)
-        );
+    fn persisted_state_requires_every_non_optional_field() {
+        // E07: a state persisted by an older or partial writer must fail
+        // closed instead of loading zero values. The current writer emits an
+        // explicit null for an absent Option and that still parses: only
+        // absence is corruption. A field that becomes optional is a policy
+        // decision and has to be named below.
         let full = serde_json::to_value(RunState::default()).expect("default should serialize");
-        serde_json::from_value::<RunState>(full.clone()).expect("complete state should parse");
-        for field in [
-            "schema_version",
-            "run_id",
-            "contract_sha256",
-            "generator_id",
-            "last_seq",
-            "audit_seq",
-            "labels",
-            "inputs",
-            "vars",
-            "nodes",
-            "checkpoints",
-            "removed_files",
-            "budget",
-            "resource_pins",
-            "latest_file_pins",
-            "node_executions",
-            "historical_file_pins",
-            "pending",
-            "pending_seq",
-            "pending_interactions",
-            "interaction_seqs",
-            "unresolved_tasks",
-            "foreach_reports",
-            "terminal",
-            "execution_started",
-            "operation_records",
-            "operation_attempts",
-            "answers",
-            "confirmations",
-            "cancel_requested",
-            "cancel_operations",
-            "mcp_pending",
-            "mcp_resumed",
-        ] {
+        serde_json::from_value::<RunState>(full.clone()).expect("explicit nulls should parse");
+        let refused = |field: &str, partial: Value| {
+            let error = serde_json::from_value::<RunState>(partial)
+                .err()
+                .unwrap_or_else(|| panic!("a state without `{field}` must fail closed"));
+            assert!(error.to_string().contains(field), "`{field}`: {error}");
+        };
+        let optional = [
+            "package_sha256",
+            "generator_path",
+            "parent_run_id",
+            "queued_at",
+            "effects",
+        ];
+        for field in full.as_object().expect("state should be an object").keys() {
+            if optional.contains(&field.as_str()) {
+                continue;
+            }
             let mut partial = full.clone();
-            let removed = partial
+            partial
                 .as_object_mut()
                 .expect("state should be an object")
                 .remove(field);
-            assert!(
-                removed.is_some(),
-                "field `{field}` must exist to be removed"
-            );
-            if serde_json::from_value::<RunState>(partial).is_ok() {
-                panic!("a state without `{field}` must fail closed");
-            }
+            refused(field, partial);
         }
-        // Budget counters are required too.
-        let mut no_budget = full.clone();
-        no_budget
-            .as_object_mut()
-            .expect("state should be an object")
-            .get_mut("budget")
-            .expect("budget should exist")
-            .as_object_mut()
+        let optional_budget = [
+            "tokens_cache_creation_input",
+            "unresolved_search_cost",
+            "unresolved_llm_cost",
+        ];
+        for field in full["budget"]
+            .as_object()
             .expect("budget should be an object")
-            .remove("steps_executed");
-        assert!(
-            serde_json::from_value::<RunState>(no_budget).is_err(),
-            "a budget without `steps_executed` must fail closed"
-        );
+            .keys()
+        {
+            if optional_budget.contains(&field.as_str()) {
+                continue;
+            }
+            let mut partial = full.clone();
+            partial["budget"]
+                .as_object_mut()
+                .expect("budget should be an object")
+                .remove(field);
+            refused(field, partial);
+        }
     }
 
     #[test]
@@ -1880,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn step_budget_baseline_requires_matching_usage_and_charge_count() {
+    fn step_budget_baseline_is_validated_against_format_and_history() {
         let mut charged = RunState::default();
         charged
             .apply(&step_budget_boundary(1, "run_started", "run", 0, 0))
@@ -1888,42 +1925,71 @@ mod tests {
         charged
             .apply(&json!({"t":"budget_charged", "seq":2, "node":"new", "amount":1}))
             .unwrap();
+        let error = charged
+            .clone()
+            .apply(&step_budget_boundary(3, "run_resumed", "run", 2, 1))
+            .expect_err("baseline usage must match the folded history");
         assert!(
-            charged
-                .clone()
-                .apply(&step_budget_boundary(3, "run_resumed", "run", 2, 1))
-                .is_err()
+            error.to_string().contains("usage does not match"),
+            "{error}"
         );
+        let error = charged
+            .clone()
+            .apply(&json!({"t":"run_resumed", "seq":3}))
+            .expect_err("a resume cannot omit its baseline");
         assert!(
-            charged
-                .clone()
-                .apply(&json!({"t":"run_resumed", "seq":3}))
-                .is_err()
+            error.to_string().contains("missing step_budget_baseline"),
+            "{error}"
         );
-        let wrong_charge_count = step_budget_boundary(3, "run_resumed", "run", 1, 0);
-        assert!(charged.apply(&wrong_charge_count).is_err());
-        assert_eq!(charged.budget.step_budget_seed, Some(0));
+        let error = charged
+            .clone()
+            .apply(&step_budget_boundary(3, "run_resumed", "run", 1, 0))
+            .expect_err("baseline charge count must match the journal");
+        assert!(
+            error.to_string().contains("charge count does not match"),
+            "{error}"
+        );
+        assert_eq!(
+            charged.budget.step_budget_seed,
+            Some(0),
+            "a refused baseline must not move the seed"
+        );
 
-        let mut future = RunState::default();
         let mut unsupported = step_budget_boundary(1, "run_started", "run", 0, 0);
         unsupported["step_budget_baseline"]["version"] = json!(2);
-        assert!(future.apply(&unsupported).is_err());
-        let mut null_state = RunState::default();
-        let null = json!({
-            "t":"run_resumed", "seq":1, "run_id":"run", "step_budget_baseline":null
-        });
-        assert!(null_state.apply(&null).is_err());
+        let error = RunState::default()
+            .apply(&unsupported)
+            .expect_err("a future baseline version must be refused");
+        assert!(
+            error.to_string().contains("invalid step_budget_baseline"),
+            "{error}"
+        );
+        let error = RunState::default()
+            .apply(&json!({
+                "t":"run_resumed", "seq":1, "run_id":"run", "step_budget_baseline":null
+            }))
+            .expect_err("explicit null is not a baseline");
+        assert!(
+            error.to_string().contains("invalid step_budget_baseline"),
+            "{error}"
+        );
+    }
 
+    #[test]
+    fn step_budget_consumption_overflow_fails_closed() {
         // Seed addition overflow fails closed instead of wrapping.
         let mut overflow = RunState::default();
         overflow.budget.step_budget_seed = Some(usize::MAX);
         overflow.budget.step_budget_charged_at_seed = Some(0);
         overflow.budget.budget_charged = 1;
-        assert!(overflow.budget.step_budget_consumed().is_err());
+        assert_eq!(
+            overflow.budget.step_budget_consumed(),
+            Err("step-budget consumption overflowed")
+        );
     }
 
     #[test]
-    fn operation_policy_is_required_durable_and_current() {
+    fn operation_policy_is_required_and_validated() {
         // A qcg-owned pre-policy event is invalid, not a fail-policy record.
         let mut missing = operation_event(1, "operation_started", "op-missing", None);
         missing
@@ -1940,7 +2006,10 @@ mod tests {
             .apply(&unknown)
             .expect_err("unknown policy must be refused");
         assert!(error.to_string().contains("on_indeterminate must be"));
+    }
 
+    #[test]
+    fn operation_policy_is_durable_and_updated_on_restart() {
         // A restarted Started attempt updates the durable policy.
         let mut updated = RunState::default();
         updated
