@@ -1639,41 +1639,40 @@ mod cost_totals_tests {
         assert_eq!(succeeded, 2);
         assert_eq!(per_success, Some(3.0));
         assert_eq!(
-            serde_json::to_value(per_success).unwrap(),
-            serde_json::Value::from(3.0)
-        );
-        assert_eq!(
             format_usd(per_succeeded_microusd(total, succeeded).unwrap()),
             "$3.000000"
         );
     }
 
     #[test]
-    fn non_divisible_total_rounds_like_json() {
-        // 1 microUSD over 2 succeeded runs: JSON reports 0.0000005 USD and
-        // the text figure must round to $0.000001, never truncate to zero.
+    fn per_success_figure_rounds_half_up_without_truncating() {
+        // 1 microUSD over 2 succeeded runs: the JSON field keeps the exact
+        // quotient and the text figure must round to $0.000001, never
+        // truncate to zero.
         let (total, succeeded, per_success) = cost_totals(&[(true, 1), (true, 0)]);
         assert_eq!((total, succeeded), (1, 2));
-        let per_usd = per_success.unwrap();
-        assert_eq!(per_usd, 0.0000005);
+        assert_eq!(per_success, Some(0.0000005));
+        assert_eq!(per_succeeded_microusd(total, succeeded), Some(1));
         assert_eq!(
             format_usd(per_succeeded_microusd(total, succeeded).unwrap()),
             "$0.000001"
         );
-    }
-
-    #[test]
-    fn exact_half_microusd_average_rounds_up() {
-        // 249 microUSD over 2 succeeded runs is exactly 124.5: half-up is
-        // 125 ($0.000125). The f64 round trip (249.0/1e6/2*1e6) lands just
-        // below 124.5 and would display $0.000124.
-        assert_eq!(per_succeeded_microusd(249, 2), Some(125));
-        assert_eq!(format_usd(125), "$0.000125");
-        assert_eq!(per_succeeded_microusd(1, 2), Some(1));
-        assert_eq!(per_succeeded_microusd(0, 3), Some(0));
-        assert_eq!(per_succeeded_microusd(5, 3), Some(2));
-        assert_eq!(per_succeeded_microusd(4, 3), Some(1));
-        assert_eq!(per_succeeded_microusd(123, 0), None);
+        // Integer half-up: 249 microUSD over 2 runs is exactly 124.5, which is
+        // 125 here while the f64 round trip lands below and shows $0.000124.
+        for (total, succeeded, expected) in [
+            (249, 2, (125, "$0.000125")),
+            (5, 3, (2, "$0.000002")),
+            (4, 3, (1, "$0.000001")),
+            (0, 3, (0, "$0.000000")),
+        ] {
+            let per_run = per_succeeded_microusd(total, succeeded).unwrap();
+            assert_eq!(per_run, expected.0, "{total} over {succeeded} runs");
+            assert_eq!(
+                format_usd(per_run),
+                expected.1,
+                "{total} over {succeeded} runs"
+            );
+        }
     }
 
     #[test]
@@ -1682,10 +1681,10 @@ mod cost_totals_tests {
         assert_eq!(total, 300);
         assert_eq!(succeeded, 0);
         assert_eq!(per_success, None);
-        assert!(serde_json::to_value(per_success).unwrap().is_null());
+        // Without its guard the helper would claim u64::MAX instead of "n/a".
+        assert_eq!(per_succeeded_microusd(total, succeeded), None);
 
-        let (empty_total, empty_succeeded, empty_per) = cost_totals(&[]);
-        assert_eq!((empty_total, empty_succeeded, empty_per), (0, 0, None));
+        assert_eq!(cost_totals(&[]), (0, 0, None));
     }
 }
 
@@ -1714,6 +1713,13 @@ mod metric_comparison_tests {
         let metrics = RunMetrics::default();
         assert!(run_metrics_comparison(Some(&metrics), None, true).is_none());
         assert!(run_metrics_comparison(Some(&metrics), Some(&metrics), false).is_none());
+
+        let comparison = run_metrics_comparison(Some(&metrics), Some(&metrics), true)
+            .expect("comparable runs with both records compare");
+        assert!(matches!(
+            comparison.cost_microusd.delta,
+            MetricDelta::Unchanged
+        ));
     }
 
     #[test]
