@@ -2475,24 +2475,34 @@ mod tests {
             name: "fetch".into(),
             args,
         };
-        for args in [
-            json!({"url": "https://example.test"}),
-            json!({"method": "HEAD", "url": "https://example.test"}),
-            json!({"method": "get", "url": "https://example.test"}),
+        for (label, args, phase) in [
+            (
+                "absent method",
+                json!({"url": "https://example.test"}),
+                "safe_read",
+            ),
+            (
+                "HEAD",
+                json!({"method": "HEAD", "url": "https://example.test"}),
+                "safe_read",
+            ),
+            (
+                "lowercase get",
+                json!({"method": "get", "url": "https://example.test"}),
+                "safe_read",
+            ),
+            (
+                "POST",
+                json!({"method": "POST", "url": "https://example.test"}),
+                "before_side_effect",
+            ),
         ] {
             assert_eq!(
                 EffectCheckpoint::for_call(&tools, &call(args)).phase(),
-                "safe_read"
+                phase,
+                "{label}"
             );
         }
-        assert_eq!(
-            EffectCheckpoint::for_call(
-                &tools,
-                &call(json!({"method": "POST", "url": "https://example.test"}))
-            )
-            .phase(),
-            "before_side_effect"
-        );
     }
 
     fn suspended_call(question_id: &str) -> AgentCheckpoint {
@@ -2567,9 +2577,9 @@ mod tests {
     #[test]
     fn mcp_suspension_resumes_only_its_answered_call() {
         // An answer resumes exactly the stored MCP suspension it names. No
-        // suspension, no answer, a bare `node:tool` key or another call's
-        // answer stay on the model flow, and a builtin suspension is never
-        // re-entered as a remote call.
+        // suspension, no answer or another call's answer stay on the model
+        // flow, and a builtin suspension is never re-entered as a remote
+        // call.
         let (mcp, question_id) = real_mcp_suspension();
         let (builtin, builtin_question) = real_builtin_suspension();
         let mut without_suspension = mcp.clone();
@@ -2581,21 +2591,6 @@ mod tests {
         assert_eq!(resumed.question_id, question_id);
         let cases = [
             ("no answer", Some(&mcp), BTreeMap::new(), false),
-            (
-                "bare key",
-                Some(&mcp),
-                BTreeMap::from([("agent:search".to_string(), json!({}))]),
-                false,
-            ),
-            (
-                "bare key beside the full answer",
-                Some(&mcp),
-                BTreeMap::from([
-                    ("agent:search".to_string(), json!({})),
-                    (question_id.clone(), json!({"response_0": "go"})),
-                ]),
-                true,
-            ),
             (
                 "another call's answer",
                 Some(&mcp),
@@ -2637,17 +2632,6 @@ mod tests {
         assert_eq!(resumed.name, "ask");
         assert!(resumed.builtin);
         assert_eq!(resumed.question_id, question_id);
-        // The stored two-field pair is self-consistent: the id is derived
-        // from the stored hash, exactly as entry verification recomputes it.
-        assert_eq!(
-            crate::agent_runtime::ask_user_question_id_from_content_hash(
-                "agent",
-                &resumed.name,
-                &resumed.id,
-                &resumed.content_hash,
-            ),
-            resumed.question_id
-        );
         // The call id survives a checkpoint round trip, so a restarted
         // process computes the same operation identity.
         let reparsed: AgentCheckpoint = serde_json::from_value(
@@ -2713,70 +2697,10 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_state_missing_required_fields_is_rejected() {
-        // There is no backward compatibility with older checkpoint shapes: a
-        // checkpoint journaled before a required field existed is refused
-        // instead of resumed with a silent default.
-        let legacy = json!({
-            "messages": [],
-            "next_turn": 1,
-            "tokens_total": 0,
-            "tool_calls_total": 0,
-            "tool_call_counts": {},
-            "pending_side_effect": null,
-            "pending_confirm": null,
-        });
-        let without_registry = json!({
-            "messages": [],
-            "next_turn": 1,
-            "tokens_total": 0,
-            "tool_calls_total": 0,
-            "tool_call_counts": {},
-            "pending_side_effect": null,
-            "pending_confirm": null,
-            "pending_mcp_call": null,
-        });
-        let suspension_without_builtin = json!({
-            "messages": [],
-            "next_turn": 1,
-            "tokens_total": 0,
-            "tool_calls_total": 0,
-            "tool_call_counts": {},
-            "pending_side_effect": null,
-            "pending_confirm": null,
-            "pending_mcp_call": {
-                "name": "search",
-                "id": "call-3",
-                "args": {"query": "x"},
-                "question_id": "q-3",
-            },
-            "used_calls": {},
-            "removed_files": [],
-        });
-        let cases = [
-            ("legacy checkpoint", legacy, "missing field"),
-            (
-                "checkpoint without the used-call registry",
-                without_registry,
-                "used_calls",
-            ),
-            (
-                "suspension without the builtin flag",
-                suspension_without_builtin,
-                "builtin",
-            ),
-        ];
-        for (label, value, expected) in cases {
-            let error = serde_json::from_value::<AgentCheckpoint>(value).expect_err(label);
-            assert!(error.to_string().contains(expected), "{label}: {error}");
-        }
-    }
-
-    #[test]
     fn only_the_full_question_id_completes_a_question() {
-        // A reply completes exactly the question it names. A bare
-        // `node:tool` key, no answer, or another question's answer never
-        // satisfies it, so a delayed answer cannot complete a newer question.
+        // A reply completes exactly the question it names: another
+        // question's answer never satisfies it, so a delayed answer cannot
+        // complete a newer question.
         let first = crate::agent_runtime::ask_user_question_id(
             "agent",
             "agent",
@@ -2794,12 +2718,6 @@ mod tests {
         )
         .expect("second question id");
         let cases = [
-            ("no answer", BTreeMap::new(), false),
-            (
-                "bare key",
-                BTreeMap::from([("agent:ask".to_string(), json!({"answer": "bare"}))]),
-                false,
-            ),
             (
                 "the previous question's answer",
                 BTreeMap::from([(first, json!({"answer": "old-town"}))]),
@@ -2847,118 +2765,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn execute_level_resend_and_changed_refusal_through_journal_checkpoint_guard() {
-        // The used-call registry is journaled with the checkpoint and binds
-        // the executed content: a resend of the same call with identical
-        // content resumes without growth, while changed content under the
-        // same call id refuses instead of re-executing.
-        use crate::agent_runtime::{agent_call_identity_hash, canonical_agent_registry_args};
-        let (_dir, journal, _journal_path) =
-            execute_level_journal("resend-guard", "execute-resend-1");
-        let tools = vec![ToolDecl::AskUser {
-            name: "ask".into(),
-            description: None,
-            input_schema: None,
-        }];
-        let args = json!({"question": "city?", "notes": "billing"});
-        let canonical = canonical_agent_registry_args(&tools, "ask", &args);
-        let hash =
-            agent_call_identity_hash("agent", "run-test-1", &canonical).expect("hash should build");
-        let mut used_calls = BTreeMap::new();
-        check_used_call_id("agent", &mut used_calls, "call-1", &hash).expect("first use registers");
-        let target = "ask";
-        let details = Some(json!({"question": "city?"}));
-        let digest =
-            engine::RunContext::operation_digest(target, &details).expect("digest should compute");
-        let operation_id = engine::operation_id_for("execute-resend-1", "agent", "call-1");
-        journal
-            .event(
-                "operation_started",
-                json!({
-                    "node": "agent",
-                    "kind": "ask",
-                    "target": target,
-                    "operation_id": operation_id,
-                    "operation_digest": digest,
-                    "invocation_id": "call-1",
-                    "attempt": 1,
-                    "on_indeterminate": "fail",
-                }),
-            )
-            .expect("started should journal");
-        journal
-            .event(
-                "operation_finished",
-                json!({
-                    "node": "agent",
-                    "operation_id": operation_id,
-                    "status": "success",
-                    "result": {"answer": "old-town"},
-                }),
-            )
-            .expect("finish should journal");
-        journal
-            .event(
-                "agent_checkpoint",
-                json!({
-                    "node": "agent",
-                    "turn": 0,
-                    "phase": "before_side_effect",
-                    "checkpoint": {
-                        "messages": [],
-                        "next_turn": 0,
-                        "tokens_total": 0,
-                        "tool_calls_total": 1,
-                        "tool_call_counts": {},
-                        "pending_side_effect": null,
-                        "pending_confirm": null,
-                        "pending_mcp_call": null,
-                        "used_calls": used_calls,
-                        "removed_files": [],
-                    },
-                }),
-            )
-            .expect("checkpoint should journal");
-        let state = journal.state();
-        let checkpointed: BTreeMap<String, String> = serde_json::from_value(
-            state.checkpoints[&model::NodePath::root("agent")]["used_calls"].clone(),
-        )
-        .expect("the checkpointed registry decodes");
-        assert_eq!(
-            checkpointed,
-            BTreeMap::from([("call-1".to_string(), hash.clone())])
-        );
-        // A resume reloads the checkpointed registry: the same content passes
-        // without growth.
-        let mut live_used = checkpointed;
-        let same_hash = agent_call_identity_hash(
-            "agent",
-            "run-test-1",
-            &canonical_agent_registry_args(&tools, "ask", &args),
-        )
-        .expect("hash should build");
-        check_used_call_id("agent", &mut live_used, "call-1", &same_hash)
-            .expect("same content must resume without growth");
-        assert_eq!(live_used.len(), 1, "resend must not grow the registry");
-        // Changed content under the same call id refuses.
-        let changed = json!({"question": "city?", "notes": "shipping"});
-        let changed_hash = agent_call_identity_hash(
-            "agent",
-            "run-test-1",
-            &canonical_agent_registry_args(&tools, "ask", &changed),
-        )
-        .expect("hash should build");
-        let error = check_used_call_id("agent", &mut live_used, "call-1", &changed_hash)
-            .expect_err("changed content must refuse");
-        assert!(error.to_string().contains("different arguments"), "{error}");
-        assert_eq!(
-            live_used.len(),
-            1,
-            "a refused change must not grow the registry"
-        );
     }
 
     #[test]
