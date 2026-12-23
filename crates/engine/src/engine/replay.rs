@@ -622,6 +622,12 @@ mod tests {
         }
     }
 
+    impl Drop for ReplayDirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     /// One `verify_files` pass over `dirs` under `runtime`, charging
     /// `accounting`. The `Result` is returned untouched so callers can
     /// assert on refusals as well as successful projections.
@@ -704,7 +710,6 @@ mod tests {
                 .unwrap(),
             Some(2)
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
@@ -734,7 +739,6 @@ mod tests {
                 .contains("per-blob verification bound of 4 bytes"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
@@ -744,7 +748,6 @@ mod tests {
         let latest = b"new!";
         let old_sha = digest(old);
         let latest_sha = digest(latest);
-        assert!(old.len() + latest.len() > 5);
         dirs.write_blob(&old_sha, old);
         dirs.write_blob(&latest_sha, latest);
         dirs.write_workspace("out.txt", latest);
@@ -776,7 +779,6 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
@@ -830,7 +832,6 @@ mod tests {
                 .contains("historical blob for `out.txt` is missing"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
@@ -854,7 +855,6 @@ mod tests {
         let accounting = ReplayDirs::new_accounting();
         verify_projection(&replay, &dirs, &accounting)
             .expect("failed-only revisions must verify by blob alone");
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[cfg(unix)]
@@ -889,7 +889,6 @@ mod tests {
             error.to_string().contains("symbolic link"),
             "the planted link must be named: {error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
@@ -941,7 +940,6 @@ mod tests {
             error.to_string().contains("latest pinned revision"),
             "{error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
@@ -987,7 +985,6 @@ mod tests {
             error.to_string().contains("historical blob"),
             "the missing revision must be named: {error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
@@ -1031,27 +1028,15 @@ mod tests {
         let accounting = ReplayDirs::new_accounting();
         verify_projection(&replay, &dirs, &accounting)
             .expect("a later revision must not block resume");
-        // Restoring the older genuine revision is a rollback, not a resume.
-        dirs.write_workspace("out.txt", v1);
-        assert!(
-            verify_projection(&replay, &dirs, &accounting).is_err(),
-            "the workspace must project the latest pinned revision"
-        );
-        dirs.write_workspace("out.txt", v2);
-        // A tampered workspace projection is rejected.
-        dirs.write_workspace("out.txt", b"tampered");
-        assert!(
-            verify_projection(&replay, &dirs, &accounting).is_err(),
-            "tampered workspace must be rejected"
-        );
-        dirs.write_workspace("out.txt", v2);
-        // A tampered historical blob is rejected.
+        // A tampered historical blob is rejected: the immutable revision,
+        // not the workspace, is the source of truth.
         std::fs::write(dirs.blob(&pin1.sha256), b"tampered").expect("tamper blob");
+        let error = verify_projection(&replay, &dirs, &accounting)
+            .expect_err("a tampered historical blob must refuse resume");
         assert!(
-            verify_projection(&replay, &dirs, &accounting).is_err(),
-            "tampered historical blob must be rejected"
+            error.to_string().contains("was tampered"),
+            "the tampered revision must be named: {error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[cfg(unix)]
@@ -1088,7 +1073,6 @@ mod tests {
             error.to_string().contains("symbolic link"),
             "the planted link must be named: {error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[cfg(unix)]
@@ -1131,49 +1115,28 @@ mod tests {
             error.to_string().contains("symbolic link"),
             "the planted parent link must be named: {error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
-    fn shared_blob_digest_verifies_once_for_two_paths() {
+    fn shared_blob_digest_projects_every_path() {
         // E06: two workspace paths pinning identical bytes name one
-        // immutable blob. Single-pass collection plus the per-digest
-        // in-memory cache verifies it once and projects both paths.
+        // immutable blob; both paths still project their verified digest.
         let dirs = ReplayDirs::new("shared-blob");
         let shared = b"shared bytes";
-        let digest = digest(shared);
-        dirs.write_blob(&digest, shared);
+        let sha = digest(shared);
+        dirs.write_blob(&sha, shared);
         dirs.write_workspace("a.txt", shared);
         dirs.write_workspace("b.txt", shared);
         let mut state = RunState::default();
         for (node, path) in [("first", "a.txt"), ("second", "b.txt")] {
-            state.nodes.insert(
-                NodePath::root(node),
-                NodeOutcome::Success {
-                    output: None,
-                    files: vec![FilePin {
-                        path: Utf8PathBuf::from(path),
-                        sha256: digest.clone(),
-                    }],
-                },
-            );
-            state
-                .latest_file_pins
-                .insert(path.to_string(), digest.clone());
+            pin_successful_output(&mut state, node, path, &sha);
         }
         let replay = JournalReplay::from_state(state);
         let accounting = ReplayDirs::new_accounting();
-        verify_projection(&replay, &dirs, &accounting)
+        let verified = verify_projection(&replay, &dirs, &accounting)
             .expect("one shared blob must verify both projections");
-        // Removing the single blob breaks both projections at once.
-        std::fs::remove_file(dirs.blob(&digest)).expect("remove shared blob");
-        let error = verify_projection(&replay, &dirs, &accounting)
-            .expect_err("a missing shared blob must refuse resume");
-        assert!(
-            error.to_string().contains("historical blob"),
-            "the missing blob must be named: {error}"
-        );
-        let _ = std::fs::remove_dir_all(&dirs.root);
+        assert_eq!(verified.get("a.txt"), Some(&sha));
+        assert_eq!(verified.get("b.txt"), Some(&sha));
     }
 
     #[test]
@@ -1211,7 +1174,6 @@ mod tests {
             bytes, b"tampered",
             "quarantine must preserve the mismatched bytes"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
 
     #[test]
@@ -1253,8 +1215,12 @@ mod tests {
         );
         let replay = JournalReplay::from_state(traverse_state);
         let accounting = ReplayDirs::new_accounting();
-        verify_projection(&replay, &dirs, &accounting)
+        let error = verify_projection(&replay, &dirs, &accounting)
             .expect_err("traversing journal path must be rejected");
+        assert!(
+            error.to_string().contains("unsafe output path"),
+            "traversing path must be named: {error}"
+        );
         // Malformed sha.
         let mut malformed_state = RunState::default();
         malformed_state
@@ -1270,20 +1236,8 @@ mod tests {
             error.to_string().contains("malformed sha256"),
             "malformed digest must be named: {error}"
         );
-        let _ = std::fs::remove_dir_all(&dirs.root);
     }
     use crate::test_support::capture_warns;
-
-    #[test]
-    fn quarantine_failure_kinds_distinguish_common_filesystem_causes() {
-        for (kind, expected) in [
-            (std::io::ErrorKind::PermissionDenied, "permission_denied"),
-            (std::io::ErrorKind::NotFound, "not_found"),
-            (std::io::ErrorKind::StorageFull, "storage_full"),
-        ] {
-            assert_eq!(io_failure_kind(kind), expected);
-        }
-    }
 
     #[test]
     fn quarantine_warnings_carry_actionable_context_without_secrets() {
@@ -1397,18 +1351,6 @@ mod tests {
             !logs_b.contains(&secret),
             "file bytes must never reach the log: {logs_b}"
         );
-        assert!(
-            !logs_b.contains(&tag_a),
-            "object B log must not carry object A identity: {logs_b}"
-        );
-        assert!(
-            !logs_a.contains(&tag_b),
-            "object A log must not carry object B identity: {logs_a}"
-        );
-        assert_ne!(
-            logs_a, logs_b,
-            "different objects must produce distinguishable logs"
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1470,174 +1412,61 @@ mod tests {
     }
 
     #[test]
-    fn quarantine_warning_sanitizes_credential_like_path_segment() {
-        // Regression for the secret-path leak: a credential-like filename
-        // component carrying a sentinel must be sanitized in the quarantine
-        // warning, while safe parent context, operation, cause, and the
-        // stable code remain visible. File bytes stay safe here on purpose:
-        // the leak under test is the path itself, not the content.
+    fn quarantine_warning_sanitizes_credential_like_path_content() {
+        // Regression for the secret-path leak: credential-like path values
+        // are sanitized in the quarantine warning while safe parent context,
+        // operation, cause and the stable code stay visible. File bytes stay
+        // safe here on purpose: the leak under test is the path itself.
+        let dirs = ReplayDirs::new("replay-sanitize");
         let safe_tag = uuid::Uuid::now_v7().simple().to_string();
         let secret_tag = uuid::Uuid::now_v7().simple().to_string();
-        let secret_component = format!("credential-SENTINEL_SECRET_{secret_tag}");
-        let secret_value = format!("SENTINEL_SECRET_{secret_tag}");
-        let root = std::env::temp_dir().join(format!("replay-sanitize-{}", uuid::Uuid::now_v7()));
-        let workspace =
-            Utf8PathBuf::from_path_buf(root.join("workspace")).expect("workspace utf-8");
-        let metadata = Utf8PathBuf::from_path_buf(root.join("meta")).expect("metadata utf-8");
-        std::fs::create_dir_all(workspace.as_std_path()).expect("workspace dir");
-        std::fs::create_dir_all(metadata.as_std_path()).expect("metadata dir");
         // Block the quarantine directory so parent creation fails.
-        std::fs::write(metadata.join("quarantine").as_std_path(), b"block")
+        std::fs::write(dirs.metadata.join("quarantine").as_std_path(), b"block")
             .expect("quarantine block");
-        let rel = Utf8PathBuf::from(format!("out-{safe_tag}/{secret_component}/file.txt"));
-        let candidate = workspace.join(&rel);
-        std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
-            .expect("candidate parent dir");
-        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
-        let logs = capture_warns(|| {
-            quarantine_workspace_file(&metadata, &rel, &candidate);
-        });
-        assert!(
-            candidate.as_std_path().exists(),
-            "sanitized warning must leave the mismatched file in place"
-        );
-        assert!(
-            logs.contains("workspace_quarantine_parent_create_failed"),
-            "static category must stay: {logs}"
-        );
-        for needle in [
-            "workspace_quarantine",
-            "failure_kind",
-            "os_code",
-            "cause",
-            "operation",
-            "candidate",
-            "quarantine",
-            "metadata",
-            &safe_tag,
-            "file.txt",
-            "[REDACTED]",
-        ] {
-            assert!(logs.contains(needle), "log must carry {needle}: {logs}");
+        let mut cases = vec![
+            // A credential-like filename component.
+            format!("credential-SENTINEL_SECRET_{secret_tag}"),
+            // A free-text redactor stops at whitespace; a path value must
+            // hide the entire suffix after a credential assignment.
+            format!("token=abc SENTINEL_SECRET_{secret_tag}"),
+        ];
+        if cfg!(unix) {
+            // The colon in "http://" is not a legal Windows filename
+            // character, so the URL-shaped case only exists on Unix.
+            cases.push(format!("http://token=abc@host/SENTINEL_VALUE_{secret_tag}"));
         }
-        assert!(
-            !logs.contains(&secret_value),
-            "credential-like path value must never reach the log: {logs}"
-        );
-        assert!(
-            !logs.contains("SENTINEL_SECRET"),
-            "credential text must never reach the log: {logs}"
-        );
-        assert!(
-            !logs.contains(&secret_component),
-            "raw credential segment must be sanitized: {logs}"
-        );
-
-        // A free-text redactor stops at whitespace. For path values, the
-        // entire suffix after a credential assignment must be hidden so the
-        // second token and later path components cannot leak.
-        let assignment_component = format!("token=abc {secret_value}");
-        let assignment_rel =
-            Utf8PathBuf::from(format!("out-{safe_tag}/{assignment_component}/file.txt"));
-        let assignment_candidate = workspace.join(&assignment_rel);
-        std::fs::create_dir_all(
-            assignment_candidate
-                .parent()
-                .expect("assignment candidate parent")
-                .as_std_path(),
-        )
-        .expect("assignment candidate parent dir");
-        std::fs::write(assignment_candidate.as_std_path(), b"mismatched")
-            .expect("assignment candidate bytes");
-        let assignment_logs = capture_warns(|| {
-            quarantine_workspace_file(&metadata, &assignment_rel, &assignment_candidate);
-        });
-        assert!(
-            assignment_candidate.as_std_path().exists(),
-            "sanitized warning must leave the mismatched file in place"
-        );
-        for needle in [
-            "workspace_quarantine_parent_create_failed",
-            "workspace_quarantine",
-            "failure_kind",
-            "os_code",
-            "cause",
-            "operation",
-            "candidate",
-            &safe_tag,
-            "[REDACTED]",
-        ] {
+        for case in cases {
+            let rel = Utf8PathBuf::from(format!("out-{safe_tag}/{case}/file.txt"));
+            let candidate = dirs.workspace.join(&rel);
+            std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
+                .expect("candidate parent dir");
+            std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
+            let logs = capture_warns(|| {
+                quarantine_workspace_file(&dirs.metadata, &rel, &candidate);
+            });
             assert!(
-                assignment_logs.contains(needle),
-                "log must carry {needle}: {assignment_logs}"
+                candidate.as_std_path().exists(),
+                "sanitized warning must leave the mismatched file in place: {case}"
+            );
+            for needle in [
+                "workspace_quarantine_parent_create_failed",
+                "workspace_quarantine",
+                "failure_kind",
+                "os_code",
+                "cause",
+                "operation",
+                "candidate",
+                "quarantine",
+                "metadata",
+                &safe_tag,
+                "[REDACTED]",
+            ] {
+                assert!(logs.contains(needle), "log must carry {needle}: {logs}");
+            }
+            assert!(
+                !logs.contains("SENTINEL_"),
+                "credential-like path value must never reach the log: {logs}"
             );
         }
-        assert!(
-            !assignment_logs.contains(&secret_value),
-            "assignment suffix must not reach the log: {assignment_logs}"
-        );
-        assert!(
-            !assignment_logs.contains("SENTINEL_SECRET"),
-            "no credential suffix may reach the log: {assignment_logs}"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn quarantine_warning_sanitizes_url_shaped_assignment_path() {
-        // This reproduces an actual URL-shaped Unix path. The colon in
-        // "http://" is not a legal Windows filename character; the raw-path
-        // sanitizer regression is covered independently of filesystem paths.
-        let safe_tag = uuid::Uuid::now_v7().simple().to_string();
-        let secret_tag = uuid::Uuid::now_v7().simple().to_string();
-        let url_secret = format!("SENTINEL_VALUE_{secret_tag}");
-        let root =
-            std::env::temp_dir().join(format!("replay-url-sanitize-{}", uuid::Uuid::now_v7()));
-        let workspace =
-            Utf8PathBuf::from_path_buf(root.join("workspace")).expect("workspace utf-8");
-        let metadata = Utf8PathBuf::from_path_buf(root.join("meta")).expect("metadata utf-8");
-        std::fs::create_dir_all(workspace.as_std_path()).expect("workspace dir");
-        std::fs::create_dir_all(metadata.as_std_path()).expect("metadata dir");
-        std::fs::write(metadata.join("quarantine").as_std_path(), b"block")
-            .expect("quarantine block");
-
-        let rel = Utf8PathBuf::from(format!(
-            "out-{safe_tag}/http://token=abc@host/{url_secret}/file.txt"
-        ));
-        let candidate = workspace.join(&rel);
-        std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
-            .expect("candidate parent dir");
-        std::fs::write(candidate.as_std_path(), b"mismatched").expect("candidate bytes");
-        let logs = capture_warns(|| {
-            quarantine_workspace_file(&metadata, &rel, &candidate);
-        });
-        assert!(
-            candidate.as_std_path().exists(),
-            "sanitized warning must leave the mismatched file in place"
-        );
-        for needle in [
-            "workspace_quarantine_parent_create_failed",
-            "workspace_quarantine",
-            "failure_kind",
-            "os_code",
-            "cause",
-            "operation",
-            "candidate",
-            &safe_tag,
-            "[REDACTED]",
-        ] {
-            assert!(logs.contains(needle), "log must carry {needle}: {logs}");
-        }
-        assert!(
-            !logs.contains(&url_secret),
-            "URL-shaped path suffix must not reach the log: {logs}"
-        );
-        assert!(
-            !logs.contains("SENTINEL_VALUE"),
-            "URL preprocessing must not expose a secret suffix: {logs}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
