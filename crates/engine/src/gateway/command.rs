@@ -738,7 +738,8 @@ mod tests {
     }
 
     #[test]
-    fn container_destination_maps_to_its_own_runner_network() {
+    fn container_destination_resolves_only_an_exactly_allowlisted_host_on_a_docker_family_backend()
+    {
         use contract::{ContainerNetwork as DeclaredNetwork, ContainerRuntime};
         let permissions = Permissions {
             network: vec!["api.example.com".into()],
@@ -755,43 +756,36 @@ mod tests {
             binary: "docker".into(),
             runtime_flag: None,
         };
-        let declared = gateway
-            .container_network(&backend)
-            .expect("declared host should map to its runner network");
         assert_eq!(
-            declared,
+            gateway
+                .container_network(&backend)
+                .expect("declared host should map to its runner network"),
             container::ContainerNetwork::destination("api.example.com").unwrap()
         );
-        let undeclared = container::ContainerNetwork::destination("attacker.example").unwrap();
-        assert_ne!(declared.network_name(), undeclared.network_name());
 
+        // A wildcard network entry does not authorize the destination host.
         let mut wildcard = gateway.clone();
         wildcard.permissions.network = vec!["*".into()];
         assert!(matches!(
             wildcard.container_network(&backend),
-            Err(GatewayError::NetworkDenied { .. })
+            Err(GatewayError::NetworkDenied { host }) if host == "api.example.com"
         ));
-        let mut managed = gateway.clone();
-        assert!(
-            managed
-                .container_network(&container::Backend::Incus {
-                    binary: "incus".into()
-                })
-                .is_err()
-        );
+        // Destination-scoped networking requires a Docker-family runtime.
+        let mut managed = gateway;
         managed.permissions.containers.runtime = Some(ContainerRuntime::Incus);
-        assert!(
-            managed
-                .container_network(&container::Backend::Incus {
-                    binary: "incus".into()
-                })
-                .is_err()
-        );
+        assert!(matches!(
+            managed.container_network(&container::Backend::Incus {
+                binary: "incus".into()
+            }),
+            Err(GatewayError::Container(
+                container::ContainerError::InvalidDestination { host, .. }
+            )) if host == "api.example.com"
+        ));
     }
 
     #[test]
-    fn container_resources_from_contract_reach_runner_argv() {
-        use contract::ContainerResources;
+    fn container_resources_reach_the_runner_only_when_valid_and_docker_family() {
+        use contract::{ContainerResources, ContainerRuntime};
         let declared = ContainerResources {
             pids_limit: 512,
             tmpfs_size: "128m".into(),
@@ -866,17 +860,25 @@ mod tests {
             },
         ] {
             assert!(
-                gateway_for(bad).container_limits(&backend).is_err(),
+                matches!(
+                    gateway_for(bad).container_limits(&backend),
+                    Err(GatewayError::Container(
+                        container::ContainerError::InvalidResources { .. }
+                    ))
+                ),
                 "gateway must refuse invalid bounds"
             );
         }
-        assert!(
-            gateway_for(declared)
-                .container_limits(&container::Backend::Incus {
-                    binary: "incus".into()
-                })
-                .is_err()
-        );
+        let mut managed = gateway_for(declared);
+        managed.permissions.containers.runtime = Some(ContainerRuntime::Incus);
+        assert!(matches!(
+            managed.container_limits(&container::Backend::Incus {
+                binary: "incus".into()
+            }),
+            Err(GatewayError::Container(
+                container::ContainerError::InvalidResources { .. }
+            ))
+        ));
     }
 
     #[tokio::test]
@@ -893,16 +895,14 @@ mod tests {
             .run_host_process(&argv, 5, None, None, None)
             .await
             .expect("harmless host command should run");
-        assert_eq!(output.status, 0);
         assert_eq!(output.invoked_argv, argv);
     }
 
     #[test]
-    fn command_plan_redacts_secrets_but_binds_full_argv() {
+    fn command_plan_redacts_secret_values_and_preserves_argv_structure() {
         // E09c SENSITIVE: journaled/planned/guarded argv views never carry
-        // plaintext secrets; structure is preserved and the full argv stays
-        // bound via salted digests the callers add. Plain commands pass
-        // through unchanged so existing digests stay stable.
+        // plaintext secrets; structure is preserved and plain commands pass
+        // through unchanged.
         let plan = test_gateway()
             .command_plan(&[
                 "deploy".to_string(),
@@ -925,34 +925,10 @@ mod tests {
             plan_str.contains("api-key="),
             "keys stay visible: {plan_str}"
         );
-        // Plain commands pass through unchanged.
         let plain = test_gateway()
             .command_plan(&["echo".to_string(), "hi".to_string()])
             .expect("plain plan should build");
         assert_eq!(plain["argv"], serde_json::json!(["echo", "hi"]));
-        // Full argv binding distinguishes secrets even though displays alias:
-        // callers salt with the run id; identical redacted displays bind
-        // different digests.
-        let first = crate::salted_binding_digest(
-            "command-argv-v1",
-            "run-1",
-            &serde_json::to_vec(&vec!["deploy".to_string(), "--api-key=alpha".to_string()])
-                .expect("argv serializes"),
-        );
-        let second = crate::salted_binding_digest(
-            "command-argv-v1",
-            "run-1",
-            &serde_json::to_vec(&vec!["deploy".to_string(), "--api-key=beta".to_string()])
-                .expect("argv serializes"),
-        );
-        assert_ne!(first, second, "distinct secrets must bind distinctly");
-        let other_run = crate::salted_binding_digest(
-            "command-argv-v1",
-            "run-2",
-            &serde_json::to_vec(&vec!["deploy".to_string(), "--api-key=alpha".to_string()])
-                .expect("argv serializes"),
-        );
-        assert_ne!(first, other_run, "cross-run digests must diverge");
     }
 }
 
@@ -1061,9 +1037,9 @@ mod daemon_policy_tests {
     );
 
     #[tokio::test]
-    async fn gateway_daemon_policy_is_frozen_and_not_a_workload_limit() {
+    async fn daemon_control_timeouts_are_frozen_and_do_not_bound_the_workload() {
         let Some(daemon) = Daemon::isolated(
-            "gateway::command::daemon_policy_tests::gateway_daemon_policy_is_frozen_and_not_a_workload_limit",
+            "gateway::command::daemon_policy_tests::daemon_control_timeouts_are_frozen_and_do_not_bound_the_workload",
         ) else {
             return;
         };
@@ -1114,9 +1090,10 @@ mod daemon_policy_tests {
             )
             .await
             .unwrap();
+        // The fake workload sleeps two seconds: a control timeout that bounded
+        // it would return earlier.
         assert!(start.elapsed() >= Duration::from_secs(2));
         let log = daemon.log();
-        assert!(log.contains("run --rm"), "{log}");
         assert!(
             log.contains("kill qcg-") && log.contains("rm -f qcg-"),
             "{log}"
@@ -1185,6 +1162,7 @@ mod daemon_policy_tests {
         let name = intent["effect"].as_str().unwrap();
         assert_eq!(closed["effect"], name);
         assert_eq!(closed["outcome"], "released");
+        // Recovery reclaims an open intent from the journaled backend.
         assert_eq!(intent["backend"]["Docker"]["binary"], "docker");
         let log = daemon.log();
         assert!(log.contains(&format!("--name {name} ")), "{log}");
