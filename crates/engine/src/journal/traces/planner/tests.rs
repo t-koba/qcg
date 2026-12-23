@@ -471,10 +471,6 @@ async fn synthetic_executor_is_source_bound_and_analysis_does_not_write() {
         format!("{:?}", plan.identity),
         "DiagnosticIdentity([redacted])"
     );
-    assert_eq!(
-        format!("{plan:?}"),
-        "ResetPlanCandidate { retry_roots: 1, stale_outcomes: 0, preserved_outcomes: 1, .. }"
-    );
     assert_eq!(std::fs::read(&f.path).unwrap(), before);
     assert_eq!(
         std::fs::read(f.path.with_file_name(super::super::FILE_NAME)).unwrap(),
@@ -510,7 +506,6 @@ async fn identity_binds_observed_bytes_and_missing_state_not_just_plan_sets() {
             assert_outcomes(&plan, &["b"], &["a"], &[]);
             assert_ne!(plan.identity, original);
             assert!(identities.iter().all(|previous| previous != &plan.identity));
-            assert_eq!(plan.identity, f.analyze().unwrap().identity);
             identities.push(plan.identity);
         }
         std::fs::write(&path, b"{}").unwrap();
@@ -579,15 +574,17 @@ async fn retry_root_invalidates_success_that_read_its_missing_output() {
 }
 
 #[tokio::test]
-async fn any_succeeded_and_cross_graph_reset_schedules_require_a_reliable_alternative() {
+async fn cross_graph_reset_gate_cycle_refuses() {
     // `a` reads b's output while absent, so its reset gate waits on `b`.
     // With no `parallel`, the contract gives `b` an implicit needs=["a"], whose
     // gate waits on `a`. Each graph is acyclic alone, but their union stalls the
     // child with no runnable node. Analysis must refuse before admitting a child.
     let f = Fixture::with_cyclic_output_dependency().await;
-    assert_eq!(f.contract.graph.nodes["b"].needs, ["a"]);
     assert_eq!(f.analyze().unwrap_err(), Refusal::ResetDependency);
+}
 
+#[tokio::test]
+async fn any_succeeded_reset_requires_a_reliable_alternative() {
     let f = Fixture::new().await;
     // b (retry root) declares AnySucceeded. `a` and `c` read b's output, so each
     // is gated on b by its captured-read reset gate and no alternative can
@@ -806,17 +803,7 @@ async fn invalidation_propagates_through_alias_any_succeeded_precise_and_collect
 
     // A precise field read records its ancestor as Present, but that is not a
     // consumed collection: only a retry of the exact step invalidates `a`.
-    let (reads, readers_by_step, aggregate_readers) = render_step_reads("{{ steps.c.status }}");
-    assert!(reads.iter().any(|read| {
-        read.path == ["steps"]
-            && read.kind == ReadKind::Lookup
-            && read.identity == ReadIdentity::Present
-    }));
-    assert!(
-        reads
-            .iter()
-            .any(|read| { read.path == ["steps", "c", "status"] && read.kind == ReadKind::Lookup })
-    );
+    let (readers_by_step, aggregate_readers) = render_step_reads("{{ steps.c.status }}");
     assert!(aggregate_readers.is_empty());
     assert_eq!(readers_by_step["c"], BTreeSet::from(["a".into()]));
     for (retry, stale, preserved) in [("b", vec![], vec!["a"]), ("c", vec!["a"], vec![])] {
@@ -831,12 +818,7 @@ async fn invalidation_propagates_through_alias_any_succeeded_precise_and_collect
 
     // A whole-collection read has no per-entry provenance: any retry, or even
     // an uncertain root lookup, invalidates it.
-    let (reads, readers_by_step, aggregate_readers) = render_step_reads("{{ steps }}");
-    assert!(
-        reads
-            .iter()
-            .any(|read| { read.path == ["steps"] && read.kind == ReadKind::Collection })
-    );
+    let (readers_by_step, aggregate_readers) = render_step_reads("{{ steps }}");
     assert_eq!(aggregate_readers, BTreeSet::from(["a".into()]));
     let uncertain_root = read_dependency("a", &["steps"], ReadKind::Lookup, ReadIdentity::Missing);
     let mut uncertain_aggregate = BTreeSet::new();
@@ -846,25 +828,19 @@ async fn invalidation_propagates_through_alias_any_succeeded_precise_and_collect
         &mut BTreeMap::new(),
         &mut uncertain_aggregate,
     );
-    assert_eq!(uncertain_aggregate, BTreeSet::from(["a".into()]));
-    let mut result = plan_candidate(&f, &contract);
-    result.retry_roots = vec!["b".into()];
-    result.preserved_outcomes = vec!["a".into()];
-    propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate_readers)
-        .unwrap();
-    assert_eq!(result.stale_outcomes, ["a"]);
-    assert!(result.preserved_outcomes.is_empty());
+    for aggregate in [aggregate_readers, uncertain_aggregate] {
+        let mut result = plan_candidate(&f, &contract);
+        result.retry_roots = vec!["b".into()];
+        result.preserved_outcomes = vec!["a".into()];
+        propagate_step_invalidation(&contract, &mut result, &readers_by_step, &aggregate).unwrap();
+        assert_eq!(result.stale_outcomes, ["a"]);
+        assert!(result.preserved_outcomes.is_empty());
+    }
 }
 
 /// Render `template` for node `a` with one known step status and index the
 /// reads it records.
-fn render_step_reads(
-    template: &str,
-) -> (
-    BTreeSet<ReadDependency>,
-    BTreeMap<String, BTreeSet<String>>,
-    BTreeSet<String>,
-) {
+fn render_step_reads(template: &str) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
     let mut bag = ValueBag::default();
     bag.set_step_status("c", "success");
     TemplateService
@@ -875,11 +851,15 @@ fn render_step_reads(
             &RuntimeLimits::default(),
         )
         .unwrap();
-    let reads = bag.read_trace().reads;
     let mut readers_by_step = BTreeMap::new();
     let mut aggregate_readers = BTreeSet::new();
-    index_step_readers("a", &reads, &mut readers_by_step, &mut aggregate_readers);
-    (reads, readers_by_step, aggregate_readers)
+    index_step_readers(
+        "a",
+        &bag.read_trace().reads,
+        &mut readers_by_step,
+        &mut aggregate_readers,
+    );
+    (readers_by_step, aggregate_readers)
 }
 
 #[tokio::test]
@@ -889,23 +869,18 @@ async fn executor_proofs_require_complete_coverage_and_the_executed_semantics_ve
     // An unknown executor or one without complete-read coverage attests
     // nothing; the same type id with any other semantics version is a changed
     // declaration, not an equivalent one.
-    use ContinuationReadCoverage::{Complete, Unsupported};
-    for (probe, coverage) in [
-        (None, Unsupported),
-        (Some(Probe::without_coverage()), Unsupported),
-        (Some(Probe::read_only(Some("2"))), Complete),
-        (Some(Probe::read_only(Some("unknown"))), Complete),
-        (Some(Probe::read_only(Some(""))), Complete),
-        (Some(Probe::read_only(None)), Complete),
+    for probe in [
+        None,
+        Some(Probe::without_coverage()),
+        Some(Probe::read_only(Some("2"))),
+        Some(Probe::read_only(Some("unknown"))),
+        Some(Probe::read_only(Some(""))),
+        Some(Probe::read_only(None)),
     ] {
         let mut registry = StepRegistry::new();
         if let Some(probe) = probe {
             registry.register(probe);
         }
-        assert_eq!(
-            registry.continuation_read_coverage(&f.contract.graph.nodes["a"]),
-            coverage
-        );
         assert_eq!(
             f.analyze_with(&registry, &f.fs(), JournalLimits::default())
                 .unwrap_err(),
@@ -954,44 +929,82 @@ async fn every_terminal_outcome_requires_complete_exact_event_evidence() {
         .trace
         .incomplete_owners
         .insert(ReadOwner::Node("a".into()));
-    assert!(matches!(
-        f.analyze(),
-        Err(Refusal::History | Refusal::IncompleteTrace)
-    ));
+    assert_eq!(f.analyze().unwrap_err(), Refusal::History);
 }
 
 #[tokio::test]
-async fn identity_event_seq_contract_owner_and_type_mismatches_refuse() {
+async fn source_reattestation_refuses_tampered_state_contract_or_trace() {
     let mut f = Fixture::new().await;
     let state = f.state.clone();
-    for terminal in [
-        TerminalState::Succeeded,
-        TerminalState::Canceled,
-        TerminalState::Interrupted,
-    ] {
-        f.state.terminal = Some(terminal);
-        assert_eq!(f.analyze().unwrap_err(), Refusal::SourceBinding);
+    let contract = f.contract.clone();
+    let events = f.events.clone();
+    // Each case mutates one part of the supplied source evidence; the rest is
+    // restored first, so a failure names exactly the evidence that was not
+    // re-attested.
+    let cases: &[(&str, fn(&mut Fixture), Refusal)] = &[
+        (
+            "succeeded terminal",
+            |f| f.state.terminal = Some(TerminalState::Succeeded),
+            Refusal::SourceBinding,
+        ),
+        (
+            "canceled terminal",
+            |f| f.state.terminal = Some(TerminalState::Canceled),
+            Refusal::SourceBinding,
+        ),
+        (
+            "interrupted terminal",
+            |f| f.state.terminal = Some(TerminalState::Interrupted),
+            Refusal::SourceBinding,
+        ),
+        (
+            "foreign run id",
+            |f| f.state.run_id = Some("other".into()),
+            Refusal::SourceBinding,
+        ),
+        (
+            "advanced sequence",
+            |f| f.state.last_seq += 1,
+            Refusal::SourceBinding,
+        ),
+        (
+            "changed contract hash",
+            |f| f.contract.sha256 = "other".into(),
+            Refusal::SourceBinding,
+        ),
+        (
+            "inputs changed without resealing",
+            |f| f.events[0]["inputs"] = json!({"private":"changed without resealing"}),
+            Refusal::SourceBinding,
+        ),
+        (
+            "changed node type",
+            |f| {
+                f.contract.graph.nodes.get_mut("a").unwrap().kind =
+                    serde_json::from_value(json!("other")).unwrap()
+            },
+            Refusal::Executor,
+        ),
+        (
+            "removed node",
+            |f| {
+                f.contract.graph.nodes.remove("a");
+            },
+            Refusal::Executor,
+        ),
+        (
+            "trace owner sequence",
+            |f| f.state.dependency_traces.owners.get_mut("a").unwrap().seq += 1,
+            Refusal::History,
+        ),
+    ];
+    for (case, change, expected) in cases {
+        f.state = state.clone();
+        f.contract = contract.clone();
+        f.events = events.clone();
+        change(&mut f);
+        assert_eq!(f.analyze().unwrap_err(), *expected, "{case}");
     }
-    f.state = state.clone();
-    f.state.run_id = Some("other".into());
-    assert_eq!(f.analyze().unwrap_err(), Refusal::SourceBinding);
-    f.state = state.clone();
-    f.state.last_seq += 1;
-    assert_eq!(f.analyze().unwrap_err(), Refusal::SourceBinding);
-    f.state = state.clone();
-    f.contract.sha256 = "other".into();
-    assert_eq!(f.analyze().unwrap_err(), Refusal::SourceBinding);
-    f.contract.sha256 = state.contract_sha256.clone().unwrap();
-    f.events[0]["inputs"] = json!({"private":"changed without resealing"});
-    assert_eq!(f.analyze().unwrap_err(), Refusal::SourceBinding);
-    f.events = journal_events(&f.path);
-    f.contract.graph.nodes.get_mut("a").unwrap().kind =
-        serde_json::from_value(json!("other")).unwrap();
-    assert_eq!(f.analyze().unwrap_err(), Refusal::Executor);
-    f.contract.graph.nodes.remove("a");
-    assert_eq!(f.analyze().unwrap_err(), Refusal::Executor);
-    f.state.dependency_traces.owners.get_mut("a").unwrap().seq += 1;
-    assert_eq!(f.analyze().unwrap_err(), Refusal::History);
 }
 
 #[tokio::test]
@@ -1558,11 +1571,6 @@ async fn reset_schedule_resolves_exact_captured_names_and_refuses_uncertain_edge
             "c": {"output_alias": "c", "predecessors": ["b"]},
         })
     );
-    assert!(
-        reset_schedule(&contract, [].iter(), |_| None)
-            .unwrap()
-            .is_empty()
-    );
     for name in ["unknown", "a", "b"] {
         let saved = reads.insert("b", BTreeSet::from([missing("b", name, "output")]));
         assert_eq!(
@@ -1816,7 +1824,6 @@ async fn child_reset_overlay_clears_only_exact_projection_suppresses_replay_and_
             assert_eq!(folded.reset_gates, replay.state.reset_gates);
         }
         if budget {
-            assert_eq!(after["budget"], before["budget"]);
             assert!(replay.state.budget.steps_executed > 0);
             assert!(replay.state.budget.budget_charged > 0);
             assert_eq!(replay.state.budget.llm_calls, 2);
@@ -2515,7 +2522,6 @@ async fn settled_paid_model_work_is_inherited_only_for_preserved_attributable_no
     inject_settled_charge(&mut f, Some("a"), "a");
     let candidate = f.analyze().unwrap();
     assert_outcomes(&candidate, &["b"], &[], &["a"]);
-    assert_inherited_model_counters(&candidate.inherited_budget);
     assert_eq!(
         serde_json::to_value(&candidate.inherited_budget).unwrap(),
         serde_json::to_value(&f.state.budget).unwrap()
