@@ -941,7 +941,8 @@ async fn source_reattestation_refuses_tampered_state_contract_or_trace() {
     // Each case mutates one part of the supplied source evidence; the rest is
     // restored first, so a failure names exactly the evidence that was not
     // re-attested.
-    let cases: &[(&str, fn(&mut Fixture), Refusal)] = &[
+    type TamperCase = (&'static str, fn(&mut Fixture), Refusal);
+    let cases: &[TamperCase] = &[
         (
             "succeeded terminal",
             |f| f.state.terminal = Some(TerminalState::Succeeded),
