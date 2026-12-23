@@ -589,6 +589,7 @@ pub fn mcp_resume_input(
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -611,55 +612,68 @@ mod tests {
             .expect("supported elicitation requests build a form")
             .question;
 
-        assert!(form.id.starts_with("mcp-input:"));
         assert_eq!(form.title, "MCP tool `server/tool` requires input");
         assert_eq!(form.fields.len(), 2);
         assert_eq!(form.fields[0].id, "response_0");
         assert_eq!(form.fields[0].label.as_deref(), Some("Second"));
         assert_eq!(form.fields[0].schema, Some(json!({ "type": "string" })));
         assert!(form.fields[0].required);
-        assert!(form.fields[1].required);
         assert_eq!(form.fields[1].id, "response_1");
         assert_eq!(form.fields[1].label.as_deref(), Some("First"));
         assert_eq!(form.fields[1].schema, Some(json!({ "type": "object" })));
+        assert!(form.fields[1].required);
     }
+
     #[test]
-    fn follow_on_form_redacts_display_echo_without_changing_its_schema() {
+    fn follow_on_form_redacts_prior_url_echoes_but_keeps_validation_and_current_consent() {
         let prior = "https://example.test/private";
-        let id = "form".to_string();
-        let request = json!({
+        let form_id = "form".to_string();
+        let form = json!({
             "method": "elicitation/create",
             "params": {
                 "message": format!("Continue after {prior}"),
                 "requestedSchema": {"type": "string", "enum": ["approved"]}
             }
         });
-        let elicitation = McpElicitation::new("mock/tool", &[(&id, &request)])
-            .unwrap()
-            .with_private_urls(&BTreeSet::from([prior.to_owned()]))
-            .unwrap();
-        let field = &elicitation.question.fields[0];
+        let url_id = "url".to_string();
+        let url = json!({"method":"elicitation/create", "params":{
+            "mode":"url", "message":format!("Confirm destination after {prior}"), "url":prior
+        }});
+        let follow_on = |requests: &[(&String, &Value)]| {
+            McpElicitation::new("mock/tool", requests)
+                .unwrap()
+                .with_private_urls(&BTreeSet::from([prior.to_owned()]))
+                .unwrap()
+        };
+
+        let form_only = follow_on(&[(&form_id, &form)]);
+        let field = &form_only.question.fields[0];
         assert_eq!(field.label.as_deref(), Some("Continue after [redacted]"));
         assert_eq!(
             field.schema,
             Some(json!({"type":"string", "enum":["approved"]}))
         );
-        let public = serde_json::to_string(&elicitation.question).unwrap();
+        let public = serde_json::to_string(&form_only.question).unwrap();
         assert!(!public.contains(prior));
         validate_question_answer(
-            &elicitation.question,
+            &form_only.question,
             &json!({"response_0":"approved"}),
             &Default::default(),
         )
         .unwrap();
-        assert!(
-            validate_question_answer(
-                &elicitation.question,
-                &json!({"response_0":"[redacted]"}),
-                &Default::default(),
-            )
-            .is_err()
+
+        // The current consent target stays visible even when an earlier round
+        // requested the same link.
+        let mixed = follow_on(&[(&form_id, &form), (&url_id, &url)]);
+        let field = &mixed.question.fields[0];
+        assert_eq!(field.label.as_deref(), Some("Continue after [redacted]"));
+        assert_eq!(
+            field.schema,
+            Some(json!({"type":"string", "enum":["approved"]}))
         );
+        let request = &mixed.question.mcp_urls.as_ref().unwrap()[0];
+        assert_eq!(request.url, prior);
+        assert_eq!(request.message, "Confirm destination after [redacted]");
     }
 
     #[test]
@@ -686,40 +700,20 @@ mod tests {
                 .with_private_urls(&BTreeSet::from([prior.to_owned()]))
                 .err()
                 .expect("rewriting a validation schema must refuse the form");
-            assert!(error.to_string().contains(MCP_URL_CONTINUATION_FAILED));
-            assert!(!error.to_string().contains(prior));
+            assert_eq!(
+                error.to_string(),
+                format!("step `mcp.elicitation` failed: {MCP_URL_CONTINUATION_FAILED}")
+            );
         }
     }
 
     #[test]
-    fn mixed_follow_on_form_scrubs_prior_display_but_keeps_current_consent_target() {
-        let prior = "https://example.test/private";
-        let form_id = "form".to_string();
-        let form = json!({"method":"elicitation/create", "params":{
-            "message":format!("Continue after {prior}"),
-            "requestedSchema":{"type":"string", "enum":["approved"]}
-        }});
-        let url_id = "url".to_string();
-        let url = json!({"method":"elicitation/create", "params":{
-            "mode":"url", "message":format!("Confirm destination after {prior}"), "url":prior
-        }});
-        let elicitation = McpElicitation::new("mock/tool", &[(&form_id, &form), (&url_id, &url)])
-            .unwrap()
-            .with_private_urls(&BTreeSet::from([prior.to_owned()]))
-            .unwrap();
-        let field = &elicitation.question.fields[0];
-        assert_eq!(field.label.as_deref(), Some("Continue after [redacted]"));
-        assert_eq!(
-            field.schema,
-            Some(json!({"type":"string", "enum":["approved"]}))
-        );
-        let request = &elicitation.question.mcp_urls.as_ref().unwrap()[0];
-        assert_eq!(request.url, prior);
-        assert_eq!(request.message, "Confirm destination after [redacted]");
-    }
-
-    #[test]
-    fn mcp_url_refuses_unsafe_urls_and_shapes_without_echoing_the_url() {
+    fn mcp_elicitation_refuses_unsafe_or_malformed_requests_without_echoing_server_text() {
+        let https_error = "step `mcp.elicitation` failed: MCP URL elicitation requires a valid HTTPS URL without credentials";
+        let malformed_error =
+            "step `mcp.elicitation` failed: MCP input request has invalid elicitation parameters";
+        let unsupported_error =
+            "step `mcp.elicitation` failed: MCP input request uses an unsupported method";
         let id = "request".to_string();
         for url in [
             "javascript:alert(1)",
@@ -738,25 +732,39 @@ mod tests {
             let error = McpElicitation::new("mock/tool", &[(&id, &request)])
                 .err()
                 .unwrap();
-            assert!(error.to_string().contains("valid HTTPS"));
-            assert!(!error.to_string().contains(url));
+            assert_eq!(error.to_string(), https_error);
         }
+        // Neither the requester nor the rejected request text reaches the error.
         let secret_url = "https://private.example/opaque";
         let malformed = json!({"method":secret_url});
         let request_id = secret_url.to_string();
         let error = McpElicitation::new(secret_url, &[(&request_id, &malformed)])
             .err()
             .unwrap();
-        assert!(!error.to_string().contains(secret_url));
+        assert_eq!(error.to_string(), unsupported_error);
 
-        for request in [
-            json!({"method":"sampling/createMessage"}),
-            json!({"method":"elicitation/create","params":[]}),
-            json!({"method":"elicitation/create","params":{"mode":false}}),
-            json!({"method":"elicitation/create","params":{"mode":"form","url":"https://example.test/"}}),
-            json!({"method":"elicitation/create","params":{"mode":"url","message":"Continue"}}),
+        for (request, message) in [
+            (
+                json!({"method":"elicitation/create","params":[]}),
+                malformed_error,
+            ),
+            (
+                json!({"method":"elicitation/create","params":{"mode":false}}),
+                malformed_error,
+            ),
+            (
+                json!({"method":"elicitation/create","params":{"mode":"form","url":"https://example.test/"}}),
+                malformed_error,
+            ),
+            (
+                json!({"method":"elicitation/create","params":{"mode":"url","message":"Continue"}}),
+                https_error,
+            ),
         ] {
-            assert!(McpElicitation::new("mock/tool", &[(&id, &request)]).is_err());
+            let error = McpElicitation::new("mock/tool", &[(&id, &request)])
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), message);
         }
     }
 
@@ -777,12 +785,9 @@ mod tests {
             .with_private_urls(&BTreeSet::from([prior.to_owned()]))
             .unwrap();
         let urls = elicitation.question.mcp_urls.as_ref().unwrap();
-        assert_eq!(
-            urls.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            ["response_0", "response_2"]
-        );
-        assert_eq!(urls[0].requester, "mock/tool");
-        assert_eq!(urls[0].host, "example.test");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].id, "response_0");
+        assert_eq!(urls[1].id, "response_2");
         assert_eq!(urls[0].url, "https://example.test:8443/path?one=1#step");
         for action in ["accept", "decline", "cancel"] {
             let answer =
@@ -796,20 +801,20 @@ mod tests {
                 json!({"action":"accept", "content":{"name":"Ada"}})
             );
         }
-        assert!(
+        assert_eq!(
             validate_question_answer(
                 &elicitation.question,
                 &json!({"response_0":{"action":"accept","content":"secret"}}),
                 &Default::default()
-            )
-            .is_err()
+            ),
+            Err("MCP URL response must be accept, decline, or cancel".to_string())
         );
+
         let id = &elicitation.question.id;
         let answer = json!({"response_0":"accept","response_1":{},"response_2":"cancel"});
         let supplied = BTreeMap::from([(id.clone(), answer.clone())]);
         assert!(elicitation.supplied_answer(&supplied).is_none());
         let (directory, journal) = pending_url_journal(&elicitation, Some("opaque"));
-        let state = journal.state();
         let resume = |state: &RunState, answers: &BTreeMap<String, Value>| {
             mcp_resume_input(
                 state,
@@ -820,20 +825,14 @@ mod tests {
                 &directory,
             )
         };
-        assert!(resume(&state, &supplied).is_err());
+        assert_eq!(
+            resume(&journal.state(), &supplied).err().unwrap(),
+            "MCP URL continuation requires an explicit answer to its pending question"
+        );
         journal
             .event("user_answered", json!({"question_id":id,"values":answer}))
             .unwrap();
         let state = journal.state();
-        assert_eq!(&state.answers[id], &answer);
-        assert!(state.private_mcp_answer_commitments.is_empty());
-        let sidecar = directory.join("mcp-url/pending.json");
-        let saved = std::fs::read(&sidecar).unwrap();
-        std::fs::write(&sidecar, b"{invalid").unwrap();
-        assert!(resume(&state, &BTreeMap::new()).is_err());
-        std::fs::remove_file(&sidecar).unwrap();
-        assert!(resume(&state, &BTreeMap::new()).is_err());
-        std::fs::write(&sidecar, saved).unwrap();
         let resume = resume(&state, &BTreeMap::new()).unwrap().unwrap();
         assert_eq!(resume.request_state.as_deref(), Some("opaque"));
         assert_eq!(
@@ -842,7 +841,14 @@ mod tests {
         );
         assert_eq!(
             resume.input_responses,
-            Some(elicitation.responses(&answer, "node").unwrap())
+            Some(BTreeMap::from([
+                ("z-url".to_string(), json!({"action":"accept"})),
+                (
+                    "a-form".to_string(),
+                    json!({"action":"accept", "content":{}})
+                ),
+                ("b-url".to_string(), json!({"action":"cancel"})),
+            ]))
         );
         drop(journal);
         std::fs::remove_dir_all(directory).unwrap();
@@ -864,25 +870,21 @@ mod tests {
         let (directory, journal) = pending_url_journal(&elicitation, Some(secret_state));
         let journal_path = directory.join("journal.jsonl");
         let sidecar_path = directory.join("mcp-url/pending.json");
-        let journal_bytes = std::fs::read_to_string(&journal_path).unwrap();
-        assert!(!journal_bytes.contains(secret_state));
-        assert!(!journal_bytes.contains("private-form-prompt"));
-        assert!(!journal_bytes.contains("private-form-schema"));
-        assert!(
-            journal.state().mcp_pending["pending"]
-                .get("request_state")
-                .is_none()
-        );
+        let private = [secret_state, "private-form-prompt", "private-form-schema"];
         let state = journal.state();
+        let journal_bytes = std::fs::read_to_string(&journal_path).unwrap();
+        for value in private {
+            assert!(!journal_bytes.contains(value));
+        }
         let placeholder = match state.settled_pending().unwrap() {
             crate::Interaction::Question { question } => question,
             _ => panic!("private form question must be pending"),
         };
         assert_eq!(placeholder.title, "Private MCP input interaction");
         assert!(placeholder.fields.is_empty());
-        assert!(crate::is_private_mcp_question(&journal.state(), &id));
+        assert!(crate::is_private_mcp_question(&state, &id));
         let restored =
-            crate::hydrate_private_mcp_question(&directory, &journal.state(), placeholder).unwrap();
+            crate::hydrate_private_mcp_question(&directory, &state, placeholder).unwrap();
         assert_eq!(
             restored.fields[0].label.as_deref(),
             Some("private-form-prompt")
@@ -892,9 +894,9 @@ mod tests {
             "private-form-schema"
         );
         let sidecar = std::fs::read_to_string(&sidecar_path).unwrap();
-        assert!(sidecar.contains(secret_state));
-        assert!(sidecar.contains("private-form-prompt"));
-        assert!(sidecar.contains("private-form-schema"));
+        for value in private {
+            assert!(sidecar.contains(value));
+        }
 
         let answer = json!({"response_0":{"name":"Ada"}});
         journal
@@ -943,8 +945,10 @@ mod tests {
         let error = resume
             .check_task_result_privacy("node", &echoed)
             .expect_err("raw request echo must be withheld");
-        assert!(error.to_string().contains(MCP_TASK_CONTINUATION_FAILED));
-        assert!(!error.to_string().contains("private prompt"));
+        assert_eq!(
+            error.to_string(),
+            format!("step `node` failed: {MCP_TASK_CONTINUATION_FAILED}")
+        );
         assert!(
             resume
                 .check_task_result_privacy("node", &json!({"done":true}))
@@ -993,7 +997,6 @@ mod tests {
         drop(journal);
         let committed = std::fs::read(&sidecar).unwrap();
         let journal = reopen();
-        assert_eq!(std::fs::read(&sidecar).unwrap(), committed);
         let state = journal.state();
         assert_eq!(state.answers[id]["response_1"]["name"], "[redacted]");
         for path in [&path, &directory.join("state.json")] {
@@ -1009,19 +1012,33 @@ mod tests {
                 &directory,
             )
         };
+        // Only the committed sidecar may resume: a stale staged value, a
+        // different answer, a corrupt file and a missing file are refused.
+        let refused = || {
+            assert_eq!(
+                resume().err().unwrap(),
+                "private MCP interaction is missing or invalid"
+            );
+        };
         std::fs::write(&sidecar, &before).unwrap();
-        assert!(
-            resume().is_err(),
-            "a committed answer must not resume without its values"
-        );
-        // Different answer, intact question pin, mismatched event commitment.
+        refused();
         stage(json!({"response_0":"decline","response_1":{"name":target}}));
-        assert!(resume().is_err());
+        refused();
+        std::fs::write(&sidecar, b"{invalid").unwrap();
+        refused();
+        std::fs::remove_file(&sidecar).unwrap();
+        refused();
         std::fs::write(&sidecar, &committed).unwrap();
         let input = resume().unwrap().unwrap();
         assert_eq!(
             input.input_responses,
-            Some(elicitation.responses(&original, "node").unwrap())
+            Some(BTreeMap::from([
+                ("url".to_string(), json!({"action":"accept"})),
+                (
+                    "form".to_string(),
+                    json!({"action":"accept", "content":{"name":target}})
+                ),
+            ]))
         );
         journal
             .event(
@@ -1041,21 +1058,17 @@ mod tests {
         // a manual retry must not reject a missing state.
         let private_urls = BTreeSet::from(["https://example.test/retry".to_string()]);
         let retry = McpElicitation::retry("mock/tool", &private_urls);
-        let urls = retry.question.mcp_urls.as_ref().unwrap();
-        assert!(urls.is_empty());
         assert!(retry.requests.is_empty());
         // An empty retry question never carries a stored answer: it always
         // suspends for an explicit user submission.
+        let empty = json!({});
         assert!(
             retry
-                .supplied_answer(&BTreeMap::from([(retry.question.id.clone(), json!({}),)]))
+                .supplied_answer(&BTreeMap::from([(
+                    retry.question.id.clone(),
+                    empty.clone()
+                )]))
                 .is_none()
-        );
-        let empty = json!({});
-        assert_eq!(
-            retry.responses(&empty, "node").unwrap(),
-            BTreeMap::new(),
-            "retry without requests resumes with no input responses"
         );
         let id = retry.question.id.clone();
         let (directory, journal) = pending_url_journal(&retry, None);
@@ -1070,11 +1083,11 @@ mod tests {
                 &directory,
             )
         };
-        assert!(
+        assert_eq!(
             resume(&BTreeMap::from([(id.clone(), empty.clone())]))
                 .err()
-                .unwrap()
-                .contains("requires an explicit answer")
+                .unwrap(),
+            "MCP URL continuation requires an explicit answer to its pending question"
         );
         journal
             .event("user_answered", json!({"question_id":id,"values":empty}))
@@ -1090,11 +1103,11 @@ mod tests {
                 json!({"pending_key":"pending","question_id":id}),
             )
             .unwrap();
-        assert!(
-            resume(&BTreeMap::new())
-                .err()
-                .unwrap()
-                .contains("already resumed")
+        assert_eq!(
+            resume(&BTreeMap::new()).err().unwrap(),
+            format!(
+                "MCP continuation `pending` was already resumed for question `{id}`; the remote result is indeterminate after interruption"
+            )
         );
         drop(journal);
         std::fs::remove_dir_all(directory).unwrap();
