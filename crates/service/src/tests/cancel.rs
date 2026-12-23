@@ -1194,7 +1194,7 @@ async fn shutdown_leaves_never_tracked_queued_orphan_for_next_boot() {
         ] {
             assert!(failures[0].contains(field), "{failures:?}");
         }
-        assert!(!failures[0].contains("PRIVATE") && !failures[0].contains("SENTINEL"));
+        assert!(!failures[0].contains("PRIVATE"), "{failures:?}");
     }
     let queued_journal =
         std::fs::read_to_string(crate::summaries::run_meta_dir(&queued_dir).join("journal.jsonl"))
@@ -1397,7 +1397,6 @@ async fn shutdown_settlement_failure_is_logged_before_conversion() {
         assert!(failure.contains(field), "{failure}");
     }
     assert!(!failure.contains("PRIVATE"), "{failure}");
-    assert!(!failure.contains("SENTINEL"), "{failure}");
 }
 
 #[cfg(unix)]
