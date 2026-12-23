@@ -376,15 +376,6 @@ fn verified_values_from_raw_map(
     Ok(out)
 }
 
-/// Validates one scalar `--input key=value` raw text after JSON parsing.
-///
-/// Call only when `serde_json::from_str` succeeded; plain strings that fail
-/// parsing are not JSON numbers. The whole raw text is scanned so objects or
-/// arrays passed as a scalar still reject embedded out-of-range numbers.
-pub fn validate_input_scalar_token(raw: &str) -> Result<(), ContractError> {
-    validate_json_number_tokens(raw).map_err(ContractError::Invalid)
-}
-
 /// Deserializes JSON after the number-token guard accepted every number in it.
 ///
 /// Out-of-range integers and non-finite floats fail before conversion to the
