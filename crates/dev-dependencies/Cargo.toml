@@ -8,6 +8,34 @@ repository.workspace = true
 readme.workspace = true
 publish.workspace = true
 
+# The dependencies below are the mechanism itself: their features are selected
+# by being present, and the crate's code uses none of them.
+[package.metadata.cargo-machete]
+ignored = [
+    "chrono",
+    "futures",
+    "futures-util",
+    "hyper-rustls",
+    "hyper-util",
+    "proc-macro2",
+    "process-wrap",
+    "quote",
+    "reqwest",
+    "rmcp",
+    "serde",
+    "serde_json",
+    "sse-stream",
+    "syn",
+    "syn3",
+    "tokio",
+    "tokio-stream",
+    "tokio-util",
+    "tower",
+    "tower-http",
+    "url",
+    "uuid",
+]
+
 # Dev-only feature unification. Every workspace member uses this crate as a
 # dev-dependency, so all test builds select the same features for the shared
 # third-party dependencies and can reuse each other's compiled artifacts.
