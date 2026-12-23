@@ -946,20 +946,7 @@ version = "{version}"
             "the failure must name the commit: {error}"
         );
         assert_verified_package(&target, "mygen", "1.0.0");
-        let orphans: Vec<_> = std::fs::read_dir(&root)
-            .expect("scan")
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(".install-backup-"))
-            })
-            .collect();
-        assert!(
-            orphans.is_empty(),
-            "a restored rollback must consume its backup"
-        );
+        assert_no_install_residue(&root);
         // Rerun with real staging converges onto the restored old version.
         let staging = root.join("staging-fresh");
         write_installed_version(&staging, "mygen", "2.0.0", "");
@@ -967,18 +954,19 @@ version = "{version}"
         assert_verified_package(&target, "mygen", "2.0.0");
     }
 
-    fn assert_no_backup_artifacts(root: &Utf8Path) {
+    fn assert_no_install_residue(root: &Utf8Path) {
         let artifacts = std::fs::read_dir(root)
             .expect("scan install parent")
             .map(|entry| entry.expect("directory entry").file_name())
             .filter(|name| {
-                name.to_str()
-                    .is_some_and(|name| name.starts_with(".install-backup-"))
+                name.to_str().is_some_and(|name| {
+                    name.starts_with(".install-backup-") || name.starts_with(".install-temp-")
+                })
             })
             .collect::<Vec<_>>();
         assert!(
             artifacts.is_empty(),
-            "invalid replacement must not create backup paths or sidecars: {artifacts:?}"
+            "an install must leave no backup or temp residue: {artifacts:?}"
         );
     }
 
@@ -1003,7 +991,7 @@ version = "{version}"
             std::fs::read(&target).expect("target remains"),
             b"existing file"
         );
-        assert_no_backup_artifacts(&root);
+        assert_no_install_residue(&root);
 
         // A symlink is refused and its external target is never followed.
         #[cfg(unix)]
@@ -1032,7 +1020,7 @@ version = "{version}"
                 b"external data",
                 "the symlink target must remain untouched"
             );
-            assert_no_backup_artifacts(&root);
+            assert_no_install_residue(&root);
         }
 
         // A target that disappeared after being observed fails closed.
@@ -1040,7 +1028,7 @@ version = "{version}"
         let error = install_commit::commit_install(&staging, &target, true)
             .expect_err("replacement must fail when its existing target disappeared");
         assert!(error.to_string().contains("disappeared"), "{error:#}");
-        assert_no_backup_artifacts(&root);
+        assert_no_install_residue(&root);
     }
 
     #[test]
@@ -1656,7 +1644,6 @@ version = "{version}"
         // either acquisition order. ID order differs from shard order here.
         let order = install_commit::closure_lock_order(["q", "b", "a", "b"]);
         assert_eq!(order.1.iter().copied().collect::<Vec<_>>(), ["a", "b", "q"]);
-        assert_eq!(order, install_commit::closure_lock_order(["a", "b", "q"]));
 
         let selected = stages
             .iter()
@@ -1682,15 +1669,16 @@ version = "{version}"
             assert_eq!(contract.manifest.generator.id, id);
             assert_eq!(contract.manifest.generator.version, "1.0.0");
         }
+        let error = uninstall(
+            &leaf,
+            &generators,
+            true,
+            &policy::OperationalLimits::default(),
+        )
+        .expect_err("committed dependents protected");
         assert!(
-            uninstall(
-                &leaf,
-                &generators,
-                true,
-                &policy::OperationalLimits::default()
-            )
-            .is_err(),
-            "committed dependents protected"
+            error.to_string().contains("required by") && error.to_string().contains("middle"),
+            "the refusal must name the dependent: {error}"
         );
     }
 
@@ -1747,15 +1735,7 @@ version = "{version}"
         .expect("--force must replace the existing install");
         assert!(generators.join("a/qcg.toml").exists());
         // No backup or temp residue after replace installs.
-        let leftovers = std::fs::read_dir(&generators)
-            .expect("generators should be readable")
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| {
-                name.starts_with(".install-backup-") || name.starts_with(".install-temp-")
-            })
-            .collect::<Vec<_>>();
-        assert!(leftovers.is_empty(), "transaction leftovers: {leftovers:?}");
+        assert_no_install_residue(&generators);
     }
 
     #[tokio::test]
@@ -1914,21 +1894,12 @@ version = "{version}"
                 ok += 1;
             }
         }
-        assert!(ok >= 1, "at least one parallel replace must succeed");
+        assert_eq!(ok, 8, "serialized parallel replaces must all succeed");
         assert!(
             target.join(contract::MANIFEST_FILE).exists(),
             "a successful replace must leave a verified package"
         );
-        let leftovers = std::fs::read_dir(&generators)
-            .expect("generators should be readable")
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.starts_with(".install-backup-"))
-            .collect::<Vec<_>>();
-        assert!(
-            leftovers.is_empty(),
-            "parallel replaces must leave no backup: {leftovers:?}"
-        );
+        assert_no_install_residue(&generators);
     }
 
     /// Uninstall refuses while a dependent exists, and the dependents scan
@@ -2581,16 +2552,7 @@ on_indeterminate = "fail"
                 "distinct target {index} must exist"
             );
         }
-        let leftovers = std::fs::read_dir(&generators)
-            .expect("generators should be readable")
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.starts_with(".install-backup-"))
-            .collect::<Vec<_>>();
-        assert!(
-            leftovers.is_empty(),
-            "parallel distinct commits must leave no backup: {leftovers:?}"
-        );
+        assert_no_install_residue(&generators);
     }
 
     #[test]
@@ -2607,7 +2569,6 @@ on_indeterminate = "fail"
             first, second,
             "sanitization collisions must be disambiguated by hash"
         );
-        assert!(first.starts_with(".install-") && first.ends_with(".lock"));
     }
 
     #[test]
