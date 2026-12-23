@@ -1084,14 +1084,77 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pending_mcp_task_binds_the_operation_remote_and_canonical_arguments() {
-        let (_dir, metadata, ctx, mut node) = guard_harness("task-binding");
+    const PRIVATE_URL: &str = "https://example.test/account?token=private";
+    const PRIVATE_REQUEST_MARKER: &str = "synthetic-private-raw-task-request";
+    const PENDING_KEY: &str = "task-follow-up";
+
+    /// A run whose MCP task operation started and whose first private-URL
+    /// question is durably committed.
+    struct PendingTaskRun {
+        _dir: crate::test_support::TestDir,
+        metadata: camino::Utf8PathBuf,
+        ctx: RunContext,
+        node: contract::NodeDef,
+        journal: crate::JournalWriter,
+        args: Value,
+        operation_id: String,
+        handle: mcp::McpTaskHandle,
+        question_id: String,
+        request_snapshot: std::collections::BTreeMap<String, Value>,
+    }
+
+    impl PendingTaskRun {
+        fn binding(&self) -> McpTaskBinding<'_> {
+            McpTaskBinding {
+                node: &self.node.id,
+                server: "server",
+                tool: "remote",
+                alias: Some("alias"),
+                invocation: "model-call-1",
+            }
+        }
+
+        fn details(&self) -> Option<Value> {
+            Some(crate::redact_mcp_args_for_journal(&self.args))
+        }
+
+        /// The journal state a restart sees: the in-flight checkpoint is
+        /// restored, so resumability is asked of that view.
+        fn state_with_checkpoint(&self) -> crate::RunState {
+            let mut state = self.journal.state();
+            state.checkpoints.insert(
+                model::NodePath::root(&self.node.id),
+                json!({
+                    "pending_side_effect": {
+                        "id": self.binding().invocation,
+                        "name": self.binding().alias,
+                        "args": self.details().unwrap(),
+                    }
+                }),
+            );
+            state
+        }
+
+        fn resumable(&self) -> bool {
+            let state = self.state_with_checkpoint();
+            crate::engine::resumable_mcp_task(
+                &self.metadata,
+                &state,
+                &self.operation_id,
+                &state.operation_records[&self.operation_id],
+            )
+        }
+    }
+
+    fn pending_task_run(run_id: &str) -> PendingTaskRun {
+        let (dir, metadata, ctx, mut node) = guard_harness(run_id);
         node.retry = Some(contract::RetryPolicy {
             on_indeterminate: RetryOnIndeterminate::Repeat,
             ..Default::default()
         });
-        let journal = test_guard_journal(&metadata, "task-binding");
+        let journal = test_guard_journal(&metadata, run_id);
+        let args = json!({"query":"name", "password":"original"});
+        let details = Some(crate::redact_mcp_args_for_journal(&args));
         let binding = McpTaskBinding {
             node: &node.id,
             server: "server",
@@ -1099,11 +1162,8 @@ mod tests {
             alias: Some("alias"),
             invocation: "model-call-1",
         };
-        let args = json!({"query":"name", "password":"original"});
-        let private_url = "https://example.test/account?token=private";
-        let details = Some(crate::redact_mcp_args_for_journal(&args));
-        let guard = || {
-            ctx.guard_external_operation(
+        let GuardDecision::Proceed { operation_id } = ctx
+            .guard_external_operation(
                 &journal,
                 &node,
                 "mcp-task:alias",
@@ -1111,17 +1171,10 @@ mod tests {
                 &details,
                 binding.invocation,
             )
+            .unwrap()
+        else {
+            panic!("task operation must start")
         };
-        let GuardDecision::Proceed { operation_id } = guard().unwrap() else {
-            panic!("must start")
-        };
-        assert!(
-            journal
-                .state()
-                .ensure_resumable_operations(&metadata)
-                .is_err()
-        );
-        assert!(guard().is_err());
         let handle: mcp::McpTaskHandle = serde_json::from_value(
             json!({"task_id":"synthetic-private-handle", "poll_interval_ms":750}),
         )
@@ -1138,19 +1191,17 @@ mod tests {
             },
         )
         .unwrap();
-        let private_request_marker = "synthetic-private-raw-task-request";
         let approval_id = "approval".to_string();
         let approval_request = json!({"method":"elicitation/create","params":{
             "mode":"url",
-            "message":private_request_marker,
-            "url":private_url,
+            "message":PRIVATE_REQUEST_MARKER,
+            "url":PRIVATE_URL,
         }});
         let request_snapshot =
             std::collections::BTreeMap::from([(approval_id.clone(), approval_request.clone())]);
         let approval_question =
             crate::McpElicitation::new("server/tool", &[(&approval_id, &approval_request)])
                 .unwrap();
-        let pending_key = "task-follow-up";
         ctx.store_pending_mcp_task_input(
             &journal,
             &node,
@@ -1163,7 +1214,7 @@ mod tests {
         journal
             .mcp_input_pending(
                 json!({
-                    "pending_key": pending_key,
+                    "pending_key": PENDING_KEY,
                     "operation_id": operation_id,
                     "task": true,
                     "node": node.id,
@@ -1184,62 +1235,40 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert_eq!(
-            ctx.load_pending_mcp_task(&journal, &node, &binding, &args)
-                .unwrap()
-                .unwrap()
-                .input_requests,
-            Some(request_snapshot)
-        );
-        let journal_bytes = std::fs::read_to_string(metadata.join("journal.jsonl")).unwrap();
-        assert!(!journal_bytes.contains(private_url));
-        assert!(!journal_bytes.contains(private_request_marker));
-        assert!(!journal_bytes.contains("synthetic-private-handle"));
-        let task_sidecar = std::fs::read_dir(metadata.join("pending-payloads"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let task_bytes = std::fs::read_to_string(task_sidecar).unwrap();
-        assert!(task_bytes.contains(private_url));
-        assert!(task_bytes.contains(private_request_marker));
-        assert!(task_bytes.contains("synthetic-private-handle"));
-        let mut in_flight = journal.state();
-        assert!(in_flight.operation_records[&operation_id].mcp_task);
-        in_flight.checkpoints.insert(
-            model::NodePath::root(&node.id),
-            json!({
-                "pending_side_effect": {
-                    "id": binding.invocation,
-                    "name": binding.alias,
-                    "args": details.clone().unwrap(),
-                }
-            }),
-        );
-        let record = in_flight.operation_records[&operation_id].clone();
-        assert!(in_flight.ensure_resumable_operations(&metadata).is_ok());
-        assert!(crate::engine::resumable_mcp_task(
-            &metadata,
-            &in_flight,
-            &operation_id,
-            &record,
-        ));
-        journal
+        PendingTaskRun {
+            _dir: dir,
+            metadata,
+            ctx,
+            node,
+            journal,
+            args,
+            operation_id,
+            handle,
+            question_id: approval_question.question.id,
+            request_snapshot,
+        }
+    }
+
+    /// Answers the first private-URL question and advances the stored input
+    /// to a follow-up form without committing that form's question: the
+    /// crash window before `mcp_input_pending`.
+    fn advance_to_follow_up(run: &PendingTaskRun) -> crate::McpElicitation {
+        let binding = run.binding();
+        run.journal
             .event(
                 "user_answered",
                 json!({
-                    "question_id": approval_question.question.id,
-                    "values": {"response_0": format!("continue at {private_url}")},
+                    "question_id": run.question_id,
+                    "values": {"response_0": format!("continue at {PRIVATE_URL}")},
                 }),
             )
             .unwrap();
-        journal
+        run.journal
             .event(
                 "mcp_continuation_resumed",
                 json!({
-                    "pending_key": pending_key,
-                    "question_id": approval_question.question.id,
+                    "pending_key": PENDING_KEY,
+                    "question_id": run.question_id,
                 }),
             )
             .unwrap();
@@ -1248,178 +1277,255 @@ mod tests {
             "requestedSchema":{"type":"string","description":"synthetic-private-follow-up-schema"},
         }});
         let follow_up_id = "profile".to_string();
-        let form_after_consent =
+        let form =
             crate::McpElicitation::new("server/tool", &[(&follow_up_id, &follow_up_request)])
                 .unwrap()
-                .with_private_urls(&std::collections::BTreeSet::from([private_url.into()]))
+                .with_private_urls(&std::collections::BTreeSet::from([PRIVATE_URL.into()]))
                 .unwrap();
-        ctx.store_pending_mcp_task_input(
-            &journal,
-            &node,
-            &binding,
-            &args,
-            std::collections::BTreeMap::from([(follow_up_id.clone(), follow_up_request.clone())]),
-            Some(&form_after_consent.question.id),
-        )
-        .unwrap();
-        // Simulate a crash after the task sidecar advances to request B but
-        // before its mcp_input_pending event commits. The old A question must
-        // not authorize loading B's request snapshot on restart.
-        assert!(
-            ctx.load_pending_mcp_task(&journal, &node, &binding, &args)
-                .is_err()
-        );
+        run.ctx
+            .store_pending_mcp_task_input(
+                &run.journal,
+                &run.node,
+                &binding,
+                &run.args,
+                std::collections::BTreeMap::from([(follow_up_id, follow_up_request)]),
+                Some(&form.question.id),
+            )
+            .unwrap();
+        form
+    }
+
+    #[test]
+    fn a_started_task_operation_without_its_payload_refuses_replay() {
+        let (_dir, metadata, ctx, node) = guard_harness("task-without-payload");
+        let journal = test_guard_journal(&metadata, "task-without-payload");
+        let details = Some(json!({"query":"name"}));
+        assert!(matches!(
+            ctx.guard_external_operation(
+                &journal,
+                &node,
+                "mcp-task:alias",
+                "alias",
+                &details,
+                "call-1"
+            ),
+            Ok(GuardDecision::Proceed { .. })
+        ));
         assert!(
             journal
                 .state()
                 .ensure_resumable_operations(&metadata)
                 .is_err()
         );
-        let mut crash_state = journal.state();
-        crash_state.mcp_resumed.remove(pending_key);
-        crash_state.checkpoints.insert(
-            model::NodePath::root(&node.id),
-            in_flight.checkpoints[&model::NodePath::root(&node.id)].clone(),
-        );
-        assert!(!crate::engine::resumable_mcp_task(
-            &metadata,
-            &crash_state,
-            &operation_id,
-            &record,
-        ));
         assert!(
-            crash_state
-                .mcp_url_answers
-                .contains_key(&approval_question.question.id)
+            ctx.guard_external_operation(
+                &journal,
+                &node,
+                "mcp-task:alias",
+                "alias",
+                &details,
+                "call-1"
+            )
+            .is_err()
         );
-        journal
+    }
+
+    #[test]
+    fn pending_mcp_task_keeps_private_payload_out_of_the_journal() {
+        let run = pending_task_run("task-binding-private");
+        let binding = run.binding();
+        assert_eq!(
+            run.ctx
+                .load_pending_mcp_task(&run.journal, &run.node, &binding, &run.args)
+                .unwrap()
+                .unwrap()
+                .input_requests,
+            Some(run.request_snapshot.clone())
+        );
+        let journal_bytes = std::fs::read_to_string(run.metadata.join("journal.jsonl")).unwrap();
+        assert!(!journal_bytes.contains(PRIVATE_URL));
+        assert!(!journal_bytes.contains(PRIVATE_REQUEST_MARKER));
+        assert!(!journal_bytes.contains("synthetic-private-handle"));
+        let task_sidecar = std::fs::read_dir(run.metadata.join("pending-payloads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let task_bytes = std::fs::read_to_string(task_sidecar).unwrap();
+        assert!(task_bytes.contains(PRIVATE_URL));
+        assert!(task_bytes.contains(PRIVATE_REQUEST_MARKER));
+        assert!(task_bytes.contains("synthetic-private-handle"));
+        assert!(run.state_with_checkpoint().operation_records[&run.operation_id].mcp_task);
+        assert!(
+            run.state_with_checkpoint()
+                .ensure_resumable_operations(&run.metadata)
+                .is_ok()
+        );
+        assert!(run.resumable());
+    }
+
+    #[test]
+    fn a_crashed_input_advance_is_not_resumable_until_its_question_commits() {
+        let run = pending_task_run("task-input-crash");
+        let _form = advance_to_follow_up(&run);
+        // The sidecar moved to the follow-up request, but its question is
+        // not committed: neither loading nor resuming may use it.
+        assert!(
+            run.ctx
+                .load_pending_mcp_task(&run.journal, &run.node, &run.binding(), &run.args)
+                .is_err()
+        );
+        assert!(
+            run.journal
+                .state()
+                .ensure_resumable_operations(&run.metadata)
+                .is_err()
+        );
+        let mut crash_state = run.state_with_checkpoint();
+        crash_state.mcp_resumed.remove(PENDING_KEY);
+        assert!(!crate::engine::resumable_mcp_task(
+            &run.metadata,
+            &crash_state,
+            &run.operation_id,
+            &crash_state.operation_records[&run.operation_id],
+        ));
+        // The answered URL question remains recorded for the restart.
+        assert!(crash_state.mcp_url_answers.contains_key(&run.question_id));
+    }
+
+    #[test]
+    fn private_url_consent_resumes_the_task_input() {
+        let run = pending_task_run("task-input-consent");
+        let binding = run.binding();
+        let form = advance_to_follow_up(&run);
+        run.journal
             .mcp_input_pending(
                 json!({
-                    "pending_key": pending_key,
-                    "operation_id": operation_id,
+                    "pending_key": PENDING_KEY,
+                    "operation_id": run.operation_id,
                     "task": true,
-                    "node": node.id,
+                    "node": run.node.id,
                     "call_id": binding.invocation,
-                    "arguments": crate::redact_mcp_args_for_journal(&args),
+                    "arguments": crate::redact_mcp_args_for_journal(&run.args),
                 }),
-                &form_after_consent,
+                &form,
                 None,
             )
             .unwrap();
-        journal
+        run.journal
             .event(
                 "run_waiting",
                 json!({
-                    "node": node.id,
-                    "question_id": form_after_consent.question.id,
-                    "question": crate::journal_question(&form_after_consent.question),
+                    "node": run.node.id,
+                    "question_id": form.question.id,
+                    "question": crate::journal_question(&form.question),
                 }),
             )
             .unwrap();
-        let task_journal_bytes = std::fs::read_to_string(metadata.join("journal.jsonl")).unwrap();
-        assert!(!task_journal_bytes.contains("synthetic-private-follow-up-prompt"));
-        assert!(!task_journal_bytes.contains("synthetic-private-follow-up-schema"));
-        let mut after_url_consent = journal.state();
-        after_url_consent.checkpoints.insert(
-            model::NodePath::root(&node.id),
-            in_flight.checkpoints[&model::NodePath::root(&node.id)].clone(),
-        );
-        assert!(crate::engine::resumable_mcp_task(
-            &metadata,
-            &after_url_consent,
-            &operation_id,
-            &record,
-        ));
-        journal
+        let journal_bytes = std::fs::read_to_string(run.metadata.join("journal.jsonl")).unwrap();
+        assert!(!journal_bytes.contains("synthetic-private-follow-up-prompt"));
+        assert!(!journal_bytes.contains("synthetic-private-follow-up-schema"));
+        assert!(run.resumable());
+        run.journal
             .event(
                 "user_answered",
                 json!({
-                    "question_id": form_after_consent.question.id,
-                    "values": {"response_0": format!("continue at {private_url}")},
+                    "question_id": form.question.id,
+                    "values": {"response_0": format!("continue at {PRIVATE_URL}")},
                 }),
             )
             .unwrap();
-        let mut after_private_answer = journal.state();
-        after_private_answer.checkpoints.insert(
-            model::NodePath::root(&node.id),
-            in_flight.checkpoints[&model::NodePath::root(&node.id)].clone(),
-        );
+        let after_private_answer = run.state_with_checkpoint();
         assert!(
-            !std::fs::read_to_string(metadata.join("journal.jsonl"))
+            !std::fs::read_to_string(run.metadata.join("journal.jsonl"))
                 .unwrap()
-                .contains(private_url)
+                .contains(PRIVATE_URL)
         );
-        let pending = &after_private_answer.mcp_pending[pending_key];
+        let pending_entry = &after_private_answer.mcp_pending[PENDING_KEY];
         assert!(
             crate::mcp_url_pending::validate_task_private_pending(
-                &metadata,
+                &run.metadata,
                 &after_private_answer,
-                pending_key,
-                pending,
-                &form_after_consent.question.id,
+                PENDING_KEY,
+                pending_entry,
+                &form.question.id,
             ),
-            "private URL sidecar should validate: {pending:?}"
+            "private URL sidecar should validate: {pending_entry:?}"
         );
-        assert!(crate::engine::resumable_mcp_task(
-            &metadata,
-            &after_private_answer,
-            &operation_id,
-            &record,
-        ));
-        let pending = &after_private_answer.mcp_pending[pending_key];
+        assert!(run.resumable());
+        let pending_entry = &after_private_answer.mcp_pending[PENDING_KEY];
         let resumed = crate::mcp_resume_input(
             &after_private_answer,
-            pending_key,
-            pending,
-            &form_after_consent.question.id,
+            PENDING_KEY,
+            pending_entry,
+            &form.question.id,
             &after_private_answer.answers,
-            &metadata,
+            &run.metadata,
         )
         .unwrap()
         .unwrap();
         assert!(!resumed.url_consent);
         assert_eq!(
             resumed.private_urls,
-            std::collections::BTreeSet::from([private_url.into()])
+            std::collections::BTreeSet::from([PRIVATE_URL.into()])
         );
         assert_eq!(
             resumed.input_responses.unwrap()["profile"],
-            json!({"action":"accept","content":format!("continue at {private_url}")})
+            json!({"action":"accept","content":format!("continue at {PRIVATE_URL}")})
         );
-        let payload = json!({"id":binding.invocation,"name":binding.alias,"args":args});
-        ctx.store_pending_tool_payload(&node, &operation_id, &payload)
+    }
+
+    #[test]
+    fn pending_tool_payload_is_immutable_per_operation() {
+        let run = pending_task_run("task-payload");
+        let binding = run.binding();
+        let payload = json!({"id":binding.invocation,"name":binding.alias,"args":run.args});
+        run.ctx
+            .store_pending_tool_payload(&run.node, &run.operation_id, &payload)
             .unwrap();
         assert_eq!(
-            ctx.load_pending_tool_payload(&node, &operation_id).unwrap(),
+            run.ctx
+                .load_pending_tool_payload(&run.node, &run.operation_id)
+                .unwrap(),
             Some(payload)
         );
         assert!(
-            ctx.store_pending_tool_payload(
-                &node,
-                &operation_id,
-                &json!({"id":"different","args":args})
-            )
-            .is_err()
+            run.ctx
+                .store_pending_tool_payload(
+                    &run.node,
+                    &run.operation_id,
+                    &json!({"id":"different","args":run.args})
+                )
+                .is_err()
         );
+    }
+
+    #[test]
+    fn loading_a_pending_task_binds_its_arguments_and_remote_identity() {
+        let run = pending_task_run("task-load-binding");
+        let binding = run.binding();
         for checkpoint_args in [
             json!({"password":"original","query":"name"}),
-            details.clone().unwrap(),
+            run.details().unwrap(),
         ] {
-            let task = ctx
-                .load_pending_mcp_task(&journal, &node, &binding, &checkpoint_args)
+            let task = run
+                .ctx
+                .load_pending_mcp_task(&run.journal, &run.node, &binding, &checkpoint_args)
                 .unwrap()
                 .unwrap();
-            assert_eq!(task.handle, handle);
-            assert_eq!(task.arguments, args);
+            assert_eq!(task.handle, run.handle);
+            assert_eq!(task.arguments, run.args);
         }
         assert!(
-            ctx.load_pending_mcp_task(
-                &journal,
-                &node,
-                &binding,
-                &json!({"query":"name","password":"different"})
-            )
-            .is_err()
+            run.ctx
+                .load_pending_mcp_task(
+                    &run.journal,
+                    &run.node,
+                    &binding,
+                    &json!({"query":"name","password":"different"})
+                )
+                .is_err()
         );
         for changed in [
             McpTaskBinding {
@@ -1436,18 +1542,37 @@ mod tests {
             },
         ] {
             assert!(
-                ctx.load_pending_mcp_task(&journal, &node, &changed, &args)
+                run.ctx
+                    .load_pending_mcp_task(&run.journal, &run.node, &changed, &run.args)
                     .is_err()
             );
         }
-        ctx.settle_failed_mcp_task(&journal, &node, &operation_id)
+    }
+
+    #[test]
+    fn a_settled_failed_task_is_retired() {
+        let run = pending_task_run("task-settled");
+        run.ctx
+            .settle_failed_mcp_task(&run.journal, &run.node, &run.operation_id)
             .unwrap();
         assert!(
-            ctx.load_pending_mcp_task(&journal, &node, &binding, &args)
+            run.ctx
+                .load_pending_mcp_task(&run.journal, &run.node, &run.binding(), &run.args)
                 .unwrap()
                 .is_none()
         );
-        assert!(guard().is_err());
+        assert!(
+            run.ctx
+                .guard_external_operation(
+                    &run.journal,
+                    &run.node,
+                    "mcp-task:alias",
+                    "alias",
+                    &run.details(),
+                    run.binding().invocation,
+                )
+                .is_err()
+        );
     }
 
     #[test]
