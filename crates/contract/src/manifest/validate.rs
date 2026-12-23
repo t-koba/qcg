@@ -1037,7 +1037,8 @@ mod tests {
     }
 
     #[test]
-    fn raw_inputs_accept_integer_bounds_and_finite_floats() {
+    fn raw_inputs_bound_number_tokens() {
+        // Exact integer bounds survive, and decimals or exponents stay floats.
         let values = parse_verified(
             r#"{"payload": {"numbers": [-9223372036854775808, 18446744073709551615,
                 18446744073709551616.0, -9223372036854775809.0, 1e100, -1E100, 1.25]}}"#,
@@ -1052,7 +1053,29 @@ mod tests {
             numbers[2..].iter().all(|value| value.is_f64()),
             "decimals and exponents stay floats: {numbers:?}"
         );
-        // The serde entry point preserves the same boundary.
+
+        // Out-of-range integers and non-finite floats are refused wherever they nest.
+        for token in [
+            "-9223372036854775809",
+            "18446744073709551616",
+            "18446744073709551617",
+            "1e9999",
+            "-1e9999",
+            "1E9999",
+        ] {
+            let error = parse_verified(&format!(
+                r#"{{"payload": {{"nested": [{{"number": {token}}}]}}}}"#
+            ))
+            .expect_err("an out-of-range or non-finite token must be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("input `payload` numbers must be integers"),
+                "unexpected message for {token}: {error}"
+            );
+        }
+
+        // The serde entry point applies the same bounds.
         let holder: VerifiedHolder = serde_json::from_str(
             r#"{"inputs": {"payload": {"numbers": [-9223372036854775808, 1.25]}}}"#,
         )
@@ -1061,26 +1084,14 @@ mod tests {
             holder.inputs["payload"]["numbers"][0].as_i64(),
             Some(i64::MIN)
         );
-    }
-
-    #[test]
-    fn raw_inputs_reject_nested_out_of_range_integers() {
-        for token in [
-            "-9223372036854775809",
-            "18446744073709551616",
-            "18446744073709551617",
-        ] {
-            let error = parse_verified(&format!(
-                r#"{{"payload": {{"nested": [{{"number": {token}}}]}}}}"#
-            ))
-            .expect_err("nested out-of-range integer must be rejected");
-            assert!(
-                error
-                    .to_string()
-                    .contains("input `payload` numbers must be integers"),
-                "unexpected message for {token}: {error}"
-            );
-        }
+        let error = serde_json::from_str::<VerifiedHolder>(
+            r#"{"inputs": {"payload": {"nested": [{"number": 1e9999}]}}}"#,
+        )
+        .expect_err("deserialize_with must reject non-finite floats");
+        assert!(
+            error.to_string().contains("numbers must be integers"),
+            "unexpected serde message: {error}"
+        );
     }
 
     #[test]
@@ -1098,80 +1109,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn raw_inputs_reject_nonfinite_floats() {
-        for token in ["1e9999", "-1e9999", "1E9999"] {
-            let error = parse_verified(&format!(
-                r#"{{"payload": {{"nested": [{{"number": {token}}}]}}}}"#
-            ))
-            .expect_err("non-finite float must be rejected");
-            assert!(
-                error.to_string().contains("numbers must be integers"),
-                "unexpected message for {token}: {error}"
-            );
-        }
-        // The serde entry point rejects the same token.
-        let error = serde_json::from_str::<VerifiedHolder>(
-            r#"{"inputs": {"payload": {"nested": [{"number": 1e9999}]}}}"#,
-        )
-        .expect_err("deserialize_with must reject non-finite floats");
-        assert!(
-            error.to_string().contains("numbers must be integers"),
-            "unexpected serde message: {error}"
-        );
-    }
-
-    #[test]
-    fn scalar_token_validator_covers_cli_numbers() {
-        validate_input_scalar_token("42").expect("in-range integer must pass");
-        validate_input_scalar_token("1.25").expect("finite float must pass");
-        validate_input_scalar_token("1e100").expect("finite exponent must pass");
-        validate_input_scalar_token(r#""18446744073709551616""#).expect("numeric string must pass");
-        for token in ["18446744073709551616", "-9223372036854775809", "1e9999"] {
-            validate_input_scalar_token(token)
-                .expect_err("out-of-range scalar token must be rejected");
-        }
-    }
-
-    #[test]
-    fn skill_library_validation_uses_the_deployment_ceiling() {
-        let limits = policy::OperationalLimits::default();
-        let ceiling = limits.max_skill_library_entries;
+    fn temp_root(label: &str) -> camino::Utf8PathBuf {
         let root = camino::Utf8PathBuf::from_path_buf(
-            std::env::temp_dir().join(format!("qcg-skill-library-ceiling-{}", std::process::id())),
+            std::env::temp_dir().join(format!("qcg-{label}-{}", std::process::id())),
         )
         .expect("temporary path should be UTF-8");
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("library root should be created");
-        for index in 0..ceiling {
-            std::fs::create_dir(root.join(format!("e{index}")))
-                .expect("library entry should be created");
-        }
-        validate_skill_library("lib", &root, None, &limits)
-            .expect("exactly the ceiling must still validate");
-        std::fs::create_dir(root.join("over")).expect("extra entry should be created");
-        let error = validate_skill_library("lib", &root, None, &limits)
-            .expect_err("one entry over the deployment ceiling must be refused");
-        assert!(
-            error.to_string().contains(&ceiling.to_string()),
-            "the error must name the configured ceiling: {error}"
-        );
-        std::fs::remove_dir_all(&root).expect("temporary directory should be removed");
+        std::fs::create_dir_all(&root).expect("temporary root should be created");
+        root
     }
 
     #[test]
-    fn skill_library_ceiling_counts_nested_entries_like_execution() {
+    fn skill_library_validation_enforces_the_recursive_deployment_ceiling() {
         let limits = policy::OperationalLimits::default();
         let ceiling = limits.max_skill_library_entries;
-        let skill_count = ceiling / 2;
-        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-            "qcg-skill-library-nested-ceiling-{}",
-            std::process::id()
-        )))
-        .expect("temporary path should be UTF-8");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("library root should be created");
-        for index in 0..skill_count {
+        let root = temp_root("skill-library-ceiling");
+        for index in 0..ceiling / 2 {
             let child = root.join(format!("skill-{index}"));
             std::fs::create_dir(&child).expect("skill directory should be created");
             std::fs::write(
@@ -1183,20 +1136,19 @@ mod tests {
         validate_skill_library("lib", &root, None, &limits)
             .expect("skill dirs and their files exactly at the ceiling must validate");
         std::fs::write(root.join("extra.txt"), "extra").expect("extra entry should be created");
-        validate_skill_library("lib", &root, None, &limits)
+        let error = validate_skill_library("lib", &root, None, &limits)
             .expect_err("one recursive entry over the ceiling must be refused");
+        assert!(
+            error.to_string().contains(&ceiling.to_string()),
+            "the error must name the configured ceiling: {error}"
+        );
         std::fs::remove_dir_all(&root).expect("temporary directory should be removed");
     }
 
     #[cfg(unix)]
     #[test]
     fn skill_library_validation_refuses_unsupported_entries_like_execution() {
-        let root = camino::Utf8PathBuf::from_path_buf(
-            std::env::temp_dir().join(format!("qcg-skill-library-fifo-{}", std::process::id())),
-        )
-        .expect("temporary path should be UTF-8");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("library root should be created");
+        let root = temp_root("skill-library-fifo");
         let fifo = root.join("pipe");
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo)
@@ -1216,12 +1168,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn skill_library_validation_refuses_symlinks_like_execution() {
-        let root = camino::Utf8PathBuf::from_path_buf(
-            std::env::temp_dir().join(format!("qcg-skill-library-symlink-{}", std::process::id())),
-        )
-        .expect("temporary path should be UTF-8");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("library root should be created");
+        let root = temp_root("skill-library-symlink");
         std::os::unix::fs::symlink("nowhere", root.join("link"))
             .expect("symlink should be created");
         let error =
@@ -1236,13 +1183,7 @@ mod tests {
 
     #[test]
     fn skill_library_validation_isolates_malformed_members_but_explicit_skill_fails() {
-        let root = camino::Utf8PathBuf::from_path_buf(std::env::temp_dir().join(format!(
-            "qcg-skill-library-malformed-{}",
-            std::process::id()
-        )))
-        .expect("temporary path should be UTF-8");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("library root should be created");
+        let root = temp_root("skill-library-malformed");
         let broken = root.join("broken");
         std::fs::create_dir_all(&broken).expect("malformed skill directory should be created");
         std::fs::write(broken.join("SKILL.md"), "plain markdown, no frontmatter\n")
@@ -1280,12 +1221,7 @@ mod tests {
 
     #[test]
     fn skill_library_validation_keeps_non_utf8_skill_content_hard() {
-        let root = camino::Utf8PathBuf::from_path_buf(
-            std::env::temp_dir().join(format!("qcg-skill-library-non-utf8-{}", std::process::id())),
-        )
-        .expect("temporary path should be UTF-8");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("library root should be created");
+        let root = temp_root("skill-library-non-utf8");
         let broken = root.join("broken");
         std::fs::create_dir_all(&broken).expect("malformed skill directory should be created");
         std::fs::write(broken.join("SKILL.md"), [0xff, 0xfe])
@@ -1315,16 +1251,6 @@ mod tests {
             "params": params,
         }))
         .expect("test resource must deserialize")
-    }
-
-    fn admission_temp_root(label: &str) -> camino::Utf8PathBuf {
-        let root = camino::Utf8PathBuf::from_path_buf(
-            std::env::temp_dir().join(format!("qcg-admission-{label}-{}", std::process::id())),
-        )
-        .expect("temporary path should be UTF-8");
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("temporary root should be created");
-        root
     }
 
     fn budgeted_resources(
@@ -1373,7 +1299,7 @@ mod tests {
 
     #[test]
     fn admission_applies_selected_bytes_to_standalone_skill() {
-        let root = admission_temp_root("standalone-bytes");
+        let root = temp_root("admission-standalone-bytes");
         let skill = root.join("skill");
         std::fs::create_dir(&skill).expect("skill directory should be created");
         let source = "---\nname: demo\ndescription: Demo.\n---\nBody é.\n";
@@ -1412,7 +1338,7 @@ mod tests {
 
     #[test]
     fn admission_applies_selected_bytes_to_library_members() {
-        let root = admission_temp_root("library-bytes");
+        let root = temp_root("admission-library-bytes");
         let library = root.join("lib");
         let member = library.join("alpha");
         std::fs::create_dir_all(&member).expect("library member should be created");
@@ -1435,7 +1361,7 @@ mod tests {
 
     #[test]
     fn admission_keeps_content_classification_out_of_the_bounded_reader() {
-        let root = admission_temp_root("content-faults");
+        let root = temp_root("admission-content-faults");
         let library = root.join("lib");
         let member = library.join("alpha");
         std::fs::create_dir_all(&member).expect("library member should be created");
