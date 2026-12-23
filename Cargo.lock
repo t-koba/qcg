@@ -113,6 +113,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "contract",
+ "dev-dependencies",
  "model",
  "policy",
  "schemars 1.2.2",
@@ -614,6 +615,7 @@ dependencies = [
  "chrono",
  "clap",
  "contract",
+ "dev-dependencies",
  "dunce",
  "engine",
  "files",
@@ -699,6 +701,7 @@ name = "container"
 version = "0.1.0"
 dependencies = [
  "contract",
+ "dev-dependencies",
  "getrandom 0.4.3",
  "policy",
  "serde",
@@ -716,6 +719,7 @@ name = "contract"
 version = "0.1.0"
 dependencies = [
  "camino",
+ "dev-dependencies",
  "hex",
  "mime",
  "model",
@@ -944,6 +948,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "dev-dependencies"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures",
+ "futures-util",
+ "hyper-rustls",
+ "hyper-util",
+ "proc-macro2",
+ "process-wrap",
+ "quote",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sse-stream",
+ "syn 2.0.119",
+ "syn 3.0.5",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1080,6 +1112,7 @@ dependencies = [
  "chrono",
  "container",
  "contract",
+ "dev-dependencies",
  "dunce",
  "files",
  "hex",
@@ -1166,6 +1199,7 @@ name = "expr-wasm"
 version = "0.1.0"
 dependencies = [
  "contract",
+ "dev-dependencies",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -1209,6 +1243,7 @@ name = "files"
 version = "0.1.0"
 dependencies = [
  "camino",
+ "dev-dependencies",
  "hex",
  "libc",
  "policy",
@@ -1594,7 +1629,9 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
+ "log",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1797,6 +1834,7 @@ dependencies = [
  "api",
  "camino",
  "contract",
+ "dev-dependencies",
  "engine",
  "files",
  "model",
@@ -2110,6 +2148,7 @@ dependencies = [
  "async-trait",
  "camino",
  "chrono",
+ "dev-dependencies",
  "futures-util",
  "hex",
  "libc",
@@ -2138,6 +2177,7 @@ dependencies = [
  "base64 0.23.1",
  "camino",
  "contract",
+ "dev-dependencies",
  "engine",
  "files",
  "hex",
@@ -2201,6 +2241,7 @@ dependencies = [
  "axum",
  "bytes",
  "container",
+ "dev-dependencies",
  "futures-util",
  "http",
  "keyring",
@@ -2283,6 +2324,7 @@ name = "model"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "dev-dependencies",
  "policy",
  "schemars 1.2.2",
  "serde",
@@ -2640,6 +2682,7 @@ name = "policy"
 version = "0.1.0"
 dependencies = [
  "camino",
+ "dev-dependencies",
  "jsonschema",
  "libc",
  "schemars 1.2.2",
@@ -3117,6 +3160,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -3478,6 +3522,7 @@ dependencies = [
  "axum",
  "camino",
  "chrono",
+ "dev-dependencies",
  "engine",
  "futures-util",
  "hex",
@@ -3511,6 +3556,7 @@ dependencies = [
  "chrono",
  "container",
  "contract",
+ "dev-dependencies",
  "dunce",
  "engine",
  "files",
@@ -3680,6 +3726,7 @@ dependencies = [
  "camino",
  "container",
  "contract",
+ "dev-dependencies",
  "engine",
  "files",
  "hex",

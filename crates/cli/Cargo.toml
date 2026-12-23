@@ -47,5 +47,6 @@ uuid.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+dev-dependencies.workspace = true
 service = { path = "../service", features = ["test-probe"] }
 tracing.workspace = true

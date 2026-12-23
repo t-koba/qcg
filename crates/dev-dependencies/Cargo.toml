@@ -1,0 +1,93 @@
+[package]
+name = "dev-dependencies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish.workspace = true
+
+# Dev-only feature unification. Every workspace member uses this crate as a
+# dev-dependency, so all test builds select the same features for the shared
+# third-party dependencies and can reuse each other's compiled artifacts.
+# Each entry lists the features enabled anywhere in the workspace, so a
+# targeted build of any package selects exactly this superset; a dependency
+# added to the workspace with new features belongs here too.
+# It must never become a normal dependency: shipped binary features would
+# then change. Alternative backends are deliberately not selected here:
+# rmcp's TLS features (reqwest, reqwest-native-tls, reqwest-tls-no-provider)
+# stay with their owning crates, and the workspace keeps rustls with aws-lc-rs.
+[dependencies]
+chrono = { workspace = true, features = ["alloc", "clock", "default", "iana-time-zone", "js-sys", "now", "oldtime", "serde", "std", "wasm-bindgen", "wasmbind", "winapi", "windows-link"] }
+futures = { version = "0.3", features = ["alloc", "async-await", "default", "executor", "std"] }
+futures-util = { version = "0.3", features = ["alloc", "async-await", "async-await-macro", "channel", "default", "io", "memchr", "sink", "slab", "std"] }
+hyper-rustls = { version = "0.27", features = ["aws-lc-rs", "http1", "tls12"] }
+hyper-util = { version = "0.1.20", features = ["client", "client-legacy", "client-proxy", "default", "http1", "server", "service", "tokio"] }
+proc-macro2 = { version = "1", features = ["default", "proc-macro"] }
+process-wrap = { version = "11.0.0", features = ["creation-flags", "default", "job-object", "kill-on-drop", "process-group", "process-session", "tokio1"] }
+quote = { version = "1", features = ["default", "proc-macro"] }
+reqwest = { workspace = true, features = ["json", "rustls", "stream"] }
+rmcp = { workspace = true, features = [
+    "auth",
+    "base64",
+    "client",
+    "client-side-sse",
+    "schemars",
+    "server",
+    "server-side-http",
+    "tower",
+    "transport-async-rw",
+    "transport-child-process",
+    "transport-io",
+    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
+    "transport-streamable-http-server",
+    "transport-streamable-http-server-session",
+    "transport-worker",
+    "uuid",
+] }
+serde = { workspace = true, features = ["alloc", "default", "derive", "rc", "std"] }
+serde_json = { workspace = true, features = ["alloc", "default", "float_roundtrip", "raw_value", "std"] }
+sse-stream = { workspace = true, features = ["default"] }
+syn = { version = "2", features = ["clone-impls", "default", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
+syn3 = { package = "syn", version = "3", features = ["clone-impls", "default", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
+tokio = { workspace = true, features = [
+    "bytes",
+    "default",
+    "fs",
+    "io-std",
+    "io-util",
+    "libc",
+    "macros",
+    "mio",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "signal-hook-registry",
+    "socket2",
+    "sync",
+    "test-util",
+    "time",
+    "tokio-macros",
+    "windows-sys",
+] }
+tokio-stream = { workspace = true, features = ["default", "sync", "time", "tokio-util"] }
+tokio-util = { workspace = true, features = ["codec", "default", "io", "libc"] }
+tower = { workspace = true, features = ["futures-core", "futures-util", "log", "make", "pin-project-lite", "retry", "sync_wrapper", "timeout", "tokio", "tracing", "util"] }
+tower-http = { workspace = true, features = ["cors", "default", "follow-redirect", "futures-util", "tower"] }
+url = { workspace = true, features = ["default", "serde", "std"] }
+uuid = { workspace = true, features = ["default", "rng", "serde", "std", "v4", "v7"] }
+
+# Build-dependency union for the host context. Proc-macro crates (derive
+# macros, tokio-macros, ...) are host units whose shared dependencies are not
+# unified with the target context above, so without this their compiled forms
+# still differ between targeted test builds. A build script puts these
+# dependencies in the host context, the same one proc-macro crates use.
+[build-dependencies]
+proc-macro2 = { version = "1", features = ["default", "proc-macro"] }
+quote = { version = "1", features = ["default", "proc-macro"] }
+syn = { version = "2", features = ["clone-impls", "default", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
+syn3 = { package = "syn", version = "3", features = ["clone-impls", "default", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }

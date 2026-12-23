@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/dev-dependencies",
   "crates/model",
   "crates/container",
   "crates/contract",
@@ -33,6 +34,7 @@ terms_status = "not yet declared"
 
 [workspace.dependencies]
 anyhow = "1"
+dev-dependencies = { path = "crates/dev-dependencies" }
 async-trait = "0.1"
 aws-lc-rs = { version = "1", default-features = false }
 base64 = "0.23"

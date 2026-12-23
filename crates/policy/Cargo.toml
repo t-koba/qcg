@@ -20,3 +20,6 @@ unicode-normalization = "0.1.25"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+dev-dependencies.workspace = true

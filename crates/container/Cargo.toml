@@ -20,5 +20,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+dev-dependencies.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

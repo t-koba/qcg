@@ -53,5 +53,6 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+dev-dependencies.workspace = true
 uuid.workspace = true
 axum.workspace = true

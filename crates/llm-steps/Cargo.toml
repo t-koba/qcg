@@ -32,6 +32,7 @@ thiserror.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+dev-dependencies.workspace = true
 # Enables engine's test-support builder for approval/resume e2e tests.
 engine = { path = "../engine", features = ["test-support"] }
 # Tests use in-process MCP transport, session probes and the shared OAuth fixture.
