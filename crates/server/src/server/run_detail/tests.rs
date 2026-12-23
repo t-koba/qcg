@@ -358,14 +358,68 @@ async fn run_diagnostics_route_is_disabled_without_token_and_guarded_with_one() 
     assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
-async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
-    use mcp_url_fixture::{
-        BINDING, GENERATOR, MESSAGE, OPAQUE, URL, providers as provider_fixture, reply,
-    };
-    use serde_json::{Value, json};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+/// Asserts that none of the fixture's private MCP URL values leaked into
+/// `text`, whichever public read produced it.
+fn assert_mcp_url_redacted(text: &str) {
+    use mcp_url_fixture::{BINDING, MESSAGE, OPAQUE, URL};
+    for token in [URL, "synthetic-url-token", MESSAGE, OPAQUE, BINDING] {
+        assert!(!text.contains(token), "private data reached a public read");
+    }
+}
+
+/// Wait, bounded, for a run to reach `status`, reporting the terminal record
+/// when it settles elsewhere.
+async fn wait_for_status(
+    service: &service::LocalService,
+    id: &str,
+    status: api::RunStatus,
+) -> api::RunSnapshot {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let snapshot = service.snapshot(id.into()).await.unwrap();
+            if snapshot.state == status {
+                return snapshot;
+            }
+            if snapshot.state.is_terminal() {
+                let dir = service.run_dir_for(id).await.unwrap();
+                let journal = std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
+                let reason = journal
+                    .lines()
+                    .rev()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .find(|event| event["t"] == "run_error" || event["t"] == "run_finished");
+                panic!(
+                    "unexpected terminal status: {:?}; terminal record: {reason:?}",
+                    snapshot.state
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// A run waiting on an MCP URL question, with its mock provider server and
+/// the private continuation sidecar it persists.
+struct McpUrlRun {
+    root: camino::Utf8PathBuf,
+    runs: camino::Utf8PathBuf,
+    generators: camino::Utf8PathBuf,
+    providers: camino::Utf8PathBuf,
+    service: service::LocalService,
+    id: String,
+    question_id: String,
+    metadata: camino::Utf8PathBuf,
+    private: camino::Utf8PathBuf,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    mock: tokio::task::JoinHandle<()>,
+}
+
+async fn waiting_mcp_url_run(tag: &str) -> McpUrlRun {
+    use mcp_url_fixture::{GENERATOR, providers as provider_fixture, reply};
+    use serde_json::Value;
+    use std::sync::atomic::AtomicUsize;
 
     let calls = Arc::new(AtomicUsize::new(0));
     let mcp = axum::Router::new().route(
@@ -386,16 +440,15 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mock = tokio::spawn(async move { axum::serve(listener, mcp).await.unwrap() });
-    let root = temp_runs("mcp-url-private");
+    let root = temp_runs(tag);
     let generators = root.join("generators");
     let runs = root.join("runs");
     let providers = root.join("providers.toml");
     std::fs::create_dir_all(generators.join("url-test")).unwrap();
     std::fs::write(generators.join("url-test/qcg.toml"), GENERATOR).unwrap();
     std::fs::write(&providers, provider_fixture(addr)).unwrap();
-    let open =
-        || crate::test_service(generators.clone(), runs.clone(), Some(providers.clone())).unwrap();
-    let service = open();
+    let service =
+        crate::test_service(generators.clone(), runs.clone(), Some(providers.clone())).unwrap();
     let id = service
         .start_run(api::StartRun {
             generator_id: "url-test".into(),
@@ -403,50 +456,49 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
         })
         .await
         .unwrap();
-    async fn wait_for(
-        service: &service::LocalService,
-        id: &str,
-        status: api::RunStatus,
-    ) -> api::RunSnapshot {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let snapshot = service.snapshot(id.into()).await.unwrap();
-                if snapshot.state == status {
-                    return snapshot;
-                }
-                if snapshot.state.is_terminal() {
-                    let dir = service.run_dir_for(id).await.unwrap();
-                    let journal = std::fs::read_to_string(dir.join("meta/journal.jsonl")).unwrap();
-                    let reason = journal
-                        .lines()
-                        .rev()
-                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                        .find(|event| event["t"] == "run_error" || event["t"] == "run_finished");
-                    panic!(
-                        "unexpected terminal status: {:?}; terminal record: {reason:?}",
-                        snapshot.state
-                    );
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap()
-    }
-    let question_id = wait_for(&service, &id, api::RunStatus::Waiting)
+    let question_id = wait_for_status(&service, &id, api::RunStatus::Waiting)
         .await
         .question
         .unwrap()
         .id;
     let metadata = runs.join(&id).join("meta");
     let private = metadata.join("mcp-url/pending.json");
-    let assert_redacted = |text: &str| {
-        for token in [URL, "synthetic-url-token", MESSAGE, OPAQUE, BINDING] {
-            assert!(!text.contains(token), "private data reached a public read");
-        }
-    };
-    assert_redacted(&std::fs::read_to_string(metadata.join("journal.jsonl")).unwrap());
-    assert_redacted(&std::fs::read_to_string(metadata.join("state.json")).unwrap());
+    McpUrlRun {
+        root,
+        runs,
+        generators,
+        providers,
+        service,
+        id,
+        question_id,
+        metadata,
+        private,
+        calls,
+        mock,
+    }
+}
+
+#[tokio::test]
+async fn mcp_url_pending_continuation_stays_private_across_restart_and_replay() {
+    use mcp_url_fixture::{MESSAGE, OPAQUE, URL};
+    use serde_json::Value;
+    use std::time::Duration;
+
+    let McpUrlRun {
+        root,
+        runs,
+        generators,
+        providers,
+        service,
+        id,
+        question_id,
+        metadata,
+        private,
+        calls: _,
+        mock,
+    } = waiting_mcp_url_run("mcp-url-private").await;
+    assert_mcp_url_redacted(&std::fs::read_to_string(metadata.join("journal.jsonl")).unwrap());
+    assert_mcp_url_redacted(&std::fs::read_to_string(metadata.join("state.json")).unwrap());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -490,7 +542,7 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
         })
         .await
         .unwrap();
-        open()
+        crate::test_service(generators, runs.clone(), Some(providers)).unwrap()
     })
     .await
     .unwrap();
@@ -509,7 +561,7 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
         while let Some(bytes) = stream.next().await {
             let bytes = bytes.unwrap();
             let frame = std::str::from_utf8(&bytes).unwrap();
-            assert_redacted(frame);
+            assert_mcp_url_redacted(frame);
             if frame.contains("\"kind\":\"mcp_input_pending\"") {
                 assert!(frame.contains(&question_id));
                 return;
@@ -531,7 +583,36 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
     assert_eq!(request.url, URL);
     assert_eq!(request.message, MESSAGE);
     assert!(!std::str::from_utf8(&bytes).unwrap().contains(OPAQUE));
+    mock.abort();
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
 
+#[tokio::test]
+async fn mcp_url_answer_refuses_missing_or_altered_binding() {
+    use mcp_url_fixture::BINDING;
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    let McpUrlRun {
+        root,
+        runs,
+        generators: _,
+        providers: _,
+        service,
+        id,
+        question_id,
+        metadata,
+        private,
+        calls,
+        mock,
+    } = waiting_mcp_url_run("mcp-url-binding").await;
+    let state = Arc::new(crate::test_state(
+        service,
+        runs,
+        None,
+        tokio_util::sync::CancellationToken::new(),
+    ));
     let answer = api::AnswerPayload {
         values: std::collections::BTreeMap::from([("response_0".into(), json!("decline"))]),
     };
@@ -551,7 +632,7 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
             .answer(id.clone(), question_id.clone(), answer.clone())
             .await
             .unwrap_err();
-        assert_redacted(&error.to_string());
+        assert_mcp_url_redacted(&error.to_string());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     std::fs::write(&private, payload).unwrap();
@@ -573,10 +654,10 @@ async fn mcp_url_waiting_is_private_across_server_restart_and_sse_replay() {
         .answer(id.clone(), question_id, answer)
         .await
         .unwrap();
-    wait_for(&state.service, &id, api::RunStatus::Succeeded).await;
+    wait_for_status(&state.service, &id, api::RunStatus::Succeeded).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(!metadata.join("mcp-url").exists());
-    assert_redacted(&std::fs::read_to_string(metadata.join("journal.jsonl")).unwrap());
+    assert_mcp_url_redacted(&std::fs::read_to_string(metadata.join("journal.jsonl")).unwrap());
     mock.abort();
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
@@ -847,16 +928,13 @@ async fn run_handler_sse_body(
 }
 
 #[tokio::test]
-async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor() {
-    // E05 + E12 + F26: a shutdown close ends with an explicit id-less
-    // `shutdown` marker so clients distinguish it from truncation (no
-    // marker) and terminal outcomes (a terminal event suppresses it, with
-    // no double termination). Its JSON `seq` is diagnostics only, so the
-    // browser keeps the last real id. This also covers marker wire bytes,
-    // service replay, and the production handler's Last-Event-ID reconnect
-    // path: durable event 42 must survive shutdown after real event 41
-    // because replay is strictly greater than the cursor. Box::pin makes
-    // the chained marker stream Unpin for `StreamExt::next`.
+async fn shutdown_marker_is_idless_and_suppressed_after_terminal() {
+    // A shutdown close ends with an explicit id-less `shutdown` marker so
+    // clients distinguish it from truncation (no marker) and terminal
+    // outcomes (a terminal event suppresses it, with no double termination).
+    // Its JSON `seq` is the next diagnostic seq only; without an SSE id the
+    // browser keeps the last real event id. Box::pin makes the chained
+    // marker stream Unpin for `StreamExt::next`.
     let live = tokio_util::sync::CancellationToken::new();
     let live_last = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let live_terminal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -869,8 +947,9 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
         futures_util::StreamExt::next(&mut stream).await.is_none(),
         "a live token must yield no marker (truncation has no marker)"
     );
-    let body = shutdown_marker_body(0).await;
-    assert_idless_shutdown_frame(&body, 1);
+    for (last_delivered, expected_seq) in [(0, 1), (41, 42)] {
+        assert_idless_shutdown_frame(&shutdown_marker_body(last_delivered).await, expected_seq);
+    }
 
     // Terminal suppression: a stream that already delivered a terminal
     // event never yields a shutdown marker, even when cancelled.
@@ -885,6 +964,14 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
             .is_none(),
         "a terminal close must suppress the shutdown marker (no double termination)"
     );
+}
+
+#[tokio::test]
+async fn transport_markers_never_move_the_last_event_id_cursor() {
+    // Marker events stay visible but carry no SSE id, so a reconnect resumes
+    // strictly after the last real event: durable event 42 must survive a
+    // shutdown after event 41. `history_events` is the real
+    // prepare_replay/replay_stream path used by the reconnecting endpoint.
     let runs = temp_runs("sse-replay-cursor");
     // Construct the service before planting the journal fixture: startup
     // validates every run it finds, and this minimal journal deliberately
@@ -907,8 +994,6 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
     .expect("durable journal fixture should be written");
     // Current-form run, so it carries the engine writer identity sidecar.
     write_journal_identity(&journal, None);
-    let shutdown_marker = shutdown_marker_body(41).await;
-    assert_idless_shutdown_frame(&shutdown_marker, 42);
 
     // Serialize the handler's production event conversion through axum's
     // SSE encoder. Model a shared-poller failure marker whose producer
@@ -922,7 +1007,6 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
         .next()
         .await
         .expect("real event 41 should be available");
-    assert_eq!(real_event.seq, 41);
     let lagged = api::RunEvent::lagged(&run_id, 41);
     let stream_error = api::RunEvent {
         seq: 7,
@@ -965,8 +1049,6 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
     assert!(frames[2].contains(r#""seq":7"#));
     assert_eq!(last_sse_id(&body), Some(41));
 
-    // `history_events` exercises the real prepare_replay/replay_stream
-    // path used by the reconnecting SSE endpoint.
     let cursor = last_sse_id(&body).expect("real event must establish the cursor");
     let (replay, _settled, last) = service
         .history_events(&run_id, cursor)
@@ -997,7 +1079,13 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
         .expect("rewound-cursor replay should prepare");
     let repeated_seqs: Vec<u64> = repeated.map(|event| event.seq).collect().await;
     assert_eq!(repeated_seqs, vec![41, 42]);
+    let _ = std::fs::remove_dir_all(&runs);
+}
 
+#[tokio::test]
+async fn handler_failure_marker_keeps_the_wire_cursor_and_replay_resumes_after_it() {
+    let runs = temp_runs("sse-handler-failure");
+    let service = detail_service(&runs);
     // Exercise the production handler and its Last-Event-ID parse through
     // an actual SSE response. A bounded first journal batch ends at 256;
     // the next merged audit batch contains one valid event followed by a
@@ -1029,12 +1117,8 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
     .expect("audit fixture should contain a late malformed record");
     let shutdown = tokio_util::sync::CancellationToken::new();
     shutdown.cancel();
-    let handler_state = std::sync::Arc::new(crate::test_state(
-        service.clone(),
-        runs.clone(),
-        None,
-        shutdown,
-    ));
+    let handler_state =
+        std::sync::Arc::new(crate::test_state(service, runs.clone(), None, shutdown));
     let failure_body = run_handler_sse_body(handler_state.clone(), &handler_run_id, 255).await;
     let failure_frames: Vec<&str> = failure_body
         .split("\n\n")
@@ -1061,7 +1145,7 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
     // the same handler with the actual wire cursor: event 256 must not be
     // repeated and durable journal event 257 must be delivered.
     std::fs::remove_file(&handler_audit).expect("bad audit tail should be removed");
-    let replay_body = run_handler_sse_body(handler_state.clone(), &handler_run_id, cursor).await;
+    let replay_body = run_handler_sse_body(handler_state, &handler_run_id, cursor).await;
     assert!(
         replay_body.contains(r#""seq":257"#),
         "later event must replay: {replay_body}"
@@ -1071,8 +1155,19 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
         "event at the actual Last-Event-ID cursor must not repeat: {replay_body}"
     );
     assert_eq!(last_sse_id(&replay_body), Some(257));
+    let _ = std::fs::remove_dir_all(&runs);
+}
 
-    let state = handler_state.clone();
+#[tokio::test]
+async fn last_event_id_accepts_only_one_unsigned_cursor() {
+    let runs = temp_runs("sse-cursor-validation");
+    let service = detail_service(&runs);
+    let state = Arc::new(crate::test_state(
+        service,
+        runs.clone(),
+        None,
+        Default::default(),
+    ));
     let run = |headers| {
         run_events(
             axum::extract::State(state.clone()),
@@ -1080,7 +1175,6 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
             headers,
         )
     };
-
     let mut repeated = axum::http::HeaderMap::new();
     let name = axum::http::HeaderName::from_static("last-event-id");
     repeated.append(name.clone(), axum::http::HeaderValue::from_static("41"));
@@ -1089,7 +1183,6 @@ async fn sse_markers_are_idless_and_last_event_id_cannot_move_the_replay_cursor(
         .await
         .expect_err("repeated Last-Event-ID fields are not a cursor");
     assert_eq!(error.problem.status, 400);
-
     for value in ["41, 42", "W/\"41\"", "*"] {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
@@ -2173,9 +2266,30 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
     std::fs::remove_dir_all(runs).unwrap();
 }
 
-#[tokio::test]
-async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
-    let runs = fresh_runs("dedicated-bounds");
+/// A writable run store with one verified 2 KiB artifact, shared by the
+/// dedicated-bound tests.
+struct BoundsRun {
+    runs: camino::Utf8PathBuf,
+    service: service::LocalService,
+    run_id: String,
+    payload: Vec<u8>,
+    digest: String,
+    raw_manifest: Vec<u8>,
+    normalized_manifest: Vec<u8>,
+}
+
+impl BoundsRun {
+    fn run_dir(&self) -> camino::Utf8PathBuf {
+        self.runs.join(&self.run_id)
+    }
+
+    fn state(&self, limits: service::ArtifactZipLimits) -> Arc<AppState> {
+        limited_state(&self.service, &self.runs, limits)
+    }
+}
+
+fn bounds_run(tag: &str) -> BoundsRun {
+    let runs = fresh_runs(tag);
     let service = detail_service(&runs);
     let run_id = "bounds-run".to_string();
     let run_dir = runs.join(&run_id);
@@ -2185,90 +2299,189 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     std::fs::write(run_dir.join("workspace/large.bin"), &payload).expect("artifact file");
     let digest = sha256_hex(&payload);
     let manifest = serde_json::json!({
-        "artifacts": [{ "path": "large.bin", "sha256": digest, "bytes": 2048, "label": "Large", "required": true }]
+        "artifacts": [{ "path": "large.bin", "sha256": &digest, "bytes": 2048, "label": "Large", "required": true }]
     });
     std::fs::write(
         run_dir.join("meta/outputs.json"),
         serde_json::to_vec(&manifest).expect("manifest"),
     )
     .expect("manifest write");
-    let raw = std::fs::read(run_dir.join("meta/outputs.json")).unwrap();
-    let normalized =
-        serde_json::to_vec(&serde_json::from_slice::<model::OutputManifest>(&raw).unwrap())
-            .unwrap();
-    let make_state = |limits| limited_state(&service, &runs, limits);
-    let ok_state = make_state(service::ArtifactZipLimits::default());
-    let ok_list = get_artifacts(&ok_state, &run_id)
+    let raw_manifest = std::fs::read(run_dir.join("meta/outputs.json")).unwrap();
+    let normalized_manifest = serde_json::to_vec(
+        &serde_json::from_slice::<model::OutputManifest>(&raw_manifest).unwrap(),
+    )
+    .unwrap();
+    BoundsRun {
+        runs,
+        service,
+        run_id,
+        payload,
+        digest,
+        raw_manifest,
+        normalized_manifest,
+    }
+}
+
+#[tokio::test]
+async fn artifact_list_bounds_measure_the_normalized_response() {
+    let fixture = bounds_run("artifact-list-bounds");
+    let run_id = &fixture.run_id;
+    let ok_state = fixture.state(service::ArtifactZipLimits::default());
+    let ok_list = get_artifacts(&ok_state, run_id)
         .await
         .expect("default list must succeed");
     assert_eq!(ok_list.status(), StatusCode::OK);
+    // The cap applies to the normalized response, so its exact length passes
+    // and one byte less refuses.
     for (limit, succeeds) in [
-        (normalized.len(), true),
-        (normalized.len() - 1, false),
-        (raw.len() - 1, false),
+        (fixture.normalized_manifest.len(), true),
+        (fixture.normalized_manifest.len() - 1, false),
     ] {
-        let limited = make_state(limits(Some(limit as u64), None));
-        let result = get_artifacts(&limited, &run_id).await;
+        let limited = fixture.state(limits(Some(limit as u64), None));
+        let result = get_artifacts(&limited, run_id).await;
         assert_eq!(result.is_ok(), succeeds, "list cap {limit}");
         if let Err(error) = result {
             assert_eq!(error.problem.status, 413);
         }
     }
-    std::fs::write(run_dir.join("meta/outputs.json"), &normalized).unwrap();
-    let raw_exact = make_state(limits(Some(normalized.len() as u64), None));
-    assert_eq!(
-        get_artifacts(&raw_exact, &run_id).await.unwrap().status(),
-        StatusCode::OK
-    );
-    std::fs::write(run_dir.join("meta/outputs.json"), &raw).unwrap();
-    let entry_limited = make_state(limits(None, Some(0)));
-    let entry_err = get_artifacts(&entry_limited, &run_id)
+    let entry_limited = fixture.state(limits(None, Some(0)));
+    let entry_err = get_artifacts(&entry_limited, run_id)
         .await
         .expect_err("zero entry cap must refuse the list");
     assert_eq!(entry_err.problem.status, 422);
-    let byte_limited = make_state(limits(Some(1024), None));
-    let strong = format!("\"{digest}\"");
+    let empty_digest = sha256_hex(b"");
+    let many_artifacts = (0..1001)
+        .map(|index| {
+            let path = format!("empty-{index}.bin");
+            std::fs::write(fixture.run_dir().join("workspace").join(&path), []).unwrap();
+            serde_json::json!({
+                "path": path,
+                "sha256": empty_digest,
+                "bytes": 0,
+                "label": "Empty",
+                "required": true
+            })
+        })
+        .collect::<Vec<_>>();
+    std::fs::write(
+        fixture.run_dir().join("meta/outputs.json"),
+        serde_json::to_vec(&serde_json::json!({"artifacts": many_artifacts})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(problem_status(get_artifacts(&ok_state, run_id).await), 422);
+    let overridden = fixture.state(limits(Some(16 * 1024 * 1024 + 1), Some(1001)));
+    assert_eq!(
+        get_artifacts(&overridden, run_id).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let _ = std::fs::remove_dir_all(&fixture.runs);
+}
+
+#[tokio::test]
+async fn single_artifact_bounds_reject_before_conditionals() {
+    let fixture = bounds_run("single-artifact-bounds");
+    let run_id = &fixture.run_id;
+    let run_dir = fixture.run_dir();
+    let strong = format!("\"{}\"", fixture.digest);
+    let byte_limited = fixture.state(limits(Some(1024), None));
     let mut precond = header_map(header::IF_NONE_MATCH, &strong);
     precond.insert(header::RANGE, "bytes=0-99".parse().expect("range"));
-    let single_err = get_artifact(&byte_limited, &run_id, "large.bin", precond)
+    let single_err = get_artifact(&byte_limited, run_id, "large.bin", precond)
         .await
         .expect_err("over-limit single file must refuse before 304/Range");
     assert_eq!(
         single_err.problem.status, 413,
         "must be 413, not 304 or 206"
     );
-    std::fs::write(run_dir.join("meta/outputs.json"), serde_json::to_vec(&serde_json::json!({
-        "artifacts": [{ "path": "large.bin", "sha256": digest, "bytes": 1, "label": "Large", "required": true }]
-    })).unwrap()).unwrap();
+    std::fs::write(
+        run_dir.join("meta/outputs.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "artifacts": [{ "path": "large.bin", "sha256": &fixture.digest, "bytes": 1, "label": "Large", "required": true }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let actual_err = get_artifact(
         &byte_limited,
-        &run_id,
+        run_id,
         "large.bin",
         header_map(header::IF_NONE_MATCH, &strong),
     )
     .await
     .expect_err("actual full size must be checked before 304");
     assert_eq!(actual_err.problem.status, 413);
-    let mismatch_conditional = make_state(limits(Some(4096), None));
+    let mismatch_conditional = fixture.state(limits(Some(4096), None));
     let mismatch_error = get_artifact(
         &mismatch_conditional,
-        &run_id,
+        run_id,
         "large.bin",
         header_map(header::IF_NONE_MATCH, &strong),
     )
     .await
     .expect_err("a matching tag cannot mask a manifest/file size mismatch");
     assert_eq!(mismatch_error.problem.status, 500);
-    std::fs::write(run_dir.join("meta/outputs.json"), raw).unwrap();
-    let larger = make_state(limits(Some(4096), Some(10)));
-    let ok_single = get_artifact(&larger, &run_id, "large.bin", HeaderMap::new())
-        .await
-        .expect("explicit larger override must admit the file");
-    assert_eq!(ok_single.status(), StatusCode::OK);
+    std::fs::write(run_dir.join("meta/outputs.json"), &fixture.raw_manifest).unwrap();
+    // A range cannot bypass the full-file bound.
+    let error = get_artifact(
+        &byte_limited,
+        run_id,
+        "large.bin",
+        header_map(header::RANGE, "bytes=0-1"),
+    )
+    .await
+    .expect_err("range must not bypass full-file bound");
+    assert_eq!(error.problem.status, 413);
+
+    // The default bound refuses a 16 MiB artifact even conditionally; an
+    // explicit override admits it and its validator still answers 304.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(run_dir.join("workspace/large.bin"))
+        .unwrap();
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    let digest = sha256_hex(&std::fs::read(run_dir.join("workspace/large.bin")).unwrap());
+    let strong = format!("\"{digest}\"");
+    let artifact = serde_json::json!({"path":"large.bin", "sha256":digest, "bytes":16 * 1024 * 1024 + 1, "label":"Large", "required":true});
+    std::fs::write(
+        run_dir.join("meta/outputs.json"),
+        serde_json::to_vec(&serde_json::json!({"artifacts":[artifact]})).unwrap(),
+    )
+    .unwrap();
+    let condition = header_map(header::IF_NONE_MATCH, &strong);
+    let ok_state = fixture.state(service::ArtifactZipLimits::default());
+    assert_eq!(
+        problem_status(get_artifact(&ok_state, run_id, "large.bin", condition.clone()).await),
+        413
+    );
+    let overridden = fixture.state(limits(Some(16 * 1024 * 1024 + 1), Some(1001)));
+    assert_eq!(
+        get_artifact(&overridden, run_id, "large.bin", condition)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_MODIFIED
+    );
+    assert_eq!(
+        get_artifact(&overridden, run_id, "large.bin", HeaderMap::new())
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let _ = std::fs::remove_dir_all(&fixture.runs);
+}
+
+#[tokio::test]
+async fn artifact_ranges_and_if_range_follow_rfc7233() {
+    let fixture = bounds_run("artifact-ranges");
+    let run_id = &fixture.run_id;
+    let payload = &fixture.payload;
+    let strong = format!("\"{}\"", fixture.digest);
+    let larger = fixture.state(limits(Some(4096), Some(10)));
     let mut repeated_if_range = header_map(header::RANGE, "bytes=0-1");
     repeated_if_range.append(header::IF_RANGE, strong.parse().unwrap());
     repeated_if_range.append(header::IF_RANGE, "\"different\"".parse().unwrap());
-    let full = get_artifact(&larger, &run_id, "large.bin", repeated_if_range)
+    let full = get_artifact(&larger, run_id, "large.bin", repeated_if_range)
         .await
         .expect("conflicting repeated If-Range fields must not enable a partial response");
     assert_eq!(full.status(), StatusCode::OK);
@@ -2279,7 +2492,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     ] {
         let mut conditional_range = header_map(header::RANGE, "bytes=0-1");
         conditional_range.insert(header::IF_RANGE, if_range.parse().unwrap());
-        let response = get_artifact(&larger, &run_id, "large.bin", conditional_range)
+        let response = get_artifact(&larger, run_id, "large.bin", conditional_range)
             .await
             .expect("single If-Range values preserve validator behavior");
         assert_eq!(response.status(), expected_status, "If-Range {if_range}");
@@ -2335,7 +2548,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     ] {
         let response = get_artifact(
             &larger,
-            &run_id,
+            run_id,
             "large.bin",
             header_map(header::RANGE, range),
         )
@@ -2355,7 +2568,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     }
     let mut repeated_ranges = header_map(header::RANGE, "bytes=0-0");
     repeated_ranges.append(header::RANGE, "bytes=1-1".parse().unwrap());
-    let full = get_artifact(&larger, &run_id, "large.bin", repeated_ranges)
+    let full = get_artifact(&larger, run_id, "large.bin", repeated_ranges)
         .await
         .expect("repeated range field lines must not return an incomplete partial response");
     assert_eq!(
@@ -2364,73 +2577,14 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         "repeated ranges fall back to full body"
     );
     assert_eq!(body_bytes(full, 4096).await, payload.as_slice());
-    let error = get_artifact(
-        &byte_limited,
-        &run_id,
-        "large.bin",
-        header_map(header::RANGE, "bytes=0-1"),
-    )
-    .await
-    .expect_err("range must not bypass full-file bound");
-    assert_eq!(error.problem.status, 413);
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(run_dir.join("workspace/large.bin"))
-        .unwrap();
-    file.set_len(16 * 1024 * 1024 + 1).unwrap();
-    let digest = sha256_hex(&std::fs::read(run_dir.join("workspace/large.bin")).unwrap());
-    let strong = format!("\"{digest}\"");
-    let artifact = serde_json::json!({"path":"large.bin", "sha256":digest, "bytes":16 * 1024 * 1024 + 1, "label":"Large", "required":true});
-    std::fs::write(
-        run_dir.join("meta/outputs.json"),
-        serde_json::to_vec(&serde_json::json!({"artifacts":[artifact.clone()]})).unwrap(),
-    )
-    .unwrap();
-    let condition = header_map(header::IF_NONE_MATCH, &strong);
-    assert_eq!(
-        problem_status(get_artifact(&ok_state, &run_id, "large.bin", condition.clone()).await),
-        413
-    );
-    let overridden = make_state(limits(Some(16 * 1024 * 1024 + 1), Some(1001)));
-    assert_eq!(
-        get_artifact(&overridden, &run_id, "large.bin", condition)
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_MODIFIED
-    );
-    assert_eq!(
-        get_artifact(&overridden, &run_id, "large.bin", HeaderMap::new())
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    let empty_digest = sha256_hex(b"");
-    let many_artifacts = (0..1001)
-        .map(|index| {
-            let path = format!("empty-{index}.bin");
-            std::fs::write(run_dir.join("workspace").join(&path), []).unwrap();
-            serde_json::json!({
-                "path": path,
-                "sha256": empty_digest,
-                "bytes": 0,
-                "label": "Empty",
-                "required": true
-            })
-        })
-        .collect::<Vec<_>>();
-    std::fs::write(
-        run_dir.join("meta/outputs.json"),
-        serde_json::to_vec(&serde_json::json!({"artifacts": many_artifacts})).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(problem_status(get_artifacts(&ok_state, &run_id).await), 422);
-    assert_eq!(
-        get_artifacts(&overridden, &run_id).await.unwrap().status(),
-        StatusCode::OK
-    );
-    let state = make_state(service::ArtifactZipLimits::default());
+    let _ = std::fs::remove_dir_all(&fixture.runs);
+}
+
+#[tokio::test]
+async fn snapshot_bounds_reject_before_conditionals() {
+    let runs = fresh_runs("snapshot-bounds");
+    let service = detail_service(&runs);
+    let state = limited_state(&service, &runs, service::ArtifactZipLimits::default());
     let run_id = start_hello_run(&state.service).await;
     wait_terminal(&state.service, &run_id).await;
     let response = get_snapshot(&state, &run_id, HeaderMap::new())
@@ -2451,7 +2605,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         .await
         .expect("conditional snapshot should respond");
     assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
-    let exact_state = make_state(limits(Some(body.len() as u64), None));
+    let exact_state = limited_state(&service, &runs, limits(Some(body.len() as u64), None));
     let exact = get_snapshot(&exact_state, &run_id, HeaderMap::new())
         .await
         .expect("exact body limit must pass");
@@ -2460,7 +2614,7 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         .await
         .expect("exact conditional must be 304");
     assert_eq!(not_modified_exact.status(), StatusCode::NOT_MODIFIED);
-    let over_state = make_state(limits(Some((body.len() - 1) as u64), None));
+    let over_state = limited_state(&service, &runs, limits(Some((body.len() - 1) as u64), None));
     let over_err = get_snapshot(&over_state, &run_id, HeaderMap::new())
         .await
         .expect_err("over-limit snapshot body must fail");
@@ -2469,11 +2623,21 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         .await
         .expect_err("over-limit must reject before 304");
     assert_eq!(over_conditional_err.problem.status, 413);
-    let entry_state = make_state(limits(None, Some(0)));
+    let entry_state = limited_state(&service, &runs, limits(None, Some(0)));
     let entry_err = get_snapshot(&entry_state, &run_id, HeaderMap::new())
         .await
         .expect_err("entry overflow must fail");
     assert_eq!(entry_err.problem.status, 422);
+    let _ = std::fs::remove_dir_all(&runs);
+}
+
+#[tokio::test]
+async fn bundle_and_zip_streams_end_at_their_limits() {
+    let runs = fresh_runs("bundle-zip-bounds");
+    let service = detail_service(&runs);
+    let state = limited_state(&service, &runs, service::ArtifactZipLimits::default());
+    let run_id = start_hello_run(&state.service).await;
+    wait_terminal(&state.service, &run_id).await;
     let run_dir = service.run_dir_for(&run_id).await.expect("run dir");
     let big = vec![b'x'; 16 * 1024 * 1024 + 1];
     std::fs::write(service::run_workspace_dir(&run_dir).join("big.bin"), &big).expect("big");
@@ -2500,17 +2664,17 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
     )
     .expect("manifest update");
     drop(big);
-    let default_state = make_state(service::ArtifactZipLimits::default());
+    let default_state = limited_state(&service, &runs, service::ArtifactZipLimits::default());
     let default_err = read_run_bundle(State(default_state), Path(run_id.clone()))
         .await
         .expect_err("default 16MiB must reject >16MiB bundle");
     assert_eq!(default_err.problem.status, 413);
-    let entry_state = make_state(limits(Some(32 * 1024 * 1024), Some(0)));
+    let entry_state = limited_state(&service, &runs, limits(Some(32 * 1024 * 1024), Some(0)));
     let entry_err = read_run_bundle(State(entry_state), Path(run_id.clone()))
         .await
         .expect_err("entry admission must reject before headers");
     assert_eq!(entry_err.problem.status, 422);
-    let override_state = make_state(limits(Some(32 * 1024 * 1024), Some(2000)));
+    let override_state = limited_state(&service, &runs, limits(Some(32 * 1024 * 1024), Some(2000)));
     let ok = read_run_bundle(State(override_state), Path(run_id.clone()))
         .await
         .expect("32MiB override must pass");
@@ -2536,8 +2700,12 @@ async fn dedicated_bounds_reject_before_conditionals_across_run_views() {
         .expect("full zip must succeed to size the overrun cap");
     let full_bytes =
         service::read_artifacts_zip_with_limits(&run_dir, &limits(None, None)).expect("full bytes");
-    let state = make_state(limits(Some((full_bytes.len() - 1) as u64), None));
-    let response = get_zip(&state, &run_id)
+    let zip_state = limited_state(
+        &service,
+        &runs,
+        limits(Some((full_bytes.len() - 1) as u64), None),
+    );
+    let response = get_zip(&zip_state, &run_id)
         .await
         .expect("zip handler sends headers before the stream fails");
     assert_eq!(response.status(), axum::http::StatusCode::OK);
