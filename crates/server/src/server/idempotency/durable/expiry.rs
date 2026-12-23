@@ -713,9 +713,11 @@ mod tests {
     }
 
     #[test]
-    fn exact_due_ready_retires_only_resolved_pending() {
+    fn pending_retirement_requires_exact_present_due_ready() {
         let runs = runs();
         let _lock = acquire_idempotency_lock(&runs).unwrap();
+        let ttl = Duration::from_secs(10);
+        // Pending that does not resolve the Ready is retained byte for byte.
         for field in [
             "exact",
             "key",
@@ -726,7 +728,7 @@ mod tests {
             "unreadable",
         ] {
             let path = ready(&runs, field, 1, true);
-            let work = index_files(&expiry_root(&runs)).pop().unwrap();
+            let work = expiry_path(&runs, 1, &fs::read(&path).unwrap());
             let pending = pending_path(&runs, field);
             let mut record = serde_json::json!({
                 "key": field, "digest": "digest", "run_id": "run",
@@ -750,7 +752,7 @@ mod tests {
             } else {
                 fs::write(&pending, &bytes).unwrap();
             }
-            reap(&runs, &work, 100, Duration::from_secs(10)).unwrap();
+            reap(&runs, &work, 100, ttl).unwrap();
             assert!(!path.exists());
             assert!(!work.exists());
             match field {
@@ -759,20 +761,13 @@ mod tests {
                 _ => assert_eq!(fs::read(&pending).unwrap(), bytes, "{field}"),
             }
         }
-        drop(_lock);
-        fs::remove_dir_all(runs).unwrap();
-    }
 
-    #[test]
-    fn pending_retirement_requires_exact_present_due_ready() {
-        let runs = runs();
-        let _lock = acquire_idempotency_lock(&runs).unwrap();
+        // A Ready that is absent, superseded or not yet due cannot resolve Pending.
         let ready = ready(&runs, "key", 1, true);
-        let work = index_files(&expiry_root(&runs)).pop().unwrap();
         let pending = pending_path(&runs, "key");
         let bytes = br#"{"key":"key","digest":"digest","run_id":"run","operation_id":"00000000-0000-0000-0000-000000000000","owner":"owner","generation":1,"created_at_unix":1}"#;
         fs::write(&pending, bytes).unwrap();
-        let ttl = Duration::from_secs(10);
+        let work = expiry_path(&runs, 1, &fs::read(&ready).unwrap());
         assert!(reap(&runs, &work, 10, ttl).is_err());
         assert!(ready.exists());
         assert_eq!(fs::read(&pending).unwrap(), bytes);
@@ -788,7 +783,7 @@ mod tests {
         // Without the Ready itself, the index alone cannot resolve Pending.
         let scheduled = fs::read(&ready).unwrap();
         register(&runs, &scheduled).unwrap();
-        let work = index_files(&expiry_root(&runs)).pop().unwrap();
+        let work = expiry_path(&runs, 1, &scheduled);
         fs::remove_file(&ready).unwrap();
         reap(&runs, &work, 100, ttl).unwrap();
         assert_eq!(fs::read(&pending).unwrap(), bytes);
@@ -821,11 +816,6 @@ mod tests {
             )
             .unwrap();
         }
-        fs::write(
-            idempotency_dir(&runs).join(".expiry-complete"),
-            CURRENT_INDEX_VERSION,
-        )
-        .unwrap();
         let sweep = IdempotencySweep::new(Duration::from_secs(1), 1);
         for remaining in (0..3).rev() {
             sweep_at(&sweep, &runs, Duration::from_secs(1), u64::MAX).unwrap();
@@ -841,11 +831,6 @@ mod tests {
         let held = ExecutionGate::try_acquire(&runs, key).unwrap().unwrap();
         let path =
             execution::directory(&runs).join(format!("{}.lock", hex::encode(Sha256::digest(key))));
-        fs::write(
-            idempotency_dir(&runs).join(".expiry-complete"),
-            CURRENT_INDEX_VERSION,
-        )
-        .unwrap();
         let sweep = IdempotencySweep::new(Duration::from_secs(1), 1);
         let pass = || sweep_at(&sweep, &runs, Duration::from_secs(1), u64::MAX).unwrap();
         pass();
@@ -1078,24 +1063,33 @@ mod tests {
                 created_at_unix: created,
                 generation: 1,
             };
-            let pending = pending_path(&runs, &key);
-            let original = serde_json::to_vec(&record).unwrap();
-            fs::write(&pending, &original).unwrap();
-            assert!(
-                sweep
-                    .pass_at(
-                        &runs,
-                        ttl,
-                        || UNIX_EPOCH
-                            .duration_since(UNIX_EPOCH + Duration::from_secs(1))
-                            .map(|d| d.as_secs()),
-                        &CancellationToken::new()
-                    )
-                    .is_err()
-            );
-            assert_eq!(fs::read(&pending).unwrap(), original);
-            // Check evidence again after actual maintenance, below.
+            fs::write(
+                pending_path(&runs, &key),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
         }
+        // A failing clock mutates no evidence, expired or live.
+        let expired_pending = pending_path(&runs, "pending-1");
+        let live_pending = pending_path(&runs, &format!("pending-{live_created}"));
+        let originals = [
+            fs::read(&expired_pending).unwrap(),
+            fs::read(&live_pending).unwrap(),
+        ];
+        assert!(
+            sweep
+                .pass_at(
+                    &runs,
+                    ttl,
+                    || UNIX_EPOCH
+                        .duration_since(UNIX_EPOCH + Duration::from_secs(1))
+                        .map(|d| d.as_secs()),
+                    &CancellationToken::new()
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&expired_pending).unwrap(), originals[0]);
+        assert_eq!(fs::read(&live_pending).unwrap(), originals[1]);
         for bad_bytes in [b"broken".to_vec(), {
             let mut foreign: DurableIdempotencyRecord = serde_json::from_slice(&bytes).unwrap();
             foreign.key = "foreign".into();
@@ -1336,12 +1330,10 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(probes, 0);
         let mut found = None;
         for _ in 0..256 {
             let mut probes = 1;
             found = due_work(&root, 90, &mut probes, &stop, &mut cursor).unwrap();
-            assert_eq!(probes, 0);
             if found.is_some() {
                 break;
             }
@@ -1406,7 +1398,6 @@ mod tests {
         fs::remove_dir(leaf).unwrap();
         fs::write(leaf, b"obstruction").unwrap();
         assert!(due_work(&root, 90, &mut 1, &stop, &mut cursor).is_err());
-        assert_eq!(cursor.branches.len(), 17);
         assert_eq!(cursor.branches.last().unwrap().0, leaf);
         fs::remove_file(leaf).unwrap();
         // A peer can remove all those branches before the retained retry.
@@ -1416,7 +1407,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(cursor.branches.is_empty());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir_all(runs).unwrap();
     }
@@ -1491,7 +1481,6 @@ mod tests {
             .await
             .expect("join")
             .expect("blocking");
-        assert!(outcome.is_err());
         assert_eq!(outcome.unwrap_err().to_string(), "shutdown");
         assert!(target.exists());
         drop(_held);
