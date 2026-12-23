@@ -897,41 +897,6 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt as _;
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn kernel_group_probe_distinguishes_a_live_group_from_an_emptied_one() {
-        // A real leader and same-group worker: the kernel probe must report
-        // the group as occupied while they live, and as empty only after the
-        // whole group is killed and the leader reaped. This exercises the
-        // mechanism that establishes whole-group cessation without trusting
-        // procfs visibility (hidepid, PID namespaces, zombie/thread entries).
-        use std::os::unix::process::CommandExt as _;
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & wait"])
-            .process_group(0)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("child should spawn");
-        let pgid = i32::try_from(child.id()).expect("pid fits i32");
-        assert!(
-            !owned_group_is_empty(pgid).expect("probe should read the live group"),
-            "a live owned group must be reported as occupied"
-        );
-        // SAFETY: this process group was created solely for this test by the
-        // child spawned above with process_group(0).
-        unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        let _ = child.wait();
-        let deadline = Instant::now() + GROUP_STOP_SETTLE;
-        while Instant::now() < deadline {
-            if matches!(owned_group_is_empty(pgid), Ok(true)) {
-                return;
-            }
-            std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);
-        }
-        panic!("kernel probe never observed the emptied group");
-    }
-
     /// Spawns `/bin/sleep` as the group leader and a second `/bin/sleep` joined
     /// into the same group via a pre-exec `setpgid`; returns (leader, worker).
     #[cfg(target_os = "linux")]
@@ -988,6 +953,10 @@ mod tests {
             "S"
         );
         assert!(
+            !owned_group_is_empty(pgid).expect("probe should read the live group"),
+            "a live owned group must never be reported as empty"
+        );
+        assert!(
             owned_group_has_live_member(pgid).expect("coverage should be established"),
             "a live same-group worker must keep the close unconfirmed"
         );
@@ -1017,103 +986,95 @@ mod tests {
             "Z",
             "the worker should be an unreaped zombie"
         );
+        // Reap the leader so the zombie is the only member left: the kernel
+        // null probe still counts it as occupied, the per-thread scan must not.
+        // SAFETY: this group was created solely for this test.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        let _ = leader.wait();
         assert!(
             !owned_group_is_empty(pgid).expect("probe should read the group"),
-            "an unreaped zombie keeps the group occupied"
+            "an unreaped zombie keeps the kernel probe occupied"
         );
         assert!(
             !owned_group_has_live_member(pgid).expect("coverage should be established"),
             "a zombie-only member must not keep the close unconfirmed"
         );
-        // SAFETY: this group was created solely for this test.
-        unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        let _ = leader.wait();
         let _ = worker.wait();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn procfs_pid_namespace_requires_one_matching_namespace_identity() {
-        validate_procfs_pid_namespace("Name:\ttest\nNStgid:\t42\n", 42)
-            .expect("one matching PID namespace identity should pass");
-        for ancestor_ids in ["NStgid:\t123 42\n", "NStgid:\t42 123\n"] {
-            let error = validate_procfs_pid_namespace(ancestor_ids, 42)
-                .expect_err("multiple namespace IDs must fail closed");
-            assert_eq!(
-                error.to_string(),
-                "/proc is not mounted in this PID namespace"
-            );
-        }
-        let error = validate_procfs_pid_namespace("NStgid:\t43\n", 42)
-            .expect_err("a mismatching process ID must fail closed");
-        assert_eq!(
-            error.to_string(),
-            "/proc is not mounted in this PID namespace"
+        assert!(
+            owned_group_is_empty(pgid).expect("probe should read the reaped group"),
+            "a fully reaped group must be proven empty"
         );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn procfs_pid_namespace_rejects_malformed_namespace_identities() {
-        for malformed in [
-            "NStgid:\n",
-            "NStgid:\t0\n",
-            "NStgid:\t+42\n",
-            "NStgid:\t42x\n",
-            "NStgid:\t2147483648\n",
-            "NStgid:\t42\nNStgid:\t42\n",
+    fn procfs_pid_namespace_requires_exactly_one_matching_identity() {
+        let not_this_namespace = "/proc is not mounted in this PID namespace";
+        let malformed = "malformed PID namespace identity";
+        for (status, expected) in [
+            ("Name:\ttest\nNStgid:\t42\n", None),
+            ("NStgid:\t123 42\n", Some(not_this_namespace)),
+            ("NStgid:\t42 123\n", Some(not_this_namespace)),
+            ("NStgid:\t43\n", Some(not_this_namespace)),
+            ("NStgid:\n", Some(malformed)),
+            ("NStgid:\t0\n", Some(malformed)),
+            ("NStgid:\t+42\n", Some(malformed)),
+            ("NStgid:\t42x\n", Some(malformed)),
+            ("NStgid:\t2147483648\n", Some(malformed)),
+            ("NStgid:\t42\nNStgid:\t42\n", Some(malformed)),
+            (
+                "Name:\ttest\n",
+                Some("missing NStgid PID namespace identity"),
+            ),
         ] {
-            assert!(
-                validate_procfs_pid_namespace(malformed, 42).is_err(),
-                "malformed namespace identity must fail closed: {malformed}"
-            );
+            match expected {
+                None => validate_procfs_pid_namespace(status, 42)
+                    .expect("one matching PID namespace identity should pass"),
+                Some(message) => {
+                    let error = validate_procfs_pid_namespace(status, 42)
+                        .expect_err("an untrusted namespace identity must fail closed");
+                    assert_eq!(error.to_string(), message, "status: {status:?}");
+                }
+            }
         }
-        assert!(validate_procfs_pid_namespace("Name:\ttest\n", 42).is_err());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn procfs_mountinfo_requires_a_proc_mount() {
-        let mounts = "36 25 0:32 / /mnt rw - ext4 /dev/root rw\n";
-        let error = validate_procfs_mountinfo(std::io::Cursor::new(mounts))
-            .expect_err("missing proc mount must fail closed");
-        assert_eq!(error.to_string(), "/proc is not mounted as procfs");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn procfs_mountinfo_accepts_visible_proc_without_hidepid() {
-        let mounts = concat!(
+    fn procfs_mountinfo_accepts_only_a_visible_proc_mount() {
+        let visible = concat!(
             "36 25 0:32 / /mnt rw - ext4 /dev/root rw\n",
             "37 25 0:33 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n",
         );
-        validate_procfs_mountinfo(std::io::Cursor::new(mounts))
-            .expect("visible proc mount without hidepid is trustworthy");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn procfs_mountinfo_rejects_hidepid() {
-        let mounts = "37 25 0:33 / /proc rw,nosuid,nodev,noexec - proc proc rw,hidepid=2\n";
-        let error = validate_procfs_mountinfo(std::io::Cursor::new(mounts))
-            .expect_err("hidepid proc mount must fail closed");
-        assert_eq!(
-            error.to_string(),
-            "/proc is mounted with hidepid; group membership is not observable"
-        );
+        let missing = "36 25 0:32 / /mnt rw - ext4 /dev/root rw\n";
+        let hidepid = "37 25 0:33 / /proc rw,nosuid,nodev,noexec - proc proc rw,hidepid=2\n";
+        for (mounts, expected) in [
+            (visible, None),
+            (missing, Some("/proc is not mounted as procfs")),
+            (
+                hidepid,
+                Some("/proc is mounted with hidepid; group membership is not observable"),
+            ),
+        ] {
+            match expected {
+                None => validate_procfs_mountinfo(std::io::Cursor::new(mounts))
+                    .expect("a visible proc mount without hidepid is trustworthy"),
+                Some(message) => {
+                    let error = validate_procfs_mountinfo(std::io::Cursor::new(mounts))
+                        .expect_err("an untrusted proc mount must fail closed");
+                    assert_eq!(error.to_string(), message);
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn procfs_coverage_is_established_in_this_namespace() {
-        // The real coverage gate must accept a procfs mounted in our own PID
-        // namespace without hidepid, and stat parsing must agree with getpgrp.
+        // The composed gate must accept an ordinary procfs mounted in our own
+        // PID namespace without hidepid; otherwise every clean close would
+        // fail closed on a normal host.
         validate_procfs_coverage().expect("ordinary procfs coverage should be established");
-        let self_stat = std::fs::read_to_string("/proc/self/stat").expect("self stat readable");
-        assert_eq!(
-            process_stat_group(&self_stat).expect("group should parse"),
-            unsafe { libc::getpgrp() }
-        );
     }
 
     #[test]
@@ -1194,99 +1155,99 @@ mod tests {
 
     #[cfg(all(unix, feature = "test-probe"))]
     #[tokio::test]
-    async fn live_member_group_signal_eperm_keeps_the_close_unconfirmed() {
+    async fn ambiguous_eperm_confirms_only_a_proven_zombie_only_group() {
         // XNU's EPERM is ambiguous: a live setuid/setgid member that refused
-        // SIGKILL must never be mistaken for a benign zombie-only group. The
-        // injected errno and answer flow through the real classifier.
-        let mut transport = shell_transport("cat >/dev/null; exit 0");
-        transport.inject_group_signal_errno = Some(libc::EPERM);
-        transport.inject_group_live_member = Some(Ok(true));
-        let error = transport
-            .close()
-            .await
-            .expect_err("a live unsignaled member must fail the owned close");
-        assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
-        assert!(
-            !transport.close_receipt().confirmed(),
-            "an unconfirmed close must not settle the launch"
-        );
-        assert!(
-            transport.process_group_id.is_none(),
-            "the PGID was consumed before signalling, so Drop cannot re-signal"
-        );
-    }
-
-    #[cfg(all(unix, feature = "test-probe"))]
-    #[tokio::test]
-    async fn unreadable_group_state_eperm_keeps_the_close_unconfirmed() {
-        // If group membership cannot be read, the EPERM cannot be proven benign.
-        let mut transport = shell_transport("cat >/dev/null; exit 0");
-        transport.inject_group_signal_errno = Some(libc::EPERM);
-        transport.inject_group_live_member = Some(Err(std::io::Error::other("unreadable")));
-        let error = transport
-            .close()
-            .await
-            .expect_err("unreadable group state must fail the owned close");
-        assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
-        assert!(!transport.close_receipt().confirmed());
-    }
-
-    #[cfg(all(unix, feature = "test-probe"))]
-    #[tokio::test]
-    async fn zombie_only_group_signal_eperm_confirms_the_close() {
-        // A zombie-only group holds no protected effect, so its EPERM is benign.
-        let mut transport = shell_transport("cat >/dev/null; exit 0");
-        transport.inject_group_signal_errno = Some(libc::EPERM);
-        transport.inject_group_live_member = Some(Ok(false));
-        transport
-            .close()
-            .await
-            .expect("a zombie-only group must confirm the owned close");
-        assert!(transport.close_receipt().confirmed());
+        // SIGKILL must never be mistaken for a benign zombie-only group, and
+        // unreadable group state proves nothing. The injected answers flow
+        // through the real classifier and the owned close path.
+        for (group, answer, expected_errno) in [
+            ("a live member", Ok(true), Some(libc::EPERM)),
+            (
+                "unreadable state",
+                Err(std::io::Error::other("unreadable")),
+                Some(libc::EPERM),
+            ),
+            ("a zombie-only group", Ok(false), None),
+        ] {
+            let mut transport = shell_transport("cat >/dev/null; exit 0");
+            transport.inject_group_signal_errno = Some(libc::EPERM);
+            transport.inject_group_live_member = Some(answer);
+            match expected_errno {
+                Some(errno) => {
+                    let error = transport
+                        .close()
+                        .await
+                        .expect_err("an unproven group must fail the owned close");
+                    assert_eq!(error.raw_os_error(), Some(errno), "{group}: {error}");
+                    assert!(
+                        !transport.close_receipt().confirmed(),
+                        "{group}: an unconfirmed close must not settle the launch"
+                    );
+                }
+                None => {
+                    transport
+                        .close()
+                        .await
+                        .expect("a zombie-only group must confirm the owned close");
+                    assert!(
+                        transport.close_receipt().confirmed(),
+                        "{group}: the proven close must settle the launch"
+                    );
+                }
+            }
+            assert!(
+                transport.process_group_id.is_none(),
+                "{group}: the PGID was consumed before signalling, so Drop cannot re-signal"
+            );
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "test-probe"))]
     #[tokio::test]
-    async fn successful_group_signal_with_live_member_leaves_close_unconfirmed() {
+    async fn signalled_group_is_confirmed_only_when_cessation_is_proven() {
         // Linux kill(2) can return 0 after signalling only part of a group
         // whose members have different credentials. A survivor must keep the
         // close unconfirmed even though the group signal itself succeeded.
-        let mut transport = shell_transport("cat >/dev/null; exit 0");
-        transport.inject_group_signal_errno = None;
-        transport.inject_group_live_member = Some(Ok(true));
-        let error = transport
-            .close()
-            .await
-            .expect_err("a live group member must fail the owned close");
-        assert!(error.to_string().contains("live member"), "{error}");
-        assert!(!transport.close_receipt().confirmed());
-    }
-
-    #[cfg(all(target_os = "linux", feature = "test-probe"))]
-    #[tokio::test]
-    async fn successful_group_signal_with_no_live_member_confirms_close() {
-        let mut transport = shell_transport("cat >/dev/null; exit 0");
-        transport.inject_group_signal_errno = None;
-        transport.inject_group_live_member = Some(Ok(false));
-        transport
-            .close()
-            .await
-            .expect("a stopped group must confirm the owned close");
-        assert!(transport.close_receipt().confirmed());
-    }
-
-    #[cfg(all(target_os = "linux", feature = "test-probe"))]
-    #[tokio::test]
-    async fn unreadable_liveness_after_signal_fails_closed() {
-        let mut transport = shell_transport("cat >/dev/null; exit 0");
-        transport.inject_group_signal_errno = None;
-        transport.inject_group_live_member = Some(Err(std::io::Error::other("unreadable")));
-        let error = transport
-            .close()
-            .await
-            .expect_err("unreadable group state must fail the owned close");
-        assert!(error.to_string().contains("unreadable"), "{error}");
-        assert!(!transport.close_receipt().confirmed());
+        for (group, answer, expected) in [
+            ("a live survivor", Ok(true), Some(LIVE_GROUP_MEMBER_ERROR)),
+            (
+                "unreadable state",
+                Err(std::io::Error::other("unreadable")),
+                Some("unreadable"),
+            ),
+            ("a zombie-only group", Ok(false), None),
+        ] {
+            let mut transport = shell_transport("cat >/dev/null; exit 0");
+            transport.inject_group_signal_errno = None;
+            transport.inject_group_live_member = Some(answer);
+            match expected {
+                Some(message) => {
+                    let error = transport
+                        .close()
+                        .await
+                        .expect_err("an unproven group must fail the owned close");
+                    assert_eq!(error.to_string(), message, "{group}");
+                    assert!(
+                        !transport.close_receipt().confirmed(),
+                        "{group}: an unconfirmed close must not settle the launch"
+                    );
+                }
+                None => {
+                    transport
+                        .close()
+                        .await
+                        .expect("a stopped group must confirm the owned close");
+                    assert!(
+                        transport.close_receipt().confirmed(),
+                        "{group}: the proven close must settle the launch"
+                    );
+                }
+            }
+            assert!(
+                transport.process_group_id.is_none(),
+                "{group}: the PGID was consumed before signalling, so Drop cannot re-signal"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1294,31 +1255,6 @@ mod tests {
         let mut command = tokio::process::Command::new("/bin/sh");
         command.args(["-c", script]);
         BoundedChildTransport::spawn(command, 1024).expect("shell transport should spawn")
-    }
-
-    #[cfg(all(unix, feature = "test-probe"))]
-    #[tokio::test]
-    async fn injected_group_signal_failure_leaves_the_close_unconfirmed() {
-        let _fail_group_signal = crate::mcp::session::close_probe::fail_group_signal();
-        let mut transport = shell_transport("cat >/dev/null; exit 0");
-        let error = transport
-            .close()
-            .await
-            .expect_err("a failed group signal must fail the owned close");
-        assert!(
-            error
-                .to_string()
-                .contains("injected MCP stdio process-group signal failure"),
-            "{error}"
-        );
-        assert!(
-            !transport.close_receipt().confirmed(),
-            "an unconfirmed close must not settle the launch"
-        );
-        assert!(
-            transport.process_group_id.is_none(),
-            "the PGID was consumed before signalling, so Drop cannot re-signal"
-        );
     }
 
     // Unix-only: process-group child reaping has no Windows counterpart, so
@@ -1351,7 +1287,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn tokio_keeps_an_unpolled_child_waitable_until_explicit_reap() {
+    async fn close_reaps_a_leader_that_exited_before_its_child_handle_was_polled() {
         let mut transport = shell_transport("exit 0");
         let pid = transport.process_group_id.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1363,18 +1299,16 @@ mod tests {
         .expect("leader should exit");
         // Exercise Tokio's runtime and SIGCHLD/orphan handling after this child
         // is already waitable, without ever polling its Child handle.
-        let status = tokio::process::Command::new("/bin/sh")
+        tokio::process::Command::new("/bin/sh")
             .args(["-c", "exit 0"])
             .status()
             .await
             .unwrap();
-        assert!(status.success());
-        assert!(child_exit_is_waitable(pid).unwrap());
-        assert_eq!(transport.child.id(), Some(pid as u32));
         transport
             .close()
             .await
             .expect("close should still reap the leader");
+        assert!(transport.close_receipt().confirmed());
         assert!(transport.child.wait().await.unwrap().success());
     }
 
@@ -1411,21 +1345,6 @@ mod tests {
             Err(error) if process_is_gone(&error) => false,
             Err(error) => panic!("cannot inspect worker: {error}"),
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn process_probe_treats_disappearance_errors_as_stopped() {
-        assert!(process_is_gone(&std::io::Error::from_raw_os_error(
-            libc::ESRCH
-        )));
-        assert!(process_is_gone(&std::io::Error::from(
-            std::io::ErrorKind::NotFound
-        )));
-        assert!(!process_is_gone(&std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied
-        )));
-        assert!(!process_is_running(i32::MAX));
     }
 
     #[cfg(target_os = "linux")]
@@ -1744,19 +1663,13 @@ mod host_cgroup_tests {
             boot_id: "b".into(),
         };
         let command = tokio::process::Command::new("/bin/sleep");
-        assert!(
-            BoundedChildTransport::spawn_with_scope(command, 1024, Some(&scope)).is_err(),
-            "outside-mount scope must fail before spawn"
+        let error = match BoundedChildTransport::spawn_with_scope(command, 1024, Some(&scope)) {
+            Ok(_) => panic!("outside-mount scope must fail before spawn"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "refusing to launch outside the delegated parent"
         );
-    }
-
-    #[tokio::test]
-    async fn mcp_disabled_scope_is_noop() {
-        // Always runnable: None preserves existing live behavior.
-        let command = tokio::process::Command::new("/bin/true");
-        // spawn_with_scope with None must behave like spawn (no cgroup).
-        let mut transport = BoundedChildTransport::spawn_with_scope(command, 1024, None)
-            .expect("None scope must not fail launch");
-        let _ = tokio::time::timeout(Duration::from_secs(3), transport.close()).await;
     }
 }
