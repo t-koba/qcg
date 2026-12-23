@@ -589,7 +589,6 @@ pub fn mcp_resume_input(
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
