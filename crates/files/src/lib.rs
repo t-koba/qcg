@@ -906,7 +906,9 @@ fn cleanup_staging(staging: &Utf8Path, error: std::io::Error) -> std::io::Error 
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
+    // macOS filesystems refuse names that are not valid UTF-8 (EILSEQ), so the
+    // scenario can only exist where the platform accepts such names.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn walk_dir_reports_non_utf8_entry_path() {
         use std::os::unix::ffi::OsStrExt as _;
