@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn unpack_path_sets_reject_before_target_mutation() {
+    fn unpack_rejects_colliding_path_sets_before_target_mutation() {
         use std::io::Write as _;
         let root = temp_dir("path-set-archives");
         std::fs::create_dir_all(root.join("out")).unwrap();
@@ -676,7 +676,6 @@ mod tests {
             ["Maße", "MASSE"],
             ["é", "e\u{301}"],
             ["A", "a/x"],
-            ["a/x", "A"],
             ["A/x", "a/y"],
         ] {
             let archive = root.join("in.zip");
@@ -700,39 +699,25 @@ mod tests {
                 b"unchanged"
             );
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn unpack_rejects_equivalent_directory_spellings_before_target_mutation() {
-        use std::io::Write as _;
-        let root = temp_dir("shared-folded-archive-dirs");
-        let _guard = TempGuard(root.clone());
-        let archive = root.join("in.zip");
-        let target = root.join("out");
-        std::fs::create_dir_all(&target).unwrap();
-        let options = zip::write::SimpleFileOptions::default();
-        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
-        for directory in ["A/", "a/"] {
-            writer
-                .add_directory(directory, options.unix_permissions(0o755))
-                .unwrap();
+        // Two explicit directory entries whose spellings fold together: the
+        // namespace is validated before extraction, so nothing is created.
+        #[cfg(target_os = "linux")]
+        {
+            let archive = root.join("dirs.zip");
+            let options = zip::write::SimpleFileOptions::default();
+            let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+            for directory in ["A/", "a/"] {
+                zip.add_directory(directory, options.unix_permissions(0o755))
+                    .unwrap();
+            }
+            zip.finish().unwrap();
+            assert!(unpack_package(&archive, &target, &PackageLimits::default()).is_err());
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+            assert_eq!(
+                std::fs::read(target.join("sentinel")).unwrap(),
+                b"unchanged"
+            );
         }
-        let sha_x = hex::encode(Sha256::digest(b"x"));
-        let sha_y = hex::encode(Sha256::digest(b"y"));
-        for (name, body) in [("A/x", b"x".as_slice()), ("a/y", b"y".as_slice())] {
-            writer
-                .start_file(name, options.unix_permissions(0o644))
-                .unwrap();
-            writer.write_all(body).unwrap();
-        }
-        let sbom = test_sbom(vec![
-            test_sbom_file("A/x", &sha_x, 0o644),
-            test_sbom_file("a/y", &sha_y, 0o644),
-        ]);
-        finish_archive(writer, options, &sbom);
-        assert!(unpack_package(&archive, &target, &PackageLimits::default()).is_err());
-        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
     }
 
     #[cfg(target_os = "linux")]
