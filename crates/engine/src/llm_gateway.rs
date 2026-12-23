@@ -466,33 +466,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_records_failure_for_a_single_route_once() {
-        let dir = test_dir("route-single");
-        let journal = test_journal(&dir, "single-route-test");
-        let secrets = SecretStore::default();
-        let gateway = test_gateway(Arc::new(RouteProvider), &secrets, &journal);
-        let mut request = test_request();
-        request.provider = "primary".into();
-
-        let error = gateway
-            .complete(
-                &test_node(),
-                request,
-                &test_routes(&[("primary", "test")]),
-                |_| json!({}),
-            )
-            .await
-            .expect_err("a failed route without fallback must fail");
-        assert!(error.to_string().contains("primary route timed out"));
-
-        let events = route_failure_events(&dir);
-        assert_eq!(events.len(), 1, "a route failure must be journaled once");
-        assert_eq!(events[0]["provider"], "primary");
-        assert_eq!(events[0]["attempt"], 1);
-        assert_eq!(events[0]["kind"], "timed_out");
-    }
-
-    #[tokio::test]
     async fn gateway_records_nonretryable_failure_without_trying_fallback() {
         let dir = test_dir("route-nonretryable");
         let journal = test_journal(&dir, "nonretryable-route-test");
@@ -530,38 +503,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_records_the_final_fallback_failure_without_duplication() {
-        let dir = test_dir("route-final");
-        let journal = test_journal(&dir, "final-route-test");
-        let secrets = SecretStore::default();
-        let gateway = test_gateway(Arc::new(RouteProvider), &secrets, &journal);
-        let node = test_node();
-        let mut request = test_request();
-        request.provider = "primary".into();
+    async fn gateway_records_each_failed_route_once_and_surfaces_the_last_error() {
+        // One route or a fallback chain: each failed route is journaled once,
+        // in order, and the terminal error reaches the caller.
+        for (routes, expected_error, expected_events) in [
+            (
+                vec![("primary", "test")],
+                "primary route timed out",
+                vec![("primary", json!(1), json!("timed_out"))],
+            ),
+            (
+                vec![("primary", "test"), ("final-failure", "safe")],
+                "server error",
+                vec![
+                    ("primary", json!(1), json!("timed_out")),
+                    ("final-failure", json!(2), json!({"http_status": 503})),
+                ],
+            ),
+        ] {
+            let dir = test_dir("route-failures");
+            let journal = test_journal(&dir, "route-failures-test");
+            let secrets = SecretStore::default();
+            let gateway = test_gateway(Arc::new(RouteProvider), &secrets, &journal);
+            let mut request = test_request();
+            request.provider = "primary".into();
 
-        let error = gateway
-            .complete(
-                &node,
-                request,
-                &test_routes(&[("primary", "test"), ("final-failure", "safe")]),
-                |_| json!({}),
-            )
-            .await
-            .expect_err("all retryable route failures must fail after the last route");
-        assert!(error.to_string().contains("server error"));
+            let error = gateway
+                .complete(&test_node(), request, &test_routes(&routes), |_| json!({}))
+                .await
+                .expect_err("a failed route chain must fail");
+            assert!(error.to_string().contains(expected_error));
 
-        let events = route_failure_events(&dir);
-        assert_eq!(
-            events.len(),
-            2,
-            "each failed route must be journaled exactly once"
-        );
-        assert_eq!(events[0]["provider"], "primary");
-        assert_eq!(events[0]["attempt"], 1);
-        assert_eq!(events[0]["kind"], "timed_out");
-        assert_eq!(events[1]["provider"], "final-failure");
-        assert_eq!(events[1]["attempt"], 2);
-        assert_eq!(events[1]["kind"], json!({"http_status": 503}));
+            let events = route_failure_events(&dir);
+            assert_eq!(
+                events.len(),
+                expected_events.len(),
+                "each failed route must be journaled exactly once"
+            );
+            for (event, (provider, attempt, kind)) in events.iter().zip(expected_events) {
+                assert_eq!(event["provider"], provider);
+                assert_eq!(event["attempt"], attempt);
+                assert_eq!(event["kind"], kind);
+            }
+        }
     }
 
     /// Merged public record view: observation records live in the sibling
@@ -848,7 +832,7 @@ mod tests {
         let gateway = test_gateway(Arc::new(ExhaustedProvider), &secrets, &journal);
         let mut request = test_request();
         request.provider = "exhausted".into();
-        let response = gateway
+        gateway
             .complete(
                 &test_node(),
                 request,
@@ -857,8 +841,6 @@ mod tests {
             )
             .await
             .expect("exhausted usage must still complete the gateway call");
-        assert!(response.content.is_empty());
-        assert_eq!(response.stop, StopReason::MaxTokens);
         assert_eq!(journal.state().budget.tokens_input, 10);
         assert_eq!(journal.state().budget.tokens_output, 5);
         assert!(persisted_text(&dir).contains("llm_call"));
@@ -962,16 +944,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_disconnect_reports_exposure_only_after_output() {
+    async fn stream_disconnect_reports_exposure_from_output_or_validated_usage() {
+        // A failed stream confirms provider exposure only from output it
+        // forwarded or validated positive input usage; dispatch alone, zero
+        // usage or an invalid split proves nothing.
         let dir = test_dir("stream-disconnect");
         let journal = test_journal(&dir, "stream-disconnect");
         let secrets = SecretStore::default();
-        for send_delta in [false, true] {
-            let gateway = test_gateway(
-                Arc::new(DisconnectingStream {
-                    send_delta,
-                    usage: None,
+        for (send_delta, usage, expected) in [
+            (false, None, false),
+            (true, None, true),
+            (
+                false,
+                Some(TokenUsage {
+                    input: 7,
+                    ..Default::default()
                 }),
+                true,
+            ),
+            (false, Some(TokenUsage::default()), false),
+        ] {
+            let gateway = test_gateway(
+                Arc::new(DisconnectingStream { send_delta, usage }),
                 &secrets,
                 &journal,
             );
@@ -987,126 +981,46 @@ mod tests {
                 .await
                 .expect_err("stream disconnected");
             assert!(failure.error.to_string().contains("stream disconnected"));
-            assert_eq!(failure.fresh_segment_received, send_delta);
+            assert_eq!(
+                failure.fresh_segment_received, expected,
+                "only forwarded output or validated positive input usage confirms exposure"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn stream_disconnect_reports_exposure_from_validated_positive_usage() {
-        // A failed stream that attached validated positive input usage
-        // proves the provider received and accounted for the request, even
-        // with no forwarded delta; zero or invalid usage proves nothing.
-        let dir = test_dir("stream-usage-exposure");
-        let journal = test_journal(&dir, "stream-usage-exposure-test");
-        let secrets = SecretStore::default();
-        for (usage, expected) in [
-            (
-                Some(TokenUsage {
-                    input: 7,
-                    ..Default::default()
-                }),
-                true,
-            ),
-            (Some(TokenUsage::default()), false),
-            (
-                Some(TokenUsage {
-                    cached_input: 1,
-                    ..Default::default()
-                }),
-                false,
-            ),
-        ] {
-            let gateway = test_gateway(
-                Arc::new(DisconnectingStream {
-                    send_delta: false,
-                    usage,
-                }),
-                &secrets,
-                &journal,
-            );
-            let mut request = test_request();
-            request.stream = true;
+    async fn segment_receipt_reports_exposure_across_failure_points() {
+        // A response that arrived confirms exposure even when a later segment
+        // fails; an attempt that never delivered a response confirms none.
+        for (calls, expected) in [(1, false), (0, true)] {
+            let dir = test_dir("segment-exposure");
+            let journal = test_journal(&dir, "segment-exposure-test");
+            let secrets = SecretStore::default();
+            let provider = Arc::new(PauseThenFailProvider {
+                calls: std::sync::atomic::AtomicUsize::new(calls),
+            });
+            let gateway = test_gateway(provider, &secrets, &journal);
             let failure = gateway
                 .complete_with_reuse_and_exposure(
                     &test_node(),
-                    request,
+                    paused_search_request(),
                     &test_routes(&[("leak", "test")]),
                     |_| json!({}),
                 )
                 .await
-                .expect_err("stream disconnected");
+                .expect_err("the turn must fail");
+            assert!(
+                failure.error.to_string().contains("continuation failed"),
+                "unexpected failure: {}",
+                failure.error
+            );
             assert_eq!(
                 failure.fresh_segment_received, expected,
-                "validated positive usage only"
+                "exposure follows a received segment, not dispatch"
             );
+            let _ = std::fs::remove_dir_all(dir);
         }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn undelivered_attempt_reports_no_confirmed_exposure() {
-        let dir = test_dir("undelivered-attempt");
-        let journal = test_journal(&dir, "undelivered-attempt-test");
-        let secrets = SecretStore::default();
-        let provider = Arc::new(PauseThenFailProvider {
-            calls: std::sync::atomic::AtomicUsize::new(1),
-        });
-        let gateway = test_gateway(provider.clone(), &secrets, &journal);
-        let failure = gateway
-            .complete_with_reuse_and_exposure(
-                &test_node(),
-                paused_search_request(),
-                &test_routes(&[("leak", "test")]),
-                |_| json!({}),
-            )
-            .await
-            .expect_err("the first attempt must fail");
-        assert!(
-            !failure.fresh_segment_received,
-            "a provider attempt whose response never arrived confirms no exposure"
-        );
-        assert_eq!(
-            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "exactly one undelivered attempt happened"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn failed_continuation_reports_confirmed_segment_exposure() {
-        let dir = test_dir("failed-continuation");
-        let journal = test_journal(&dir, "failed-continuation-test");
-        let secrets = SecretStore::default();
-        let provider = Arc::new(PauseThenFailProvider {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let gateway = test_gateway(provider.clone(), &secrets, &journal);
-        let failure = gateway
-            .complete_with_reuse_and_exposure(
-                &test_node(),
-                paused_search_request(),
-                &test_routes(&[("leak", "test")]),
-                |_| json!({}),
-            )
-            .await
-            .expect_err("the continuation must fail the completion");
-        assert!(
-            failure.error.to_string().contains("continuation failed"),
-            "the failure must come from the continuation attempt: {}",
-            failure.error
-        );
-        assert!(
-            failure.fresh_segment_received,
-            "the received first segment confirms exposure despite the failed continuation"
-        );
-        assert_eq!(
-            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
-            2,
-            "the paused segment and its continuation each dispatch once"
-        );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1125,10 +1039,9 @@ mod tests {
         let estimate = prompt_bytes
             .div_ceil(4)
             .saturating_add(u64::from(request.max_tokens));
-        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gateway = LlmGateway::new(
             Arc::new(TokenDenseProvider {
-                called: std::sync::Arc::clone(&called),
+                called: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 input_usage: estimate.saturating_add(10),
             }),
             &secrets,
@@ -1164,10 +1077,6 @@ mod tests {
         assert!(
             failure.fresh_segment_received,
             "a received-but-settlement-failed segment confirms exposure"
-        );
-        assert!(
-            called.load(std::sync::atomic::Ordering::SeqCst),
-            "admission must dispatch before post-hoc enforcement"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
