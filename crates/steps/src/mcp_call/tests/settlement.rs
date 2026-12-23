@@ -1489,9 +1489,21 @@ arguments = {{ task = true, blocked = true }}
         ));
         let attempts = if elapsed { 1 } else { 2 };
         for attempt in 1..=attempts {
+            // The recorded polls are the authority: a Notify holds at most one
+            // permit, so a poll that happens while this future is registered
+            // would otherwise be lost and the wait would time out on a pass.
+            let polled = async {
+                loop {
+                    let polls = mock.task_events.lock().unwrap().len();
+                    if polls >= attempt {
+                        return;
+                    }
+                    mock.task_polled.notified().await;
+                }
+            };
             tokio::select! {
                 result = &mut execution => panic!("attempt {attempt} ended before polling: {result:?}"),
-                polled = tokio::time::timeout(Duration::from_secs(3), mock.task_polled.notified()) =>
+                polled = tokio::time::timeout(Duration::from_secs(30), polled) =>
                     polled.expect("tasks/get was not observed"),
             }
             assert_eq!(
