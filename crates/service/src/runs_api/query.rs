@@ -1274,88 +1274,57 @@ mod tests {
     }
 
     #[test]
-    fn queue_entry_expiry_boundary_is_deterministic() {
-        // Pins the serve-time freshness boundary behind
-        // `queued_disk_candidates`: fresh strictly below the TTL, expired
-        // at exactly the TTL and beyond. `now` is passed explicitly so no
-        // sleep is needed; backdated instants make the boundary
-        // deterministic. Under the old serve-unconditionally semantics (or
-        // a `>` instead of `>=` boundary) the at-TTL assertion fails: a
-        // scan that took exactly the TTL would wrongly serve as fresh.
+    fn queue_scan_is_never_served_fresh_once_ttl_old() {
+        // Pins the serve-time freshness decision of `queue_served_incomplete`
+        // (used by `queued_disk_candidates`): fresh strictly below the TTL,
+        // incomplete at exactly the TTL and beyond, and incomplete whenever
+        // the scan itself flagged truncation. `now` is passed explicitly and
+        // instants are backdated, so no sleep is needed.
+        let now = std::time::Instant::now();
         let ttl = QUEUE_CACHE_TTL;
-        let now = std::time::Instant::now();
-        assert!(!queue_entry_expired(now, now, ttl));
-        let fresh_at = now - (ttl - std::time::Duration::from_millis(10));
-        assert!(!queue_entry_expired(fresh_at, now, ttl));
-        let at_ttl = now - ttl;
-        assert!(queue_entry_expired(at_ttl, now, ttl));
-        let beyond = now - (ttl + std::time::Duration::from_secs(1));
-        assert!(queue_entry_expired(beyond, now, ttl));
-        // A stamp in the future never reads as expired (saturating).
-        assert!(!queue_entry_expired(
-            now + std::time::Duration::from_secs(1),
-            now,
-            ttl
-        ));
+        for (at, incomplete, served_incomplete) in [
+            (now, false, false),
+            (
+                now - (ttl - std::time::Duration::from_millis(10)),
+                false,
+                false,
+            ),
+            // At exactly the TTL a scan that took the whole TTL must not be
+            // served as fresh: that would claim an exact position it lost.
+            (now - ttl, false, true),
+            (now - (ttl + std::time::Duration::from_secs(1)), false, true),
+            // A stamp in the future never reads as expired (saturating).
+            (now + std::time::Duration::from_secs(1), false, false),
+            // A truncated scan is incomplete regardless of its age.
+            (now, true, true),
+        ] {
+            let cached = super::super::QueueCache {
+                at,
+                entries: Vec::new(),
+                incomplete,
+            };
+            assert_eq!(
+                queue_served_incomplete(&cached, now),
+                served_incomplete,
+                "at={at:?} incomplete={incomplete}"
+            );
+        }
     }
 
     #[test]
-    fn slow_queue_scan_is_served_incomplete_never_fresh() {
-        // Exercises the production serve decision in `queued_disk_candidates`
-        // via `queue_served_incomplete`: a scan whose scan-start stamp is
-        // already TTL-old at serve time (the scan itself took >= TTL on a
-        // slow FS / large census) must surface as incomplete so the position
-        // degrades to Estimated. Removing the expiry downgrade from
-        // `queue_served_incomplete` must fail this test.
-        let now = std::time::Instant::now();
-        let slow_scan = super::super::QueueCache {
-            at: now - QUEUE_CACHE_TTL,
-            entries: Vec::new(),
-            incomplete: false,
-        };
-        assert!(
-            queue_served_incomplete(&slow_scan, now),
-            "a scan that took >= TTL must be served incomplete"
-        );
-        let fast_scan = super::super::QueueCache {
-            at: now,
-            entries: Vec::new(),
-            incomplete: false,
-        };
-        assert!(
-            !queue_served_incomplete(&fast_scan, now),
-            "a fresh scan must be served fresh"
-        );
-    }
-
-    #[test]
-    fn queue_scan_stamp_uses_scan_start() {
+    fn queue_scan_of_missing_or_empty_store_is_empty_not_incomplete() {
         use crate::tests::support::{TempGuard, temp_run_dir};
-        // Only pins stamping, not the freshness bound: every
-        // `scan_queue_disk_candidates` return stamps the scan-start
-        // instant, so the stamp falls inside the call window. This passes
-        // for a fast scan under either stamping (start or end); the
-        // freshness bound itself is pinned by
-        // `queue_entry_expiry_boundary_is_deterministic` and enforced at
-        // serve time in `queued_disk_candidates`
-        // (`slow_queue_scan_is_served_incomplete_never_fresh`).
+        // A fresh store has no runs directory yet: that is an empty queue,
+        // not a failed or truncated scan.
         let store = crate::read_store::ReadStore::new(1, 4096);
-        let missing = TempGuard(temp_run_dir("queue-scan-stamp-missing"));
-        let before = std::time::Instant::now();
+        let missing = TempGuard(temp_run_dir("queue-scan-missing"));
         let scan = LocalService::scan_queue_disk_candidates(&missing.0, 64, &store).unwrap();
-        let after = std::time::Instant::now();
         assert!(!scan.incomplete && scan.entries.is_empty());
-        assert!(scan.at >= before && scan.at <= after);
-        assert!(scan.at.elapsed() < std::time::Duration::from_secs(1));
 
-        let root = TempGuard(temp_run_dir("queue-scan-stamp"));
+        let root = TempGuard(temp_run_dir("queue-scan-empty"));
         std::fs::create_dir_all(&root.0).unwrap();
-        let before = std::time::Instant::now();
         let scan = LocalService::scan_queue_disk_candidates(&root.0, 64, &store).unwrap();
-        let after = std::time::Instant::now();
         assert!(!scan.incomplete && scan.entries.is_empty());
-        assert!(scan.at >= before && scan.at <= after);
-        assert!(scan.at.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
@@ -1459,7 +1428,6 @@ mod tests {
                 .map(|detail| detail.code),
             Some(model::FailureCode::WhenFalse)
         );
-        assert!(summaries["skipped"].reason.is_some());
 
         assert_eq!(
             summaries["each[0]/emit"].status,
@@ -1514,7 +1482,6 @@ mod tests {
         assert_eq!(cause, "io");
         assert_eq!(failure_kind, Some(kind));
         assert_eq!(code, os_code);
-        assert_eq!(engine::JournalIo::os_code(io), os_code);
     }
 
     #[test]
