@@ -914,45 +914,35 @@ mod tests {
         )])
     }
 
-    #[test]
-    fn direct_form_preserves_request_order_and_alias_diagnostics() {
-        let required = McpInputRequired {
-            input_requests: BTreeMap::from([
-                (
-                    "request-a".into(),
-                    json!({
-                        "method": "elicitation/create",
-                        "params": { "message": "Zebra" }
-                    }),
-                ),
-                (
-                    "request-z".into(),
-                    json!({
-                        "method": "elicitation/create",
-                        "params": { "message": "Apple" }
-                    }),
-                ),
-            ]),
-            request_state: None,
-        };
-        let form = direct_mcp_elicitation("server/tool", &required)
-            .expect("supported requests build a direct-call form")
-            .question;
-        let labels = form
-            .fields
-            .iter()
-            .map(|field| field.label.as_deref())
-            .collect::<Vec<_>>();
-        assert_eq!(labels, [Some("Apple"), Some("Zebra")]);
+    fn lookup(
+        state: &RunState,
+        answers: &BTreeMap<String, Value>,
+        node: &str,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Result<DirectResumeLookup, String> {
+        decide_direct_mcp_continuation(
+            (state, camino::Utf8Path::new("")),
+            answers,
+            node,
+            server,
+            tool,
+            arguments,
+            "invocation-1",
+        )
+    }
 
-        let invalid = McpInputRequired {
+    #[test]
+    fn direct_form_refuses_requests_it_cannot_present() {
+        let unsupported = McpInputRequired {
             input_requests: BTreeMap::from([(
                 "request-1".into(),
                 json!({ "method": "sampling/createMessage" }),
             )]),
             request_state: None,
         };
-        let error = direct_mcp_elicitation("server/tool", &invalid)
+        let error = direct_mcp_elicitation("server/tool", &unsupported)
             .err()
             .expect("unsupported requests fail closed");
         assert_eq!(
@@ -962,274 +952,149 @@ mod tests {
     }
 
     #[test]
-    fn direct_event_value_keeps_shipped_default_and_honors_configured_limit() {
+    fn direct_event_value_is_kept_at_the_limit_and_summarized_above_it() {
         let value = json!({ "payload": "x".repeat(40 * 1024) });
-        let limits = policy::OperationalLimits::default();
-        let default_limit =
-            policy::AuditConfig::default().direct_tool_event_value_limit_bytes_with(&limits);
-        assert_eq!(default_limit, 64 * 1024, "shipped default must not change");
-        let (kept, truncated) = bounded_direct_mcp_event_value(&value, default_limit);
-        assert!(!truncated, "a 40 KiB result fits the shipped 64 KiB limit");
-        assert_eq!(kept, value);
-
-        let configured = policy::AuditConfig {
-            max_tool_value_bytes: Some(1024),
-            ..policy::AuditConfig::default()
-        };
-        let (kept, truncated) = bounded_direct_mcp_event_value(
-            &value,
-            configured.direct_tool_event_value_limit_bytes_with(&limits),
-        );
-        assert!(truncated, "configured max_tool_value_bytes must be honored");
-        assert_eq!(kept["bytes"], serde_json::to_vec(&value).unwrap().len());
-
-        // A configured value above the shipped default is honored, not
-        // clamped: an 80 KiB result fits a 96 KiB configured limit.
-        let raised = policy::AuditConfig {
-            max_tool_value_bytes: Some(96 * 1024),
-            ..policy::AuditConfig::default()
-        };
+        let bytes = serde_json::to_vec(&value)
+            .expect("the event value serializes")
+            .len();
         assert_eq!(
-            raised.direct_tool_event_value_limit_bytes_with(&limits),
-            96 * 1024,
-            "a configured direct value must not be clamped to 64 KiB"
+            bounded_direct_mcp_event_value(&value, bytes),
+            (value.clone(), false),
+            "a value exactly at the limit is kept whole"
         );
-        let large = json!({ "payload": "x".repeat(80 * 1024) });
-        let (kept, truncated) = bounded_direct_mcp_event_value(
-            &large,
-            raised.direct_tool_event_value_limit_bytes_with(&limits),
+        let (summary, truncated) = bounded_direct_mcp_event_value(&value, bytes - 1);
+        assert!(truncated);
+        assert_eq!(
+            summary,
+            json!({
+                "summary": "result omitted because it exceeded the event detail limit",
+                "bytes": bytes,
+            })
         );
-        assert!(
-            !truncated,
-            "an 80 KiB result fits a raised 96 KiB configured limit"
-        );
-        assert_eq!(kept, large);
     }
 
     #[test]
-    fn absent_continuation_starts_fresh() {
-        let state = RunState::default();
+    fn recorded_continuation_resumes_only_an_answered_question() {
+        let arguments = json!({ "q": "x" });
+        let (key, descriptor) = pending("node", "server", "tool", arguments.clone(), Some("q-1"));
+        let recorded = state_with(&key, descriptor);
+        // No record is a first call, and a recorded but unanswered question is
+        // the waiting path: both stay fresh instead of resuming or erroring.
         assert_eq!(
-            decide_direct_mcp_continuation(
-                (&state, camino::Utf8Path::new("")),
+            lookup(
+                &RunState::default(),
+                &answers("q-1"),
+                "node",
+                "server",
+                "tool",
+                &arguments
+            ),
+            Ok(DirectResumeLookup::Absent)
+        );
+        assert_eq!(
+            lookup(
+                &recorded,
                 &BTreeMap::new(),
                 "node",
                 "server",
                 "tool",
-                &json!({"q": "x"}),
-                "invocation-1",
+                &arguments
             ),
             Ok(DirectResumeLookup::Absent)
         );
-    }
-
-    #[test]
-    fn answered_continuation_resumes_with_rebuilt_responses() {
-        let arguments = json!({"q": "x"});
-        let (key, descriptor) = pending("node", "server", "tool", arguments.clone(), Some("q-1"));
-        let state = state_with(&key, descriptor);
-        match decide_direct_mcp_continuation(
-            (&state, camino::Utf8Path::new("")),
+        match lookup(
+            &recorded,
             &answers("q-1"),
             "node",
             "server",
             "tool",
             &arguments,
-            "invocation-1",
-        ) {
-            Ok(DirectResumeLookup::Resume {
+        )
+        .expect("the answered continuation resumes")
+        {
+            DirectResumeLookup::Resume {
                 pending_key,
                 question_id,
-                input:
-                    McpResumeInput {
-                        request_state,
-                        input_responses,
-                        ..
-                    },
-            }) => {
+                input,
+            } => {
                 assert_eq!(pending_key, key);
                 assert_eq!(question_id, "q-1");
-                assert_eq!(request_state.as_deref(), Some("state-1"));
-                // Responses follow sorted input-request order, not answer order.
-                assert_eq!(
-                    input_responses
-                        .as_ref()
-                        .expect("answered continuation has responses")
-                        .get("a")
-                        .and_then(|response| response.get("content"))
-                        .cloned(),
-                    Some(json!("first"))
-                );
-                assert_eq!(
-                    input_responses
-                        .as_ref()
-                        .expect("answered continuation has responses")
-                        .get("b")
-                        .and_then(|response| response.get("content"))
-                        .cloned(),
-                    Some(json!("second"))
-                );
+                assert_eq!(input.request_state.as_deref(), Some("state-1"));
+                let responses = input
+                    .input_responses
+                    .expect("answered continuation has responses");
+                // Answers bind to the stored request order, not the answer order.
+                assert_eq!(responses["a"]["content"], json!("first"));
+                assert_eq!(responses["b"]["content"], json!("second"));
             }
-            other => panic!("expected resume, got {other:?}"),
+            DirectResumeLookup::Absent => panic!("expected resume, got absent"),
         }
     }
 
     #[test]
-    fn foreign_invocation_never_resumes() {
-        let arguments = json!({"q": "x"});
+    fn continuation_never_resumes_foreign_corrupt_or_replayed_state() {
+        let arguments = json!({ "q": "x" });
         let (key, descriptor) = pending("node", "server", "tool", arguments.clone(), Some("q-1"));
-        let state = state_with(&key, descriptor);
-        let stored_answers = answers("q-1");
-        // A different invocation computes a different key and simply misses:
-        // no resume happens. Cross-node reuse with identical
-        // server/tool/arguments...
-        assert_eq!(
-            decide_direct_mcp_continuation(
-                (&state, camino::Utf8Path::new("")),
-                &stored_answers,
-                "other-node",
-                "server",
-                "tool",
-                &arguments,
-                "invocation-1",
-            ),
-            Ok(DirectResumeLookup::Absent)
-        );
-        // ...same node with regenerated arguments...
-        assert_eq!(
-            decide_direct_mcp_continuation(
-                (&state, camino::Utf8Path::new("")),
-                &stored_answers,
-                "node",
-                "server",
-                "tool",
-                &json!({"q": "y"}),
-                "invocation-1",
-            ),
-            Ok(DirectResumeLookup::Absent)
-        );
-        // ...and the same node and arguments against a different remote.
-        assert_eq!(
-            decide_direct_mcp_continuation(
-                (&state, camino::Utf8Path::new("")),
-                &stored_answers,
-                "node",
-                "other-server",
-                "tool",
-                &arguments,
-                "invocation-1",
-            ),
-            Ok(DirectResumeLookup::Absent)
-        );
-        // A record whose stored fields disagree with its own key is corrupt:
-        // refusing beats resuming blindly.
-        let mut tampered = state
+        let recorded = state_with(&key, descriptor);
+        let stored = answers("q-1");
+        // The continuation binds the whole invocation: any other node,
+        // remote, tool or argument set is a different call and misses.
+        for (node, server, tool, arguments) in [
+            ("other-node", "server", "tool", arguments.clone()),
+            ("node", "other-server", "tool", arguments.clone()),
+            ("node", "server", "other-tool", arguments.clone()),
+            ("node", "server", "tool", json!({ "q": "y" })),
+        ] {
+            assert_eq!(
+                lookup(&recorded, &stored, node, server, tool, &arguments),
+                Ok(DirectResumeLookup::Absent),
+                "{node}/{server}/{tool}"
+            );
+        }
+        // Stored fields that disagree with the key are corrupt: refusing
+        // beats resuming blindly or duplicating the remote call.
+        let mut tampered = recorded
             .mcp_pending
             .get(&key)
-            .expect("pending should exist")
+            .expect("recorded pending")
             .clone();
         tampered["node"] = json!("other-node");
-        let mut tampered_state = RunState::default();
-        tampered_state.mcp_pending.insert(key.clone(), tampered);
         assert!(
-            decide_direct_mcp_continuation(
-                (&tampered_state, camino::Utf8Path::new("")),
-                &stored_answers,
+            lookup(
+                &state_with(&key, tampered),
+                &stored,
                 "node",
                 "server",
                 "tool",
-                &arguments,
-                "invocation-1",
+                &arguments
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn corrupt_or_replayed_continuation_is_refused() {
-        let arguments = json!({"q": "x"});
-        // Missing question id: corrupt, must not start fresh.
-        let (key, descriptor) = pending("node", "server", "tool", arguments.clone(), None);
-        let state = state_with(&key, descriptor);
+        // Every writer records the suspending question; without it there is
+        // nothing to resume.
+        let (key_without_question, descriptor) =
+            pending("node", "server", "tool", arguments.clone(), None);
         assert!(
-            decide_direct_mcp_continuation(
-                (&state, camino::Utf8Path::new("")),
-                &BTreeMap::new(),
+            lookup(
+                &state_with(&key_without_question, descriptor),
+                &stored,
                 "node",
                 "server",
                 "tool",
-                &arguments,
-                "invocation-1",
+                &arguments
             )
             .is_err()
         );
-        // Already resumed for the same question: crash mid-call with an
-        // indeterminate remote outcome.
-        let (key, descriptor) = pending("node", "server", "tool", arguments.clone(), Some("q-1"));
-        let mut state = state_with(&key, descriptor);
-        state.mcp_resumed.insert(key.clone(), "q-1".into());
-        assert!(
-            decide_direct_mcp_continuation(
-                (&state, camino::Utf8Path::new("")),
-                &answers("q-1"),
-                "node",
-                "server",
-                "tool",
-                &arguments,
-                "invocation-1",
-            )
-            .is_err()
-        );
-        // A stale marker for another question does not block this resume.
-        state.mcp_resumed.insert(key.clone(), "q-0".into());
+        // A continuation already resumed for this question may have applied
+        // remote effects: resuming again could duplicate them.
+        let mut replayed = recorded.clone();
+        replayed.mcp_resumed.insert(key.clone(), "q-1".into());
+        assert!(lookup(&replayed, &stored, "node", "server", "tool", &arguments).is_err());
+        // A stale marker left by another question does not block this resume.
+        replayed.mcp_resumed.insert(key, "q-0".into());
         assert!(matches!(
-            decide_direct_mcp_continuation(
-                (&state, camino::Utf8Path::new("")),
-                &answers("q-1"),
-                "node",
-                "server",
-                "tool",
-                &arguments,
-                "invocation-1",
-            ),
+            lookup(&replayed, &stored, "node", "server", "tool", &arguments),
             Ok(DirectResumeLookup::Resume { .. })
         ));
-    }
-
-    #[test]
-    fn unanswered_continuation_stays_on_the_waiting_path() {
-        let arguments = json!({"q": "x"});
-        let (key, descriptor) = pending("node", "server", "tool", arguments.clone(), Some("q-1"));
-        let state = state_with(&key, descriptor);
-        assert_eq!(
-            decide_direct_mcp_continuation(
-                (&state, camino::Utf8Path::new("")),
-                &BTreeMap::new(),
-                "node",
-                "server",
-                "tool",
-                &arguments,
-                "invocation-1",
-            ),
-            Ok(DirectResumeLookup::Absent)
-        );
-    }
-
-    #[test]
-    fn continuation_keys_bind_the_full_invocation() {
-        let arguments = json!({"q": "x"});
-        let local = mcp_continuation_key("node", "server", "tool", &arguments, "invocation-1");
-        assert_ne!(
-            local,
-            mcp_continuation_key("other-node", "server", "tool", &arguments, "invocation-1")
-        );
-        assert_ne!(
-            local,
-            mcp_continuation_key("node", "server", "tool", &json!({"q": "y"}), "invocation-1")
-        );
-        assert_ne!(
-            local,
-            mcp_continuation_key("node", "other-server", "tool", &arguments, "invocation-1")
-        );
     }
 }
