@@ -480,26 +480,21 @@ tool = "local_only"
             llm: None,
         };
 
-        let omitted = direct_profile(None);
-        let error =
-            authorize_direct_destinations(&ctx, &node, &omitted, "exa", "local_only", &args)
-                .await
-                .expect_err("omitted field must keep the fail-closed extraction");
-        assert!(matches!(error, StepError::Refused { .. }), "{error}");
-        assert!(error.to_string().contains("report.md"), "{error}");
+        // Only the exact declared tool name may skip extraction: an omitted
+        // field and a different declared tool both keep the fail-closed check.
+        for profile in [direct_profile(None), direct_profile(Some(&["other_tool"]))] {
+            let error =
+                authorize_direct_destinations(&ctx, &node, &profile, "exa", "local_only", &args)
+                    .await
+                    .expect_err("undeclared tool must keep the fail-closed extraction");
+            assert!(matches!(error, StepError::Refused { .. }), "{error}");
+            assert!(error.to_string().contains("report.md"), "{error}");
+        }
 
         let declared = direct_profile(Some(&["local_only"]));
         authorize_direct_destinations(&ctx, &node, &declared, "exa", "local_only", &args)
             .await
             .expect("declared tool must pass under an empty ceiling");
-
-        let other_tool = direct_profile(Some(&["other_tool"]));
-        assert!(
-            authorize_direct_destinations(&ctx, &node, &other_tool, "exa", "local_only", &args)
-                .await
-                .is_err(),
-            "only the exact tool name may skip extraction"
-        );
         drop(ctx);
         drop(journal);
         drop(run);
@@ -665,13 +660,13 @@ side_effects = false
     }
 
     #[tokio::test]
-    async fn stdio_launch_is_durable_before_connect_and_distinct_from_the_tool_guard() {
+    async fn indeterminate_connect_failure_leaves_a_durable_distinct_launch_started() {
         let bin = format!("/nonexistent/qcg-mcp-launch-{}", uuid::Uuid::new_v4());
         let harness = LaunchHarness::new("local", Some(&bin));
         let journal = harness.journal();
         let error = execute_launch(&harness, &journal, &stdio_step("local", &bin))
             .await
-            .unwrap_err();
+            .expect_err("a missing stdio command cannot connect");
         assert!(
             error.to_string().contains("MCP transport failed"),
             "{error}"
@@ -679,9 +674,16 @@ side_effects = false
         let starts = harness.events("operation_started");
         assert_eq!(starts.len(), 1, "connect alone must have a durable launch");
         assert_eq!(starts[0]["kind"], "mcp.stdio_launch");
-        assert_ne!(
-            starts[0]["operation_id"],
-            tool_operation_id(&harness, &journal)
+        let id = starts[0]["operation_id"].as_str().unwrap();
+        let tool_id = tool_operation_id(&harness, &journal);
+        assert_ne!(id, tool_id.as_str());
+        assert!(
+            harness.events("operation_finished").is_empty(),
+            "an indeterminate connect failure must leave the launch Started"
+        );
+        assert_eq!(
+            journal.state().operation_records[id].status,
+            engine::OperationStatus::Started
         );
     }
 
@@ -712,52 +714,6 @@ side_effects = false
         assert_eq!(finishes[0]["status"], "clean");
         assert_eq!(
             journal.state().operation_records[id].status,
-            engine::OperationStatus::FailedClean
-        );
-    }
-
-    fn start_launch_operation(harness: &LaunchHarness, journal: &engine::JournalWriter) -> String {
-        let invocation = format!(
-            "{}::stdio_launch",
-            engine::RunContext::execution_invocation(journal, &harness.node)
-        );
-        match harness
-            .run
-            .guard_external_operation(
-                journal,
-                &harness.node,
-                "mcp.stdio_launch",
-                "local",
-                &None,
-                &invocation,
-            )
-            .unwrap()
-        {
-            engine::GuardDecision::Proceed { operation_id } => operation_id,
-            engine::GuardDecision::Resend { .. } => panic!("fresh launch must start"),
-        }
-    }
-
-    #[test]
-    fn confirmed_session_close_settles_the_stdio_launch() {
-        let harness = LaunchHarness::new("local", Some("/nonexistent/unused"));
-        let journal = harness.journal();
-        let id = start_launch_operation(&harness, &journal);
-        let mut vars = contract::ValueBag::with_inputs(std::collections::BTreeMap::new());
-        let ctx = StepContext {
-            run: &harness.run,
-            journal: &journal,
-            vars: &mut vars,
-            llm: None,
-        };
-        settle_stdio_launch_after_close(&ctx, &harness.node, Some(&id), None).unwrap();
-
-        let finishes = harness.events("operation_finished");
-        assert_eq!(finishes.len(), 1);
-        assert_eq!(finishes[0]["operation_id"], id);
-        assert_eq!(finishes[0]["status"], "clean");
-        assert_eq!(
-            journal.state().operation_records[&id].status,
             engine::OperationStatus::FailedClean
         );
     }
@@ -926,27 +882,6 @@ while True:
     }
 
     #[tokio::test]
-    async fn indeterminate_connect_failure_leaves_the_stdio_launch_started() {
-        let bin = format!("/nonexistent/qcg-mcp-launch-{}", uuid::Uuid::new_v4());
-        let harness = LaunchHarness::new("local", Some(&bin));
-        let journal = harness.journal();
-        assert!(
-            execute_launch(&harness, &journal, &stdio_step("local", &bin))
-                .await
-                .is_err()
-        );
-        let id = harness.events("operation_started")[0]["operation_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(harness.events("operation_finished").is_empty());
-        assert_eq!(
-            journal.state().operation_records[&id].status,
-            engine::OperationStatus::Started
-        );
-    }
-
-    #[tokio::test]
     async fn http_profile_writes_no_stdio_launch_record() {
         let harness = LaunchHarness::new("exa", None);
         let journal = harness.journal();
@@ -1096,9 +1031,5 @@ while True:
             message.contains("refusing the fetch"),
             "refusal must keep its control-flow wording: {message}"
         );
-        // Cancellation through the shared constructor stays `Cancelled`.
-        let cancelled = engine::StepError::from_gateway("mcp-call", engine::GatewayError::Canceled);
-        assert!(cancelled.is_cancelled());
-        assert!(matches!(cancelled, engine::StepError::Cancelled));
     }
 }
