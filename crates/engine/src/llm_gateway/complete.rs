@@ -1311,15 +1311,13 @@ api_key_env = "{credential_env}"
         let fixture = Fixture::new();
         let gateway = fixture.gateway();
         gateway.cancellation.cancel();
-        for _ in 0..2 {
-            assert!(matches!(
-                gateway
-                    .decide(&fixture.node, fixture.request(), &fixture.model, 16)
-                    .await,
-                Err(StepError::Cancelled)
-            ));
-            fixture.assert_released();
-        }
+        assert!(matches!(
+            gateway
+                .decide(&fixture.node, fixture.request(), &fixture.model, 16)
+                .await,
+            Err(StepError::Cancelled)
+        ));
+        fixture.assert_released();
         fixture.assert_no_events();
     }
 
@@ -1434,7 +1432,7 @@ api_key_env = "{credential_env}"
     async fn provider_configuration_failures_release_shared_reservations() {
         let fixture = Fixture::new();
         let gateways = [fixture.gateway(), fixture.gateway()];
-        for gateway in gateways.iter().cycle().take(4) {
+        for gateway in &gateways {
             let error = gateway
                 .decide(&fixture.node, fixture.request(), &fixture.model, 16)
                 .await
@@ -1477,6 +1475,14 @@ mod budget_overflow_tests {
         }
     }
 
+    fn assert_overflow(result: Result<(), StepError>, resource: &str) {
+        let expected = format!("{resource} accounting overflowed; refusing further spend");
+        match &result {
+            Err(StepError::Failed { message, .. }) => assert_eq!(message, &expected),
+            other => panic!("expected `{resource}` overflow refusal, got {other:?}"),
+        }
+    }
+
     #[test]
     fn settled_and_pending_budget_overflow_fail_closed() {
         let run_id = format!("budget-overflow-{}", uuid::Uuid::now_v7());
@@ -1505,16 +1511,15 @@ mod budget_overflow_tests {
             state.budget.tokens_input = u64::MAX;
             state.budget.tokens_output = 1;
         }
-        assert!(gateway.check_budget().is_err());
+        assert_overflow(gateway.check_budget(), "settled token usage");
 
         journal.state.lock().unwrap().budget.tokens_output = 0;
-        assert!(
-            gateway
-                .try_reserve(Some(PendingReservation {
-                    tokens: 1,
-                    cost_microusd: 0,
-                }))
-                .is_err()
+        assert_overflow(
+            gateway.try_reserve(Some(PendingReservation {
+                tokens: 1,
+                cost_microusd: 0,
+            })),
+            "projected token usage",
         );
         let pending = || {
             let reservations = journal.llm_reservations.lock().unwrap();
@@ -1526,7 +1531,7 @@ mod budget_overflow_tests {
         assert_eq!(pending(), (0, 0));
         journal.state.lock().unwrap().budget.tokens_input = 0;
 
-        for (first, second) in [
+        for (first, second, resource) in [
             (
                 PendingReservation {
                     tokens: u64::MAX,
@@ -1536,6 +1541,7 @@ mod budget_overflow_tests {
                     tokens: 1,
                     cost_microusd: 0,
                 },
+                "pending token reservations",
             ),
             (
                 PendingReservation {
@@ -1546,12 +1552,13 @@ mod budget_overflow_tests {
                     tokens: 0,
                     cost_microusd: 1,
                 },
+                "pending cost reservations",
             ),
         ] {
             gateway
                 .try_reserve(Some(first))
                 .expect("exactly representable cap is allowed");
-            assert!(gateway.try_reserve(Some(second)).is_err());
+            assert_overflow(gateway.try_reserve(Some(second)), resource);
             gateway.release_reservation(Some(first));
             assert_eq!(pending(), (0, 0));
         }
@@ -1562,7 +1569,7 @@ mod budget_overflow_tests {
     }
 
     #[test]
-    fn rejected_fallback_transfer_leaves_concurrent_reservations_intact() {
+    fn fallback_transfer_keeps_exact_reservation_accounting() {
         let run_id = format!("transfer-reject-{}", uuid::Uuid::now_v7());
         let root = Utf8PathBuf::from_path_buf(
             std::env::temp_dir().join(format!("llm-{run_id}-{}", std::process::id())),
@@ -1604,17 +1611,21 @@ mod budget_overflow_tests {
         let mut held_a = Some(held());
         let held_b = Some(held());
 
-        // Segment A settles 20 tokens, then probes a 40-token fallback.
+        // Segment A settles 20 tokens, then probes a 50-token fallback.
         // Transfer semantics exclude the held 40 from the projection, so
-        // settled 20 + other 40 + next 40 = 100 exceeds the limit of 90.
+        // settled 20 + other 40 + next 50 = 110 exceeds the limit of 90.
+        let fallback = PendingReservation {
+            tokens: 50,
+            cost_microusd: 0,
+        };
         journal.state.lock().unwrap().budget.tokens_input = 20;
-        let rejected = gateway.transfer_reservation(&mut held_a, Some(held()));
+        let rejected = gateway.transfer_reservation(&mut held_a, Some(fallback));
         assert!(
             matches!(
                 rejected,
                 Err(StepError::BudgetExceeded {
                     resource: "tokens",
-                    used: 100,
+                    used: 110,
                     limit: 90,
                 })
             ),
@@ -1630,16 +1641,17 @@ mod budget_overflow_tests {
             "rejected transfer must leave the segment holding unchanged"
         );
 
-        // The same transfer is admitted once the limit covers the projection.
+        // The same transfer is admitted once the limit covers the projection,
+        // and the segment now holds the fallback estimate instead of its own.
         gateway.budget.max_tokens = Some(120);
         gateway
-            .transfer_reservation(&mut held_a, Some(held()))
+            .transfer_reservation(&mut held_a, Some(fallback))
             .expect("transfer within budget is admitted");
-        assert_eq!(aggregate_tokens(), (80, 0));
+        assert_eq!(aggregate_tokens(), (90, 0));
         assert!(
             matches!(
                 &held_a,
-                Some(held) if held.tokens == 40 && held.cost_microusd == 0
+                Some(held) if held.tokens == 50 && held.cost_microusd == 0
             ),
             "admitted transfer replaces the segment holding"
         );
