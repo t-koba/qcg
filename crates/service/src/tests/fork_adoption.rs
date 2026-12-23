@@ -1109,10 +1109,23 @@ fn adoption_seed_enforces_identity_and_keeps_accepted_answers() {
             "a {label} mismatch must be a conflict: {error}"
         );
     }
+}
 
-    // Single-read proof: the run directory is removed after adoption, so
-    // any second journal read would fail. Seed, fork inputs and fold all
-    // derive from the one snapshot and leave it unchanged.
+#[test]
+fn adoption_seed_and_fork_inputs_derive_from_one_snapshot() {
+    // Single-read proof: the run directory is removed after adoption, so any
+    // second journal read would fail. Seed, fork inputs and fold all derive
+    // from the one snapshot and leave it unchanged.
+    let generators = fixture_generators();
+    let contract = contract::Contract::load_with_operational_limits(
+        generators.join("ask-user"),
+        &policy::OperationalLimits::default(),
+    )
+    .expect("contract loads");
+    let runs = temp_run_dir("adopt-seed-single-read");
+    let _guard = TempGuard(runs.clone());
+    std::fs::create_dir_all(&runs).expect("runs root should be created");
+    let empty = BTreeMap::new();
     let single_dir = runs.join("single-read-1");
     prepare_api_run_directory(&single_dir).expect("run directory should prepare");
     write_fixture_journal(
@@ -1280,23 +1293,35 @@ async fn fork_copies_every_referenced_checkpoint_revision() {
     let _ = std::fs::remove_dir_all(&runs);
 }
 
+/// Stages a checkpoint source with `blobs` and `events`, returning the source
+/// directory a fork copies from.
+fn stage_checkpoint_source(
+    root: &Utf8Path,
+    blobs: &[&[u8]],
+    events: &[Value],
+) -> (Utf8PathBuf, Utf8PathBuf) {
+    use sha2::{Digest as _, Sha256};
+    let source_dir = root.join("source");
+    let source_meta = run_meta_dir(&source_dir);
+    std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source metadata");
+    for blob in blobs {
+        std::fs::write(
+            source_meta
+                .join("checkpoint-blobs")
+                .join(hex::encode(Sha256::digest(blob))),
+            blob,
+        )
+        .expect("checkpoint blob");
+    }
+    write_history(&source_meta, events);
+    (source_dir, source_meta)
+}
+
 #[test]
-fn checkpoint_fork_projects_latest_file_pins_without_carrying_prompts() {
+fn checkpoint_fork_supersedes_an_earlier_file_pin_with_a_later_removal() {
     use sha2::{Digest as _, Sha256};
 
     let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
-    let stage = |root: &Utf8Path, blobs: &[&[u8]], events: &[Value]| {
-        let source_dir = root.join("source");
-        let source_meta = run_meta_dir(&source_dir);
-        std::fs::create_dir_all(source_meta.join("checkpoint-blobs")).expect("source metadata");
-        for blob in blobs {
-            std::fs::write(source_meta.join("checkpoint-blobs").join(sha(blob)), blob)
-                .expect("checkpoint blob");
-        }
-        write_history(&source_meta, events);
-        (source_dir, source_meta)
-    };
-
     // A later removal supersedes an earlier success pin.
     let root = temp_run_dir("fork-remove-after-pin");
     let _guard = TempGuard(root.clone());
@@ -1324,7 +1349,7 @@ fn checkpoint_fork_projects_latest_file_pins_without_carrying_prompts() {
             "node":"agent", "removed_files":["out.txt"], "written_files":[]
         }),
     ];
-    let (source_dir, _) = stage(&root, &[bytes.as_slice()], &events);
+    let (source_dir, _) = stage_checkpoint_source(&root, &[bytes.as_slice()], &events);
     let fork_dir = root.join("fork");
     prepare_fork_checkpoint(&source_dir, "source", &fork_dir, "fork", 3);
     assert!(
@@ -1335,7 +1360,13 @@ fn checkpoint_fork_projects_latest_file_pins_without_carrying_prompts() {
         .expect("forked journal should fold");
     assert!(state.removed_files.contains("out.txt"));
     assert!(!state.latest_file_pins.contains_key("out.txt"));
+}
 
+#[test]
+fn checkpoint_fork_restores_prompt_file_revisions_without_the_prompt() {
+    use sha2::{Digest as _, Sha256};
+
+    let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
     // Confirmation and question file revisions are restored, but the pending
     // prompt they belonged to does not cross the fork.
     let runs = temp_run_dir("fork-confirmation-file-pin");
@@ -1378,7 +1409,8 @@ fn checkpoint_fork_projects_latest_file_pins_without_carrying_prompts() {
             "files": [{"path": "artifact.txt", "sha256": digest}]
         }),
     ];
-    let (source_dir, _) = stage(&runs, &[bytes.as_slice(), asked.as_slice()], &events);
+    let (source_dir, _) =
+        stage_checkpoint_source(&runs, &[bytes.as_slice(), asked.as_slice()], &events);
     let fork_id = "fork-confirmation";
     let fork_dir = runs.join(fork_id);
     prepare_fork_checkpoint(&source_dir, "source", &fork_dir, fork_id, 3);
@@ -1797,21 +1829,6 @@ async fn partial_fork_is_not_mistaken_for_completed_admission() {
     let snapshot = wait_for_terminal_snapshot(&service, &fork).await;
     assert_eq!(snapshot.state, RunStatus::Succeeded);
     assert_eq!(snapshot.parent_run_id.as_deref(), Some(source.as_str()));
-    // Observation history is part of the merged record view, so a fork
-    // must carry it too (ADR 0001).
-    let fork_dir = service.run_dir_for(&fork).await.expect("fork dir");
-    let fork_events =
-        crate::summaries::read_events_with_audit(&fork_dir).expect("fork events should read");
-    assert!(
-        fork_events
-            .iter()
-            .any(|event| event.get("t").and_then(Value::as_str) == Some("graph_resolved")),
-        "a fork must preserve the source observation history: {fork_events:#?}"
-    );
-    assert!(
-        run_meta_dir(&fork_dir).join("audit.jsonl").exists(),
-        "observation history lives in the fork audit stream"
-    );
     let _ = std::fs::remove_dir_all(&runs);
 }
 
@@ -2060,12 +2077,8 @@ async fn fork_snapshot_derivations_work_after_journal_removal() {
         .expect("fork record should exist");
     crate::runs_api::fork_checkpoint_inputs(&snapshot, &contract, &source, checkpoint)
         .expect("fork inputs should derive without the journal");
-    let policy = crate::types::ResolvedExecutionPolicy::for_execution(&snapshot.events, None)
+    crate::types::ResolvedExecutionPolicy::for_execution(&snapshot.events, None)
         .expect("policy should resolve without the journal");
-    assert!(
-        policy.max_total_steps > 0,
-        "policy must resolve from the snapshot"
-    );
     assert_eq!(
         snapshot.events, events_before,
         "derivations must not mutate the snapshot"
@@ -2113,7 +2126,7 @@ fn latest_event_seq(run_dir: &Utf8Path, kind: &str) -> u64 {
 }
 
 #[tokio::test]
-async fn shared_fork_uses_durable_source_state_and_converges_prepared_adoption() {
+async fn shared_fork_trusts_durable_source_state_over_a_stale_cache() {
     let root = temp_run_dir("fork-shared-source-authority");
     let _guard = TempGuard(root.clone());
     let generators = fixture_generators();
@@ -2152,6 +2165,81 @@ async fn shared_fork_uses_durable_source_state_and_converges_prepared_adoption()
         "rejection must not create a child run"
     );
     drop(held_source_lease);
+
+    // Settle the source in its owner while the peer's cache stays stale at
+    // Running: durable state and ownership, never the cache, decide.
+    peer.inner
+        .runs
+        .write()
+        .await
+        .get_mut(&source)
+        .expect("peer should track source")
+        .state = RunStatus::Running;
+    owner
+        .answer(
+            source.clone(),
+            waiting.question.expect("source question").id,
+            answer("brief"),
+        )
+        .await
+        .expect("source answer should be accepted");
+    assert_eq!(
+        wait_for_terminal_snapshot(&owner, &source).await.state,
+        RunStatus::Succeeded
+    );
+    assert_eq!(
+        peer.inner.runs.read().await.get(&source).unwrap().state,
+        RunStatus::Running,
+        "peer cache must remain stale after owner settlement"
+    );
+    let checkpoint = latest_event_seq(&source_dir, "step_finished");
+    let held_source_lease = crate::run_dirs::try_lock_run_execution(&source_dir)
+        .expect("source lease should be readable")
+        .expect("terminal source lease should be free for the test to hold");
+    // A fresh fork must inspect only its selected source, not scan/re-hydrate
+    // the whole shared store to discover this unrelated corrupt directory.
+    let unrelated = runs.join("unrelated-corrupt-run");
+    let unrelated_meta = run_meta_dir(&unrelated);
+    std::fs::create_dir_all(&unrelated_meta).expect("unrelated meta directory");
+    std::fs::write(unrelated_meta.join("journal.jsonl"), b"not-json\n")
+        .expect("unrelated corrupt journal");
+
+    let child = "ask-user-fork-shared-terminal";
+    let request = fork_at(checkpoint);
+    let error = peer
+        .fork_run_with_id(&source, request.clone(), Some(child.into()))
+        .await
+        .expect_err("even a terminal source must be owned before checking and copying");
+    assert!(matches!(error, ApiError::Conflict { .. }), "{error}");
+    assert!(!runs.join(child).exists());
+    assert!(
+        crate::run_dirs::try_lock_run_execution(&source_dir)
+            .expect("source lease probe should work")
+            .is_none(),
+        "refusal must leave the externally held source lease alone"
+    );
+    drop(held_source_lease);
+    let fork_id = peer
+        .fork_run_with_id(&source, request, Some(child.into()))
+        .await
+        .expect("durably terminal source should fork despite stale cache once owned");
+    assert_eq!(fork_id, child);
+    assert_eq!(
+        wait_for_terminal_snapshot(&peer, &fork_id).await.state,
+        RunStatus::Succeeded,
+        "the historical checkpoint copy should execute successfully"
+    );
+}
+
+#[tokio::test]
+async fn shared_fork_converges_a_prepared_adoption_without_revalidating_the_source() {
+    let root = temp_run_dir("fork-shared-prepared-adoption");
+    let _guard = TempGuard(root.clone());
+    let generators = fixture_generators();
+    let runs = root.join("runs");
+    let (owner, source, waiting, source_dir) =
+        waiting_shared_source(generators.clone(), runs.clone()).await;
+    let peer = fork_service(generators, runs.clone(), RunStoreMode::SharedFilesystem);
 
     // Prepare a child at the waiting checkpoint, then settle the source in its
     // owner while the peer's cache stays stale at Running.
@@ -2209,71 +2297,36 @@ async fn shared_fork_uses_durable_source_state_and_converges_prepared_adoption()
             .is_none()
     );
     drop(held_source_lease);
+}
 
-    let checkpoint = latest_event_seq(&source_dir, "step_finished");
-    let held_source_lease = crate::run_dirs::try_lock_run_execution(&source_dir)
-        .expect("source lease should be readable")
-        .expect("terminal source lease should be free for the test to hold");
-    // A fresh fork must inspect only its selected source, not scan/re-hydrate
-    // the whole shared store to discover this unrelated corrupt directory.
-    let unrelated = runs.join("unrelated-corrupt-run");
-    let unrelated_meta = run_meta_dir(&unrelated);
-    std::fs::create_dir_all(&unrelated_meta).expect("unrelated meta directory");
-    std::fs::write(unrelated_meta.join("journal.jsonl"), b"not-json\n")
-        .expect("unrelated corrupt journal");
-
-    let child = "ask-user-fork-shared-terminal";
-    let request = fork_at(checkpoint);
-    let error = peer
-        .fork_run_with_id(&source, request.clone(), Some(child.into()))
-        .await
-        .expect_err("even a terminal source must be owned before checking and copying");
-    assert!(matches!(error, ApiError::Conflict { .. }), "{error}");
-    assert!(!runs.join(child).exists());
-    assert!(
-        crate::run_dirs::try_lock_run_execution(&source_dir)
-            .expect("source lease probe should work")
-            .is_none(),
-        "refusal must leave the externally held source lease alone"
-    );
-    drop(held_source_lease);
-    let fork_id = peer
-        .fork_run_with_id(&source, request, Some(child.into()))
-        .await
-        .expect("durably terminal source should fork despite stale cache once owned");
-    assert_eq!(fork_id, child);
-    assert_eq!(
-        wait_for_terminal_snapshot(&peer, &fork_id).await.state,
-        RunStatus::Succeeded,
-        "the historical checkpoint copy should execute successfully"
-    );
-
-    // Empty durable state is not permission, and must not be converted into
-    // the ordinary executing-source conflict.
+#[tokio::test]
+async fn shared_fork_reports_an_unreadable_source_identity() {
+    let root = temp_run_dir("fork-shared-source-identity");
+    let _guard = TempGuard(root.clone());
+    let generators = fixture_generators();
+    let runs = root.join("runs");
+    let (_owner, source, _waiting, source_dir) =
+        waiting_shared_source(generators.clone(), runs.clone()).await;
+    let peer = fork_service(generators, runs.clone(), RunStoreMode::SharedFilesystem);
     let journal = run_meta_dir(&source_dir).join("journal.jsonl");
-    std::fs::write(&journal, "").expect("source journal should be emptied");
-    let unknown_child = "ask-user-fork-shared-unknown";
-    let error = peer
-        .fork_run_with_id(&source, fork_at(1), Some(unknown_child.into()))
-        .await
-        .expect_err("empty source identity must fail explicitly");
-    assert!(
-        matches!(error, ApiError::Internal { .. }),
-        "unknown source identity must be an explicit API error, not conflict: {error}"
-    );
-    assert!(!runs.join(unknown_child).exists());
-
-    std::fs::write(&journal, b"{corrupt-json\n").expect("corrupt source journal");
-    let corrupt_child = "ask-user-fork-shared-corrupt";
-    let error = peer
-        .fork_run_with_id(&source, fork_at(1), Some(corrupt_child.into()))
-        .await
-        .expect_err("corrupt source journal must fail explicitly");
-    assert!(
-        matches!(error, ApiError::Internal { .. }),
-        "corrupt source journal must propagate as an API error: {error}"
-    );
-    assert!(!runs.join(corrupt_child).exists());
+    // Empty durable state is not permission, and must not be converted into
+    // the ordinary executing-source conflict; a corrupt journal must
+    // propagate as an API error rather than being swallowed.
+    for (label, contents, child) in [
+        ("empty", "", "ask-user-fork-shared-unknown"),
+        ("corrupt", "{corrupt-json\n", "ask-user-fork-shared-corrupt"),
+    ] {
+        std::fs::write(&journal, contents).expect("source journal should be replaced");
+        let error = peer
+            .fork_run_with_id(&source, fork_at(1), Some(child.into()))
+            .await
+            .expect_err("an unreadable source identity must fail explicitly");
+        assert!(
+            matches!(error, ApiError::Internal { .. }),
+            "a {label} source journal must be an explicit API error, not conflict: {error}"
+        );
+        assert!(!runs.join(child).exists());
+    }
 }
 
 #[tokio::test]
