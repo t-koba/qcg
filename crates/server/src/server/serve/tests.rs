@@ -938,9 +938,11 @@ async fn wedged_shutdown_surfaces_an_error_through_the_deadline_path() {
 }
 
 #[tokio::test]
-async fn policy_env_knobs_are_resolved_strictly() {
-    let Some(_env_guard) =
-        isolated_env("server::serve::tests::policy_env_knobs_are_resolved_strictly").await
+async fn container_timeout_env_maps_each_name_and_refuses_invalid() {
+    let Some(_env_guard) = isolated_env(
+        "server::serve::tests::container_timeout_env_maps_each_name_and_refuses_invalid",
+    )
+    .await
     else {
         return;
     };
@@ -962,6 +964,17 @@ async fn policy_env_knobs_are_resolved_strictly() {
     for name in policy::ContainerTimeouts::ENV_NAMES {
         assert_env_values_refused(&config, name, &["bad", "0", "3601", "18446744073709551616"]);
     }
+}
+
+#[tokio::test]
+async fn rate_limit_budget_env_requires_rps_and_defaults_burst() {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::rate_limit_budget_env_requires_rps_and_defaults_burst")
+            .await
+    else {
+        return;
+    };
+    let config = env_config();
     unset_env("RATE_LIMIT_RPS");
     unset_env("RATE_LIMIT_BURST");
     assert_eq!(
@@ -1051,9 +1064,26 @@ async fn policy_env_knobs_are_resolved_strictly() {
             .rate_limit,
         Some(rate_limit_policy(10, 25))
     );
-    // Identity capacity and overflow default to the bounded fold policy.
+    unset_env("RATE_LIMIT_RPS");
+    unset_env("RATE_LIMIT_BURST");
+}
+
+#[tokio::test]
+async fn rate_limit_identity_env_resolves_capacity_overflow_and_header() {
+    let Some(_env_guard) = isolated_env(
+        "server::serve::tests::rate_limit_identity_env_resolves_capacity_overflow_and_header",
+    )
+    .await
+    else {
+        return;
+    };
+    let config = env_config();
+    unset_env("RATE_LIMIT_BURST");
     unset_env("RATE_LIMIT_MAX_IDENTITIES");
     unset_env("RATE_LIMIT_OVERFLOW");
+    unset_env("RATE_LIMIT_IDENTITY_HEADER");
+    set_env("RATE_LIMIT_RPS", "10");
+    // Identity capacity and overflow default to the bounded fold policy.
     let resolved = resolve_server_policy(&config).expect("defaults should resolve");
     let limited = resolved.rate_limit.expect("rate limit should resolve");
     assert_eq!(
@@ -1106,6 +1136,17 @@ async fn policy_env_knobs_are_resolved_strictly() {
     unset_env("RATE_LIMIT_BURST");
     unset_env("RATE_LIMIT_MAX_IDENTITIES");
     unset_env("RATE_LIMIT_OVERFLOW");
+}
+
+#[tokio::test]
+async fn metrics_env_resolves_generator_limit_and_sorted_pins() {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::metrics_env_resolves_generator_limit_and_sorted_pins")
+            .await
+    else {
+        return;
+    };
+    let config = env_config();
     unset_env("METRICS_GENERATOR_LIMIT");
     unset_env("METRICS_PINNED_GENERATORS");
     let resolved = resolve_server_policy(&config).expect("unset metrics knobs should resolve");
@@ -1161,40 +1202,19 @@ async fn policy_env_knobs_are_resolved_strictly() {
     );
     unset_env("METRICS_GENERATOR_LIMIT");
     unset_env("METRICS_PINNED_GENERATORS");
-    // Defaults resolve to the documented values.
-    for variable in [
-        "READ_CACHE_MAX_BYTES",
-        "LIVE_EVENT_CHANNEL_CAPACITY",
-        "JOURNAL_POLL_INTERVAL_MS",
-        "MAX_DIRECTORY_SCAN_ENTRIES",
-        "SHARED_RESCAN_SECS",
-        "QUEUED_RESUMER_SECS",
-        "SHUTDOWN_DRAIN_SECS",
-        "SHUTDOWN_SETTLE_SECS",
-        "SHUTDOWN_TASK_GRACE_SECS",
-    ] {
-        unset_env(variable);
-    }
+}
+
+#[tokio::test]
+async fn gc_retry_env_resolves_attempts_and_delay() {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::gc_retry_env_resolves_attempts_and_delay").await
+    else {
+        return;
+    };
+    let config = env_config();
     unset_env("GC_RETRY_ATTEMPTS");
     unset_env("GC_RETRY_DELAY_MS");
-    unset_env("OAUTH_PUBLIC_ORIGIN");
     let policy = resolve_server_policy(&config).expect("defaults should resolve");
-    assert_eq!(
-        policy.live_event_channel_capacity,
-        policy::LIVE_EVENT_CHANNEL_CAPACITY
-    );
-    assert_eq!(
-        policy.journal_poll_interval_millis,
-        policy::JOURNAL_POLL_INTERVAL_MILLIS
-    );
-    assert_eq!(
-        policy.shared_store_rescan_secs,
-        policy::DEFAULT_STORE_RESCAN_SECS
-    );
-    assert_eq!(
-        policy.queued_resumer_secs,
-        policy::DEFAULT_QUEUED_RESUMER_SECS
-    );
     assert_eq!(policy.gc_retry_attempts, 3);
     assert_eq!(policy.gc_retry_delay_ms, 200);
     assert_env_values_refused(
@@ -1216,10 +1236,79 @@ async fn policy_env_knobs_are_resolved_strictly() {
         assert_eq!(frozen.gc_retry_attempts, attempts);
         assert_eq!(frozen.gc_retry_delay_ms, delay_ms);
     }
+}
+
+#[tokio::test]
+async fn shutdown_phase_env_enforces_settle_not_below_drain() {
+    let Some(_env_guard) =
+        isolated_env("server::serve::tests::shutdown_phase_env_enforces_settle_not_below_drain")
+            .await
+    else {
+        return;
+    };
+    let config = env_config();
+    for variable in [
+        "SHUTDOWN_DRAIN_SECS",
+        "SHUTDOWN_SETTLE_SECS",
+        "SHUTDOWN_TASK_GRACE_SECS",
+    ] {
+        unset_env(variable);
+    }
+    let policy = resolve_server_policy(&config).expect("defaults should resolve");
     assert_eq!(policy.shutdown_drain.as_secs(), 30);
     assert_eq!(policy.shutdown_settle.as_secs(), 150);
     assert_eq!(policy.shutdown_task_grace.as_secs(), 5);
-    assert_eq!(policy.oauth_public_origin, None);
+    assert_env_values_refused(
+        &config,
+        "SHUTDOWN_TASK_GRACE_SECS",
+        &["-1", "3601", "no", "18446744073709551616"],
+    );
+    for seconds in [0, 1, 3600] {
+        set_env("SHUTDOWN_TASK_GRACE_SECS", seconds.to_string());
+        let frozen = resolve_server_policy(&config).unwrap();
+        unset_env("SHUTDOWN_TASK_GRACE_SECS");
+        assert_eq!(frozen.shutdown_task_grace.as_secs(), seconds);
+    }
+
+    // A settle deadline shorter than the drain refuses boot.
+    set_env("SHUTDOWN_DRAIN_SECS", "60");
+    set_env("SHUTDOWN_SETTLE_SECS", "30");
+    let error = resolve_server_policy(&config).expect_err("settle < drain must refuse");
+    assert!(error.contains("SHUTDOWN_SETTLE_SECS"), "{error}");
+    // A valid explicit pair resolves.
+    set_env("SHUTDOWN_SETTLE_SECS", "120");
+    let policy = resolve_server_policy(&config).expect("valid shutdown phases should resolve");
+    assert_eq!(policy.shutdown_drain.as_secs(), 60);
+    assert_eq!(policy.shutdown_settle.as_secs(), 120);
+
+    // The configured upper bounds may exceed the old fixed 180 s total;
+    // runtime shutdown uses this resolved pair as its single source.
+    set_env("SHUTDOWN_DRAIN_SECS", "3600");
+    set_env("SHUTDOWN_SETTLE_SECS", "3600");
+    let policy = resolve_server_policy(&config).expect("maximum phase values should resolve");
+    assert_eq!(policy.shutdown_drain.as_secs(), 3600);
+    assert_eq!(policy.shutdown_settle.as_secs(), 3600);
+    unset_env("SHUTDOWN_DRAIN_SECS");
+    unset_env("SHUTDOWN_SETTLE_SECS");
+}
+
+#[tokio::test]
+async fn oauth_public_origin_env_refuses_non_unicode_without_echoing() {
+    let Some(_env_guard) = isolated_env(
+        "server::serve::tests::oauth_public_origin_env_refuses_non_unicode_without_echoing",
+    )
+    .await
+    else {
+        return;
+    };
+    let config = env_config();
+    unset_env("OAUTH_PUBLIC_ORIGIN");
+    assert_eq!(
+        resolve_server_policy(&config)
+            .expect("unset origin should resolve")
+            .oauth_public_origin,
+        None
+    );
     set_env("OAUTH_PUBLIC_ORIGIN", "https://qcg.example.com:8443/");
     assert_eq!(
         resolve_server_policy(&config)
@@ -1262,55 +1351,59 @@ async fn policy_env_knobs_are_resolved_strictly() {
             None
         );
     }
-    assert_env_values_refused(
-        &config,
-        "SHUTDOWN_TASK_GRACE_SECS",
-        &["-1", "3601", "no", "18446744073709551616"],
-    );
-    for seconds in [0, 1, 3600] {
-        set_env("SHUTDOWN_TASK_GRACE_SECS", seconds.to_string());
-        let frozen = resolve_server_policy(&config).unwrap();
-        unset_env("SHUTDOWN_TASK_GRACE_SECS");
-        assert_eq!(frozen.shutdown_task_grace.as_secs(), seconds);
-    }
+}
 
-    unset_env("READ_CACHE_MAX_BYTES");
+#[tokio::test]
+async fn runtime_tuning_env_resolves_defaults_and_refuses_out_of_range() {
+    let Some(_env_guard) = isolated_env(
+        "server::serve::tests::runtime_tuning_env_resolves_defaults_and_refuses_out_of_range",
+    )
+    .await
+    else {
+        return;
+    };
+    let config = env_config();
+    for variable in [
+        "READ_CACHE_MAX_BYTES",
+        "LIVE_EVENT_CHANNEL_CAPACITY",
+        "JOURNAL_POLL_INTERVAL_MS",
+        "MAX_DIRECTORY_SCAN_ENTRIES",
+        "SHARED_RESCAN_SECS",
+        "QUEUED_RESUMER_SECS",
+    ] {
+        unset_env(variable);
+    }
+    let policy = resolve_server_policy(&config).expect("defaults should resolve");
     assert_eq!(
-        resolve_server_policy(&config).unwrap().read_cache_max_bytes,
+        policy.live_event_channel_capacity,
+        policy::LIVE_EVENT_CHANNEL_CAPACITY
+    );
+    assert_eq!(
+        policy.journal_poll_interval_millis,
+        policy::JOURNAL_POLL_INTERVAL_MILLIS
+    );
+    assert_eq!(
+        policy.shared_store_rescan_secs,
+        policy::DEFAULT_STORE_RESCAN_SECS
+    );
+    assert_eq!(
+        policy.queued_resumer_secs,
+        policy::DEFAULT_QUEUED_RESUMER_SECS
+    );
+    assert_eq!(
+        policy.read_cache_max_bytes,
         policy::DEFAULT_READ_CACHE_BYTES
     );
+    // Out-of-range values refuse boot with the variable named.
     assert_env_values_refused(&config, "READ_CACHE_MAX_BYTES", &["0"]);
+    assert_env_values_refused(&config, "LIVE_EVENT_CHANNEL_CAPACITY", &["1"]);
+    assert_env_values_refused(&config, "JOURNAL_POLL_INTERVAL_MS", &["5001"]);
     set_env("READ_CACHE_MAX_BYTES", "268435456");
     assert_eq!(
         resolve_server_policy(&config).unwrap().read_cache_max_bytes,
         256 * 1024 * 1024
     );
     unset_env("READ_CACHE_MAX_BYTES");
-
-    // Out-of-range values refuse boot with the variable named.
-    assert_env_values_refused(&config, "LIVE_EVENT_CHANNEL_CAPACITY", &["1"]);
-    assert_env_values_refused(&config, "JOURNAL_POLL_INTERVAL_MS", &["5001"]);
-
-    // A settle deadline shorter than the drain refuses boot.
-    set_env("SHUTDOWN_DRAIN_SECS", "60");
-    set_env("SHUTDOWN_SETTLE_SECS", "30");
-    let error = resolve_server_policy(&config).expect_err("settle < drain must refuse");
-    assert!(error.contains("SHUTDOWN_SETTLE_SECS"), "{error}");
-    // A valid explicit pair resolves.
-    set_env("SHUTDOWN_SETTLE_SECS", "120");
-    let policy = resolve_server_policy(&config).expect("valid shutdown phases should resolve");
-    assert_eq!(policy.shutdown_drain.as_secs(), 60);
-    assert_eq!(policy.shutdown_settle.as_secs(), 120);
-
-    // The configured upper bounds may exceed the old fixed 180 s total;
-    // runtime shutdown uses this resolved pair as its single source.
-    set_env("SHUTDOWN_DRAIN_SECS", "3600");
-    set_env("SHUTDOWN_SETTLE_SECS", "3600");
-    let policy = resolve_server_policy(&config).expect("maximum phase values should resolve");
-    assert_eq!(policy.shutdown_drain.as_secs(), 3600);
-    assert_eq!(policy.shutdown_settle.as_secs(), 3600);
-    unset_env("SHUTDOWN_DRAIN_SECS");
-    unset_env("SHUTDOWN_SETTLE_SECS");
 }
 
 #[test]
@@ -1388,16 +1481,30 @@ fn oauth_state_uses_public_origin_without_dropping_the_loopback_fallback() {
     let (origin, allowed, url) = oauth_state_for_listener(addr, Some(public));
     assert_eq!(origin.as_deref(), Some(public));
     assert_eq!(url.as_deref(), Some(callback));
-    assert!(allowed.contains(public));
-    for alias in loopback_oauth_origins(addr) {
-        assert!(allowed.contains(&alias), "{alias} must stay accepted");
-    }
+    assert_eq!(
+        allowed,
+        BTreeSet::from([
+            "http://127.0.0.1:43123".to_string(),
+            "http://localhost:43123".to_string(),
+            "http://[::1]:43123".to_string(),
+            public.to_string(),
+        ]),
+        "the public origin joins every loopback alias"
+    );
     let hosts = allowed_hosts_from_origins(&allowed);
     assert!(hosts.contains("qcg.example.com:8443"));
 
     let (origin, allowed, url) = oauth_state_for_listener(addr, None);
     assert_eq!(origin.as_deref(), Some("http://127.0.0.1:43123"));
-    assert_eq!(allowed, loopback_oauth_origins(addr));
+    assert_eq!(
+        allowed,
+        BTreeSet::from([
+            "http://127.0.0.1:43123".to_string(),
+            "http://localhost:43123".to_string(),
+            "http://[::1]:43123".to_string(),
+        ]),
+        "without a public origin only the loopback aliases are accepted"
+    );
     assert_eq!(
         url.as_deref(),
         Some("http://127.0.0.1:43123/api/mcp/oauth/callback")
