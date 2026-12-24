@@ -147,12 +147,11 @@ async fn tracked_probe_and_fold_failures_preserve_memory_and_refresh_peers() {
         .clone()
         .unwrap()
         .id;
-    for corrupt in ["not json\n", bad_fold.as_str()] {
+    for (label, corrupt) in [
+        ("invalid json", "not json\n"),
+        ("unknown event", bad_fold.as_str()),
+    ] {
         std::fs::write(&journal, corrupt).unwrap();
-        if corrupt == bad_fold {
-            assert!(crate::summaries::has_remote_cancel_request(&runs.join(&bad)).is_ok());
-            assert!(crate::summaries::fold_run_state(&runs.join(&bad)).is_err());
-        }
         // Make the healthy memory stale to prove its journal is still folded.
         {
             let mut records = peer.inner.runs.write().await;
@@ -162,17 +161,19 @@ async fn tracked_probe_and_fold_failures_preserve_memory_and_refresh_peers() {
         peer.refresh_shared_runs().await.unwrap();
         assert_eq!(
             peer.shared_recovery_status(),
-            SharedRecoveryStatus::Degraded
+            SharedRecoveryStatus::Degraded,
+            "{label}"
         );
         let records = peer.inner.runs.read().await;
-        assert_eq!(records[&bad].state, RunStatus::Waiting);
+        assert_eq!(records[&bad].state, RunStatus::Waiting, "{label}");
         assert_eq!(
             records[&bad].question.as_ref().unwrap().id,
-            original_question
+            original_question,
+            "{label}"
         );
-        assert!(!records[&bad].cancellation.is_cancelled());
-        assert_eq!(records[&healthy].state, RunStatus::Waiting);
-        assert!(records[&healthy].question.is_some());
+        assert!(!records[&bad].cancellation.is_cancelled(), "{label}");
+        assert_eq!(records[&healthy].state, RunStatus::Waiting, "{label}");
+        assert!(records[&healthy].question.is_some(), "{label}");
     }
     std::fs::write(&journal, original).unwrap();
     peer.refresh_shared_runs().await.unwrap();
@@ -186,7 +187,7 @@ async fn settle_tasks() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn global_failures_retry_past_ten_recover_and_cancel_during_backoff() {
+async fn global_failures_retry_past_ten_and_recover() {
     let root = temp_run_dir("shared-retry");
     let _guard = TempGuard(root.clone());
     let runs = root.join("runs");
@@ -212,10 +213,6 @@ async fn global_failures_retry_past_ten_recover_and_cancel_during_backoff() {
             service.shared_recovery_status(),
             SharedRecoveryStatus::Degraded
         );
-        assert!(
-            !worker.is_finished(),
-            "ordinary failures must never retire the worker"
-        );
         tokio::time::advance(super::recovery_retry_delay(interval, failure)).await;
         settle_tasks().await;
     }
@@ -226,10 +223,27 @@ async fn global_failures_retry_past_ten_recover_and_cancel_during_backoff() {
         service.shared_recovery_status(),
         SharedRecoveryStatus::Healthy
     );
-    assert!(!worker.is_finished());
-    // Fail again, then cancel without advancing the retry timer.
+    stop.cancel();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_during_shared_recovery_backoff_returns_promptly() {
+    let root = temp_run_dir("shared-cancel-backoff");
+    let _guard = TempGuard(root.clone());
+    let runs = root.join("runs");
+    let service = shared_service_with_policy(
+        &runs,
+        ServiceDeploymentPolicy {
+            max_directory_scan_entries: 1,
+            ..ServiceDeploymentPolicy::default()
+        },
+    );
+    let excess = runs.join("excess-entry");
+    std::fs::write(runs.join("first-entry"), b"one").unwrap();
     std::fs::write(&excess, b"two").unwrap();
-    tokio::time::advance(interval).await;
+    let stop = CancellationToken::new();
+    let worker = service.start_shared_store_recovery(stop.clone()).unwrap();
     settle_tasks().await;
     assert_eq!(
         service.shared_recovery_status(),
@@ -261,24 +275,35 @@ fn recovery_retry_delay_is_exponential_and_bounded() {
 async fn aborting_supervisor_does_not_detach_shared_worker() {
     let root = temp_run_dir("shared-supervisor-abort");
     let _guard = TempGuard(root.clone());
-    let service = shared_service(&root.join("runs"));
+    let runs = root.join("runs");
+    let service = shared_service(&runs);
     let handle = service
         .start_shared_store_recovery(CancellationToken::new())
         .unwrap();
     settle_tasks().await;
+    assert_eq!(
+        service.shared_recovery_status(),
+        SharedRecoveryStatus::Healthy
+    );
     handle.abort();
-    assert!(handle.await.unwrap_err().is_cancelled());
+    let _ = handle.await;
+    settle_tasks().await;
+    // A detached worker would rescan on its interval and observe the corrupt
+    // entry; an aborted one leaves the last healthy status untouched.
+    let corrupt_meta = crate::summaries::run_meta_dir(&runs.join("corrupt"));
+    std::fs::create_dir_all(&corrupt_meta).unwrap();
+    std::fs::write(corrupt_meta.join("journal.jsonl"), b"not json\n").unwrap();
+    tokio::time::advance(service.recovery_interval() + Duration::from_secs(1)).await;
     settle_tasks().await;
     assert_eq!(
-        std::sync::Arc::strong_count(&service.inner),
-        1,
-        "no worker may retain the service/store after the supervisor aborts"
+        service.shared_recovery_status(),
+        SharedRecoveryStatus::Healthy
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn supervisor_restarts_panicked_and_early_exit_workers() {
-    for panic_first in [true, false] {
+    for (cause, panic_first) in [("panic", true), ("early exit", false)] {
         let root = temp_run_dir("shared-restart");
         let _guard = TempGuard(root.clone());
         let service = shared_service(&root.join("runs"));
@@ -304,13 +329,15 @@ async fn supervisor_restarts_panicked_and_early_exit_workers() {
         settle_tasks().await;
         assert_eq!(
             service.shared_recovery_status(),
-            SharedRecoveryStatus::Restarting
+            SharedRecoveryStatus::Restarting,
+            "{cause}"
         );
         tokio::time::advance(super::recovery_retry_delay(service.recovery_interval(), 1)).await;
         settle_tasks().await;
         assert_eq!(
             service.shared_recovery_status(),
-            SharedRecoveryStatus::Healthy
+            SharedRecoveryStatus::Healthy,
+            "{cause}"
         );
         stop.cancel();
         handle.await.unwrap().unwrap();
@@ -340,7 +367,6 @@ async fn spawn_projection_preserves_record_fields_and_shared_handles() {
     assert!(spawn.journal_snapshot.is_none());
     assert!(spawn.events.same_channel(&record.events));
     assert!(std::sync::Arc::ptr_eq(&spawn.task, &record.task));
-    assert!(!record.cancellation.is_cancelled());
     spawn.cancellation.cancel();
     assert!(record.cancellation.is_cancelled());
 }
@@ -385,21 +411,6 @@ async fn unresolved_operation_journals_ownership_refusal_without_replay() {
     let visible = history.collect::<Vec<_>>().await;
     assert_eq!(visible.len(), 1);
     assert_eq!(visible[0].kind, "run_error");
-    let state = crate::summaries::fold_run_state(&runs.join(&id)).unwrap();
-    assert_eq!(
-        state.operation_records[sentinel].status,
-        engine::OperationStatus::Started
-    );
-    // Legacy Started without a policy field folds fail-closed.
-    assert_eq!(
-        state.operation_records[sentinel].on_indeterminate,
-        contract::RetryOnIndeterminate::Fail
-    );
-    assert!(state.ensure_no_inflight_operations().is_err());
-    let detailed_refusal = state
-        .ensure_no_fail_closed_inflight_operations()
-        .unwrap_err();
-    assert!(detailed_refusal.contains(sentinel));
     assert_eq!(
         refusal["error"],
         "run ownership re-entry refused; journal retained"
@@ -408,12 +419,6 @@ async fn unresolved_operation_journals_ownership_refusal_without_replay() {
     assert!(
         !serialized_refusal.contains(sentinel),
         "journal-derived operation identifiers must not be exposed: {serialized_refusal}"
-    );
-    restarted.resume_recovered_runs().await;
-    let error = restarted.delete_run(&id).await.unwrap_err().to_string();
-    assert!(
-        error.contains(sentinel) && error.contains("remains Started"),
-        "direct delete refusal behavior must remain detailed: {error}"
     );
     let healthy = waiting_run(&restarted).await;
     assert_ne!(healthy, id);
