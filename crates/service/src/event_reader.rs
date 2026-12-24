@@ -868,7 +868,7 @@ mod tests {
         let page = |state| scan_index(&root, state, vec![]).ok().unwrap();
         let (mut state, _, _) = page(MetricsPendingRuns::default());
         assert!(state.recovery_incomplete());
-        while state.runs.is_some() {
+        while state.recovery_incomplete() {
             state = page(state).0;
         }
         assert!(!state.recovery_incomplete());
@@ -1112,7 +1112,10 @@ mod tests {
             std::fs::write(meta.join("journal.jsonl"), durable).unwrap();
             std::fs::write(meta.join("audit.jsonl"), audit).unwrap();
             assert!(
-                EventCursor::default().read(&directory).is_err(),
+                matches!(
+                    EventCursor::default().read(&directory),
+                    Err(ServiceError::Invalid(_))
+                ),
                 "case {case}"
             );
         }
@@ -1121,7 +1124,10 @@ mod tests {
             vec![b'x'; policy::DEFAULT_MAX_JOURNAL_EVENT_BYTES + 2],
         )
         .unwrap();
-        assert!(EventCursor::default().read(&directory).is_err());
+        assert!(matches!(
+            EventCursor::default().read(&directory),
+            Err(ServiceError::Invalid(_))
+        ));
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
