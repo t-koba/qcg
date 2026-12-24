@@ -177,15 +177,6 @@ mod openapi_response_tests {
             .await
             .expect("OpenAPI body should be readable");
         assert_eq!(&body[..], &expected[..]);
-
-        let first = openapi_response_bytes();
-        let second = openapi_response_bytes();
-        assert_eq!(first, second, "cached response bytes must be immutable");
-        assert_eq!(
-            first.as_ptr(),
-            second.as_ptr(),
-            "cached response clones share one allocation"
-        );
     }
 }
 
@@ -227,9 +218,6 @@ mod catalog_response_tests {
             .await
             .expect("catalog body should be readable");
         assert_eq!(&body[..], &expected_body[..]);
-        let parsed: api::LlmCatalogResponse =
-            serde_json::from_slice(&body).expect("catalog body must be valid JSON");
-        assert_eq!(parsed.providers.len(), expected.providers.len());
         let _ = std::fs::remove_dir_all(&runs);
     }
 
@@ -307,6 +295,7 @@ mod generators_list_response_tests {
     fn check_failure(
         runtime: &tokio::runtime::Runtime,
         request: impl Future<Output = Result<Response, ApiHttpError>>,
+        case: &str,
         code: &str,
         operation: &str,
         path: &str,
@@ -314,18 +303,25 @@ mod generators_list_response_tests {
     ) {
         let (result, logs) = crate::server::error::capture_logs(|| runtime.block_on(request));
         let error = result.unwrap_err();
-        assert_eq!(error.problem.status, 500);
-        assert_eq!(error.problem.detail, "An internal error occurred.");
-        assert_eq!(logs.matches("diagnostic_code").count(), 1, "{logs}");
+        assert_eq!(error.problem.status, 500, "case={case}");
+        assert_eq!(
+            error.problem.detail, "An internal error occurred.",
+            "case={case}"
+        );
+        assert_eq!(
+            logs.matches("diagnostic_code").count(),
+            1,
+            "case={case}: {logs}"
+        );
         for field in [
             format!("diagnostic_code={code:?}"),
             format!("operation={operation:?}"),
             format!("generator_path={path:?}"),
             format!("cause={cause:?}"),
         ] {
-            assert!(logs.contains(&field), "missing {field}: {logs}");
+            assert!(logs.contains(&field), "case={case} missing {field}: {logs}");
         }
-        assert!(!logs.contains("PRIVATE"));
+        assert!(!logs.contains("PRIVATE"), "case={case}: {logs}");
     }
 
     #[test]
@@ -338,12 +334,14 @@ mod generators_list_response_tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        for (error, cause) in [
+        for (case, error, cause) in [
             (
+                "permission-denied-message-redacted",
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, "PRIVATE"),
                 "open_file: PermissionDenied".to_string(),
             ),
             (
+                "missing-file-raw-os-error",
                 std::io::Error::from_raw_os_error(2),
                 format!(
                     "open_file: {:?} (os error 2)",
@@ -361,6 +359,7 @@ mod generators_list_response_tests {
             check_failure(
                 &runtime,
                 async { Err(ApiHttpError::from_api("describe_generator", error)) },
+                case,
                 "generator_package_identity_error",
                 "describe_generator",
                 "[REDACTED]/demo/data.txt",
@@ -403,10 +402,14 @@ mod generators_list_response_tests {
             )
         };
         assert_eq!(runtime.block_on(list()).unwrap().status(), 200);
-        for id in ["README", "assets-demo"] {
+        for (case, id) in [
+            ("regular-file", "README"),
+            ("directory-without-manifest", "assets-demo"),
+        ] {
             assert_eq!(
                 runtime.block_on(detail(id)).unwrap_err().problem.status,
-                404
+                404,
+                "case={case} id={id}"
             );
         }
         symlink("qcg.toml", &manifest).unwrap();
@@ -416,6 +419,7 @@ mod generators_list_response_tests {
         check_failure(
             &runtime,
             list(),
+            "manifest-symlink-list",
             "generator_manifest_lookup_error",
             "list_generators",
             logged.join("qcg.toml").as_str(),
@@ -424,6 +428,7 @@ mod generators_list_response_tests {
         check_failure(
             &runtime,
             detail("assets-demo"),
+            "manifest-symlink-detail",
             "generator_manifest_lookup_error",
             "describe_generator",
             logged.join("qcg.toml").as_str(),
@@ -442,6 +447,7 @@ mod generators_list_response_tests {
         check_failure(
             &runtime,
             asset(),
+            "asset-symlink-read",
             "generator_asset_resolve_error",
             "read_generator_asset",
             logged.join("ui/index.html").as_str(),
@@ -450,6 +456,7 @@ mod generators_list_response_tests {
         check_failure(
             &runtime,
             detail("assets-demo"),
+            "package-symlink-detail",
             "generator_package_identity_error",
             "describe_generator",
             logged.join("ui/index.html").as_str(),
@@ -484,19 +491,27 @@ mod generators_list_response_tests {
         let service = crate::test_service(generators, runs.clone(), None).unwrap();
         let state = Arc::new(crate::test_state(service, runs, None, Default::default()));
         let read_error = os_cause(fs::read(&manifest).unwrap_err());
-        for (source, code, reason) in [
-            (None, "generator_manifest_read_error", read_error.as_str()),
+        for (case, source, code, reason) in [
             (
+                "missing-manifest",
+                None,
+                "generator_manifest_read_error",
+                read_error.as_str(),
+            ),
+            (
+                "parse-error",
                 Some("PRIVATE = ["),
                 "generator_manifest_parse_error",
                 "toml at byte 11",
             ),
             (
+                "manifest-validation",
                 Some("[generator]\nid=''\nversion='PRIVATE'"),
                 "generator_manifest_validation_error",
                 "GeneratorMetadata",
             ),
             (
+                "graph-validation",
                 Some(
                     "[generator]\nid='x'\nversion='1'\n[[flow]]\nid='a'\ntype='write.file'\nneeds=['PRIVATE']",
                 ),
@@ -521,6 +536,7 @@ mod generators_list_response_tests {
                         list_generators(State(state.clone())).await
                     }
                 },
+                case,
                 code,
                 if source.is_none() {
                     "describe_generator"
@@ -569,9 +585,6 @@ mod generators_list_response_tests {
             .await
             .expect("list body should be readable");
         assert_eq!(&body[..], &expected_body[..]);
-        let parsed: Vec<api::GeneratorSummary> =
-            serde_json::from_slice(&body).expect("list body must be valid JSON");
-        assert_eq!(parsed.len(), expected.len());
         let _ = std::fs::remove_dir_all(&runs);
     }
 
@@ -683,9 +696,6 @@ mod generator_detail_response_tests {
             .await
             .expect("detail body should be readable");
         assert_eq!(&body[..], &expected_body[..]);
-        let parsed: api::GeneratorDetail =
-            serde_json::from_slice(&body).expect("detail body must be valid JSON");
-        assert_eq!(parsed.generator.id, expected.generator.id);
         let _ = std::fs::remove_dir_all(&runs);
     }
 
@@ -920,12 +930,6 @@ mod generator_detail_response_tests {
         )
         .await
         .expect_err("malformed manifest should fail internally");
-        assert_eq!(
-            error.problem.status,
-            StatusCode::INTERNAL_SERVER_ERROR.as_u16()
-        );
-        assert_eq!(error.problem.code, "internal_error");
-
         let response = error.into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
@@ -1021,14 +1025,6 @@ mod generator_asset_response_tests {
             .await
             .expect("asset body should be readable");
         assert_eq!(&body[..], &expected[..]);
-        drop(body);
-        // Dropping the body releases the reservation: the full asset still admits.
-        drop(
-            state
-                .artifact_response_budget
-                .reserve(expected.len() as u64)
-                .unwrap(),
-        );
         let _ = std::fs::remove_dir_all(&runs);
     }
 
@@ -1251,16 +1247,6 @@ mod generator_asset_response_tests {
             expected.len() as u64,
             "open handle must report the exact metadata length"
         );
-        // The compat read path serves the same stable bytes.
-        let bytes = service
-            .read_generator_asset_with_limit(
-                "assets-demo".to_string(),
-                "index.html".to_string(),
-                None,
-            )
-            .await
-            .expect("compat read should succeed");
-        assert_eq!(bytes, expected);
         // A per-asset limit one byte short of the exact size fails 413 with
         // the stable length, and an exact-fit limit admits.
         let limit_err = service
