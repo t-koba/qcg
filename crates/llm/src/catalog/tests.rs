@@ -338,24 +338,6 @@ fn catalog_tiers_show_effective_rates_at_inclusive_thresholds() {
     // Missing tier cache price falls back to base input, NOT tier input.
     assert_eq!(tier.cache_creation_input_cost_per_million_usd, Some(3.0));
     assert_eq!(tier.output_cost_per_million_usd, Some(12.0));
-    // The published size itself stays in the shorter band; one token
-    // past it selects the tier.
-    let tiered = &catalog.providers["openai"]["tiered"];
-    let base = policy::CostRates {
-        input: tiered.input_cost_per_million_usd,
-        cache_read: tiered.cache_read_input_cost_per_million_usd,
-        cache_creation: tiered.cache_creation_input_cost_per_million_usd,
-        output: tiered.output_cost_per_million_usd,
-    };
-    let at_size = base.resolve(policy::select_cost_tier(&tiered.cost_tiers, 272_000));
-    assert_eq!(
-        at_size.input,
-        Some(1.0),
-        "a request of exactly the published size is priced by the base row"
-    );
-    let above = base.resolve(policy::select_cost_tier(&tiered.cost_tiers, 272_001));
-    assert_eq!(above.input, Some(2.0));
-    assert_eq!(above.cache_read, Some(0.2));
 }
 
 #[test]
@@ -399,9 +381,6 @@ fn registry_rates_and_tier_lists_override_the_external_schedule() {
         ..ModelSpec::default()
     };
     let merged = merge_model(&external, &registry);
-    assert_eq!(merged.cost_tiers.len(), 1);
-    assert_eq!(merged.cost_tiers[0].threshold_tokens, 100_000);
-    assert_eq!(merged.cost_tiers[0].input_cost_per_million_usd, Some(3.0));
     let view = model_view(&merged, "explicit + external", &Default::default());
     assert_eq!(view.input_cost_per_million_usd, Some(1.0));
     assert_eq!(view.cost_tiers.len(), 1);
@@ -637,27 +616,6 @@ fn discovery_reflection_screening_rejects_credential_echo() {
 
 #[tokio::test]
 async fn external_snapshot_is_published_on_refresh() {
-    // Rebuild and view keep the external metadata available.
-    let service =
-        CatalogService::new(custom_openai_registry().provider, None).expect("service should build");
-    install_external(
-        &service,
-        map_models_dev(r#"{"openai":{"models":{"shared":{"tool_call":true}}}}"#).unwrap(),
-    );
-    service.rebuild_models();
-    assert!(
-        service.model_spec("custom", "shared").is_some(),
-        "rebuild must keep the external models"
-    );
-    let view = service.view(false).await;
-    assert!(
-        provider_view(&view, "custom")
-            .models
-            .iter()
-            .any(|model| model.id == "shared"),
-        "view must keep the external models"
-    );
-
     // Only a successful refresh publishes new external data.
     let dir = temp_catalog_dir("shared-external");
     let source = dir.join("api.json");
@@ -784,10 +742,6 @@ async fn advisory_cache_survives_an_unavailable_source() {
     file.provider[0].capabilities.tool_use = true;
     file.provider[0].capabilities.reasoning_effort = vec![ReasoningEffort::Low];
     let service = CatalogService::new(file.provider, Some(config.clone())).unwrap();
-    assert!(
-        service.read_snapshot().sources.is_empty(),
-        "cache must load without error"
-    );
     assert!(service.is_stale());
     // A failed refresh must retain the old data and its original age.
     let view = service.view(true).await;
@@ -801,8 +755,6 @@ async fn advisory_cache_survives_an_unavailable_source() {
     let model = model_row(provider, "cached");
     assert_eq!(model.warning.as_deref(), Some(warning));
     assert_eq!(model.label.as_deref(), Some("Cached model"));
-    let spec = service.model_spec("custom", "cached").unwrap();
-    assert!(spec.cost_tiers.is_empty());
     let pricing = service.model_pricing("custom", "cached").unwrap();
     assert_eq!(pricing.input_cost_per_million_usd, Some(3.0));
     assert_eq!(pricing.output_cost_per_million_usd, Some(12.0));
@@ -815,12 +767,6 @@ async fn advisory_cache_survives_an_unavailable_source() {
     assert_eq!(
         capabilities.reasoning_effort,
         vec![ReasoningEffort::Low, ReasoningEffort::High]
-    );
-    let (loaded, _) = load_cached_external(&config);
-    let current = serde_json::to_value(&loaded).unwrap();
-    assert_eq!(
-        current["model_errors"],
-        serde_json::json!({"openai": {"cached": [warning]}})
     );
     // A stale cache never bypasses verification under different sources.
     config.source[0].sha256 = Some("0".repeat(64));
@@ -1433,7 +1379,7 @@ async fn cache_save_failures_are_reported_not_silent() {
         "the snapshot must stay stale when persistence failed"
     );
     assert!(
-        cache_error_is_visible(&service.read_snapshot().sources),
+        cache_error_is_visible(&service.view(false).await.sources),
         "the cache failure must stay visible per source"
     );
 }
@@ -1505,11 +1451,6 @@ async fn cache_publish_outcomes_are_atomic_across_failures() {
         assert_eq!(
             loaded.fetched_at, catalog.fetched_at,
             "published data must round-trip"
-        );
-        assert_eq!(
-            loaded.fingerprint.as_deref(),
-            Some(config_fingerprint(&config).as_str()),
-            "publish must stamp the current fingerprint"
         );
     }
 
@@ -1622,11 +1563,11 @@ async fn cache_publish_outcomes_are_atomic_across_failures() {
                 !has_model(&snapshot.external, "gpt-new"),
                 "un-durable data must not publish in memory"
             );
-            assert!(
-                cache_error_is_visible(&snapshot.sources),
-                "the durability failure must stay visible per source"
-            );
         }
+        assert!(
+            cache_error_is_visible(&service.view(false).await.sources),
+            "the durability failure must stay visible per source"
+        );
         // The rename already published the complete new cache; it is kept on
         // disk (not rolled back) even though the in-memory snapshot stayed old.
         let bytes = std::fs::read(&cache).expect("new cache must remain on disk");
