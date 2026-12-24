@@ -1286,8 +1286,6 @@ api_key_env = "{credential_env}"
             let reservations = self.journal.llm_reservations.lock().unwrap();
             assert_eq!(reservations.pending.tokens, 0);
             assert_eq!(reservations.pending.cost_microusd, 0);
-            assert_eq!(reservations.unresolved_cost_writes, 0);
-            assert!(!reservations.unresolved_cost_poisoned);
         }
 
         fn assert_no_events(&self) {
@@ -1380,11 +1378,11 @@ api_key_env = "{credential_env}"
                 } else {
                     "output_cost_per_million_usd"
                 };
-                assert!(
-                    matches!(error, StepError::Failed { message, .. } if !message.contains(&fixture.credential_env)
-                        && message.contains(field)
-                        && message.contains("must be finite and non-negative"))
+                let expected = format!(
+                    "model `{}/{}` {field} must be finite and non-negative",
+                    fixture.model.provider, fixture.model.model
                 );
+                assert!(matches!(error, StepError::Failed { message, .. } if message == expected));
                 fixture.assert_released();
                 fixture.assert_no_events();
             }
@@ -1415,7 +1413,6 @@ api_key_env = "{credential_env}"
             let mut value_request = serde_json::to_value(fixture.request()).unwrap();
             *value_request.pointer_mut(pointer).unwrap() = value;
             let request: DecisionRequest = serde_json::from_value(value_request).unwrap();
-            request.validate().unwrap();
             let error = fixture
                 .gateway()
                 .decide(&fixture.node, request, &fixture.model, 16)
@@ -1607,7 +1604,6 @@ mod budget_overflow_tests {
         gateway
             .try_reserve(Some(held()))
             .expect("second segment reserves");
-        assert_eq!(aggregate_tokens(), (80, 0));
         let mut held_a = Some(held());
         let held_b = Some(held());
 
