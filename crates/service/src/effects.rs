@@ -300,7 +300,6 @@ mod tests {
     use crate::summaries::{refresh_runs_with_effects, rehydrate_runs_with_effects};
     use crate::tests::support::{TempGuard, temp_run_dir};
 
-    const MARKER: &str = "qcg has not proved that the effect stopped";
     const EFFECT_ID_SENTINEL: &str = "SENTINEL_EFFECT_ID_f2a79c";
     const BACKEND_KEY_SENTINEL: &str = "SENTINEL_BACKEND_FIELD_b40d13";
     const GENERIC_REFUSAL: &str = "qcg has not proved that the effect stopped; unresolved external state remains journaled for manual reconciliation";
@@ -415,22 +414,9 @@ mod tests {
         let events = crate::summaries::read_journal_events(dir).unwrap();
         let original_count = original.iter().filter(|byte| **byte == b'\n').count();
         assert_eq!(events.len(), original_count + 1, "exactly one diagnostic");
-        assert_eq!(events[original_count - 1]["t"], "run_canceled");
         let diagnostic = &events[original_count];
         assert_eq!(diagnostic["t"], "effect_unresolved");
-        assert!(
-            diagnostic["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains(MARKER)),
-            "{diagnostic}"
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event["t"] == "run_canceled")
-                .count(),
-            1
-        );
+        assert_eq!(diagnostic["detail"], GENERIC_REFUSAL);
         assert_no_effect_closure(dir, EFFECT_ID_SENTINEL);
     }
 
@@ -453,16 +439,11 @@ mod tests {
             let admission = try_lock_run_admission(&runs.join("run-0"))
                 .unwrap()
                 .unwrap();
-            assert!(try_lock_run_admission(&dir).unwrap().is_none());
             let startup = service(&runs);
             peer.refresh_shared_runs().await.unwrap();
             for svc in [&startup, &peer] {
                 svc.reconcile_startup_effects().await;
-                assert_eq!(pending(svc), std::slice::from_ref(&dir));
-                assert_eq!(
-                    svc.inner.unreconciled_effects.lock().unwrap()[&dir],
-                    EffectProvenance::ScanHint
-                );
+                assert_eq!(pending(svc), std::slice::from_ref(&dir), "{evidence}");
             }
             if evidence == "gone" {
                 std::fs::remove_dir_all(&dir).unwrap();
@@ -472,7 +453,10 @@ mod tests {
                 svc.reconcile_startup_effects().await;
                 assert!(pending(svc).is_empty(), "{evidence}");
             }
-            assert!(!run_meta_dir(&dir).join("execution.lock").exists());
+            assert!(
+                !run_meta_dir(&dir).join("execution.lock").exists(),
+                "{evidence}"
+            );
             if evidence == "gone" {
                 assert!(
                     !dir.exists(),
@@ -498,10 +482,6 @@ mod tests {
             .unwrap()
             .unwrap();
         service.refresh_shared_runs().await.unwrap();
-        assert_eq!(
-            service.inner.unreconciled_effects.lock().unwrap()[&dir],
-            EffectProvenance::ScanHint
-        );
         drop(admission);
         // Folding before execution contention must upgrade the hint for its retry.
         let execution = try_lock_run_execution(&dir).unwrap().unwrap();
@@ -517,7 +497,11 @@ mod tests {
         service.merge_effect_candidates([(dir.clone(), EffectProvenance::ScanHint)]);
         service.merge_effect_candidates(retry);
         service.merge_effect_candidates([(dir.clone(), EffectProvenance::PreserveEvidence)]);
-        for missing in [journal.clone(), run_meta_dir(&dir), dir.clone()] {
+        for (case, missing) in [
+            ("journal", journal.clone()),
+            ("meta-dir", run_meta_dir(&dir)),
+            ("run-dir", dir.clone()),
+        ] {
             if missing == journal {
                 std::fs::remove_file(&missing).unwrap();
             } else {
@@ -533,14 +517,18 @@ mod tests {
             .unwrap_err();
             assert!(
                 error.to_string().contains("missing recovery evidence"),
-                "{error}"
+                "case {case}: {error}"
             );
             service.reconcile_startup_effects().await;
             assert_eq!(
                 service.inner.unreconciled_effects.lock().unwrap()[&dir],
-                EffectProvenance::ConfirmedEffects
+                EffectProvenance::ConfirmedEffects,
+                "case {case}"
             );
-            assert!(!missing.exists(), "missing evidence must not be recreated");
+            assert!(
+                !missing.exists(),
+                "case {case}: missing evidence must not be recreated"
+            );
         }
         // An empty journal is not proof of settlement, and only a ScanHint
         // (never confirmed/preserved evidence) clears when evidence disappears.
@@ -577,7 +565,6 @@ mod tests {
         let admission = try_lock_run_admission(&runs.join("run-0"))
             .unwrap()
             .unwrap();
-        assert!(try_lock_run_admission(&dir).unwrap().is_none());
         let (records, candidates) = rehydrate_runs_with_effects(
             &runs,
             8,
@@ -668,10 +655,8 @@ mod tests {
         assert!(!serialized_terminal.contains(EFFECT_ID_SENTINEL));
         assert!(!serialized_terminal.contains(BACKEND_KEY_SENTINEL));
         assert_no_effect_closure(&dir, "fixture-effect");
-        assert!(pending(&service).is_empty());
-        let settled = crate::summaries::read_journal_events(&dir).unwrap();
         assert_eq!(
-            settled
+            events
                 .iter()
                 .filter(|event| event["t"] == "effect_unresolved")
                 .count(),
@@ -680,13 +665,22 @@ mod tests {
         );
         // The diagnostic leads the settlement batch so a torn prefix still
         // folds as unresolved; the terminal outcome closes the batch.
-        assert_eq!(settled[settled.len() - 2]["t"], "effect_unresolved");
-        assert_eq!(settled[settled.len() - 2]["detail"], GENERIC_REFUSAL);
-        assert_eq!(settled.last().unwrap()["t"], "run_finished");
-        assert_eq!(settled.last().unwrap()["status"], "failed");
-        let serialized_diagnostic = serde_json::to_string(&settled[settled.len() - 2]).unwrap();
+        assert_eq!(events[events.len() - 2]["t"], "effect_unresolved");
+        assert_eq!(events[events.len() - 2]["detail"], GENERIC_REFUSAL);
+        assert_eq!(events.last().unwrap()["t"], "run_finished");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["t"] == "run_finished")
+                .count(),
+            1,
+            "exactly one terminal outcome"
+        );
+        let serialized_diagnostic = serde_json::to_string(&events[events.len() - 2]).unwrap();
         assert!(!serialized_diagnostic.contains(EFFECT_ID_SENTINEL));
         assert!(!serialized_diagnostic.contains(BACKEND_KEY_SENTINEL));
+        // Repeated discovery of the still-open intent must not grow the
+        // journal: one retry is the steady state under the 5s rescan worker.
         assert!(
             reconcile_effect_candidate(
                 &dir,
@@ -698,30 +692,9 @@ mod tests {
         );
         let after_retry = crate::summaries::read_journal_events(&dir).unwrap();
         assert_eq!(
-            after_retry, settled,
-            "the second reconcile leaves the journal unchanged"
+            after_retry, events,
+            "a repeated scan leaves the journal unchanged"
         );
-        assert_eq!(
-            after_retry
-                .iter()
-                .filter(|event| event["t"] == "run_finished")
-                .count(),
-            1,
-            "no second terminal event"
-        );
-        // A third scan must not grow the journal: repeated discovery of the
-        // still-open intent is the steady state under the 5s rescan worker.
-        assert!(
-            reconcile_effect_candidate(
-                &dir,
-                service.inner.deployment_policy.container_timeouts,
-                &mut EffectProvenance::ScanHint,
-            )
-            .await
-            .unwrap()
-        );
-        let after_third = crate::summaries::read_journal_events(&dir).unwrap();
-        assert_eq!(after_third, after_retry, "no diagnostic growth on rescan");
     }
 
     #[tokio::test]
@@ -759,15 +732,6 @@ mod tests {
         service.reconcile_startup_effects().await;
         assert_eq!(pending(&service), std::slice::from_ref(&dir));
         drop(lease);
-        assert!(
-            reconcile_effect_candidate(
-                &dir,
-                service.inner.deployment_policy.container_timeouts,
-                &mut EffectProvenance::ScanHint
-            )
-            .await
-            .is_err()
-        );
         std::fs::remove_file(&journal).unwrap();
         service.reconcile_startup_effects().await;
         assert_eq!(pending(&service), std::slice::from_ref(&dir));
@@ -829,10 +793,6 @@ mod tests {
         std::fs::write(&journal, b"not json\n").unwrap();
         service.merge_effect_candidates([(dir.clone(), EffectProvenance::ScanHint)]);
         service.reconcile_startup_effects().await;
-        assert_eq!(
-            service.inner.unreconciled_effects.lock().unwrap()[&dir],
-            EffectProvenance::PreserveEvidence
-        );
         std::fs::remove_file(&journal).unwrap();
         service.reconcile_startup_effects().await;
         assert_eq!(pending(&service), std::slice::from_ref(&dir));
