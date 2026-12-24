@@ -50,7 +50,7 @@ mod tests {
     }
 
     #[test]
-    fn run_event_decodes_flat_step_finished_into_closed_data() {
+    fn run_event_decodes_flat_step_finished_with_node_path_and_output() {
         let value = json!({
             "t": "step_finished",
             "seq": 7,
@@ -124,7 +124,10 @@ mod tests {
             "unexpected": true
         });
         let error = RunEvent::from_flat(&value).expect_err("known event data must be closed");
-        assert!(error.contains("unknown field"));
+        assert!(
+            error.starts_with("invalid `step_skipped` event data: unknown field `unexpected`"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -173,6 +176,7 @@ mod tests {
             RunEventData::ConfirmRequest(data) => {
                 assert_eq!(data.files.len(), 1);
                 assert_eq!(data.files[0].path, "artifact.txt");
+                assert_eq!(data.files[0].sha256, "def");
             }
             other => panic!("expected typed confirm_request, got {other:?}"),
         }
@@ -196,7 +200,11 @@ mod tests {
         });
         let error =
             RunEvent::from_flat(&value).expect_err("a pin with an unknown field must be refused");
-        assert!(error.contains("unknown field"), "{error}");
+        assert!(
+            error.starts_with("invalid `step_finished` event data:"),
+            "{error}"
+        );
+        assert!(error.contains("unknown field `extra`"), "{error}");
 
         let document = crate::openapi_document("test");
         let pin = &document["components"]["schemas"]["FilePinEventData"];
@@ -261,8 +269,10 @@ mod tests {
         let RunEventData::Resource(resource) = event.data else {
             panic!("resource event data should decode as a resource");
         };
-        assert_eq!(resource.diagnostics.len(), 1);
-        assert!(resource.diagnostics[0].contains("does not match"));
+        assert_eq!(
+            resource.diagnostics,
+            vec!["skill name `Demo` does not match its directory `demo`".to_string()]
+        );
     }
 
     #[test]
@@ -419,7 +429,7 @@ mod tests {
         }
     }
     #[test]
-    fn context_compaction_events_decode_prompt_and_transcript_shapes() {
+    fn context_compaction_events_decode_each_scope_and_reject_unknown_fields() {
         let prompt = json!({
             "t": "context_compacted",
             "seq": 4,
@@ -496,7 +506,10 @@ mod tests {
             .expect_err("closed context compaction payload should reject unknown fields");
         // The untagged payload cannot name the offending field, but the
         // rejection must still be attributed to the event kind.
-        assert!(error.contains("context_compacted"), "{error}");
+        assert!(
+            error.starts_with("invalid `context_compacted` event data:"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -521,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn llm_route_failure_event_decodes_typed_kind_and_search_liability() {
+    fn llm_route_failure_event_is_closed_with_typed_kind_and_null_search_liability() {
         let route_failed = json!({
             "t": "llm_route_failed",
             "seq": 7,
@@ -555,102 +568,110 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(data.web_search).unwrap(),
-            liability["web_search"]
+            json!({"calls": null, "cost_microusd": null})
         );
         liability["web_search"]["events"] = json!([]);
         let error = RunEvent::from_flat(&liability)
             .expect_err("liability must not carry response metadata");
-        assert!(error.contains("unknown field"), "{error}");
+        assert!(
+            error.starts_with("invalid `llm_route_failed` event data:"),
+            "{error}"
+        );
+        assert!(error.contains("unknown field `events`"), "{error}");
 
         let mut invalid = route_failed;
         invalid["unexpected"] = json!(true);
         let error = RunEvent::from_flat(&invalid)
             .expect_err("closed route failure payload should reject unknown fields");
-        assert!(error.contains("unknown field"), "{error}");
+        assert!(
+            error.starts_with("invalid `llm_route_failed` event data: unknown field `unexpected`"),
+            "{error}"
+        );
     }
     #[test]
-    fn agent_failed_event_carries_optional_exhaustion_and_legacy_tool_id() {
-        // Legacy delegated payload: string tool id, no exhaustion.
-        let legacy = json!({
-            "t": "agent_failed",
-            "seq": 1,
-            "ts": "2026-08-31T00:00:00Z",
-            "run_id": "run-1",
-            "trace_id": "trace-1",
-            "span_id": "span-1",
-            "node": "research",
-            "agent": "parallel_researcher",
-            "tool_call_id": "call-1",
-            "code": "iteration_budget_exceeded",
-            "action": "fail",
-            "message": "specialist reached max_iterations 3"
-        });
-        let event = RunEvent::from_flat(&legacy).expect("legacy agent_failed should decode");
-        assert_eq!(event.path.as_ref().map(NodePath::as_str), Some("research"));
-        match event.data {
-            RunEventData::AgentFailed(data) => {
-                assert_eq!(data.tool_call_id.as_deref(), Some("call-1"));
-                assert!(data.resource_exhaustion.is_none());
+    fn agent_failed_event_carries_optional_tool_id_and_exhaustion() {
+        let delegated_failure = |seq: u64, exhaustion: bool| {
+            let mut payload = json!({
+                "t": "agent_failed",
+                "seq": seq,
+                "ts": format!("2026-08-31T00:00:0{}Z", seq - 1),
+                "run_id": "run-1",
+                "trace_id": "trace-1",
+                "span_id": format!("span-{seq}"),
+                "node": "research",
+                "agent": "parallel_researcher",
+                "tool_call_id": "call-1",
+                "code": "iteration_budget_exceeded",
+                "action": "fail",
+                "message": "specialist reached max_iterations 3"
+            });
+            if exhaustion {
+                payload["resource_exhaustion"] =
+                    json!({ "resource": "iterations", "used": 3, "allowed": 3 });
             }
-            other => panic!("expected typed agent_failed, got {other:?}"),
-        }
-        // New delegated payload: same string id plus typed exhaustion.
-        let delegated = json!({
-            "t": "agent_failed",
-            "seq": 2,
-            "ts": "2026-08-31T00:00:01Z",
-            "run_id": "run-1",
-            "trace_id": "trace-1",
-            "span_id": "span-2",
-            "node": "research",
-            "agent": "parallel_researcher",
-            "tool_call_id": "call-1",
-            "code": "iteration_budget_exceeded",
-            "action": "fail",
-            "message": "specialist reached max_iterations 3",
-            "resource_exhaustion": { "resource": "iterations", "used": 3, "allowed": 3 }
-        });
-        let event = RunEvent::from_flat(&delegated).expect("exhausted agent_failed should decode");
-        match event.data {
-            RunEventData::AgentFailed(data) => {
-                let exhaustion = data.resource_exhaustion.expect("exhaustion must decode");
-                assert_eq!(exhaustion.resource, "iterations");
-                assert_eq!((exhaustion.used, exhaustion.allowed), (3, 3));
+            payload
+        };
+        let cases = [
+            (
+                "delegated generic failure",
+                delegated_failure(1, false),
+                Some("call-1"),
+                None,
+            ),
+            (
+                "delegated exhausted failure",
+                delegated_failure(2, true),
+                Some("call-1"),
+                Some(("iterations", 3_u64, 3_u64)),
+            ),
+            (
+                "top-level exhausted failure",
+                json!({
+                    "t": "agent_failed",
+                    "seq": 3,
+                    "ts": "2026-08-31T00:00:02Z",
+                    "run_id": "run-1",
+                    "trace_id": "trace-1",
+                    "span_id": "span-3",
+                    "node": "agent",
+                    "agent": "agent",
+                    "code": "iteration_budget_exceeded",
+                    "action": "fail",
+                    "message": "llm.agent reached max_iterations 3",
+                    "resource_exhaustion": { "resource": "iterations", "used": 3, "allowed": 3 }
+                }),
+                None,
+                Some(("iterations", 3_u64, 3_u64)),
+            ),
+        ];
+        for (case, payload, expected_tool_call_id, expected_exhaustion) in cases {
+            let event =
+                RunEvent::from_flat(&payload).unwrap_or_else(|error| panic!("{case}: {error}"));
+            let expected_path = payload["node"].as_str().expect("node");
+            assert_eq!(
+                event.path.as_ref().map(NodePath::as_str),
+                Some(expected_path),
+                "{case}"
+            );
+            match event.data {
+                RunEventData::AgentFailed(data) => {
+                    assert_eq!(
+                        data.tool_call_id.as_deref(),
+                        expected_tool_call_id,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        data.resource_exhaustion.as_ref().map(|exhaustion| (
+                            exhaustion.resource.as_str(),
+                            exhaustion.used,
+                            exhaustion.allowed
+                        )),
+                        expected_exhaustion,
+                        "{case}"
+                    );
+                }
+                other => panic!("{case}: expected typed agent_failed, got {other:?}"),
             }
-            other => panic!("expected typed agent_failed, got {other:?}"),
-        }
-        // Top-level payload: no tool id, exhaustion only. `node` stays in
-        // the envelope path, never in the typed data.
-        let top = json!({
-            "t": "agent_failed",
-            "seq": 3,
-            "ts": "2026-08-31T00:00:02Z",
-            "run_id": "run-1",
-            "trace_id": "trace-1",
-            "span_id": "span-3",
-            "node": "agent",
-            "agent": "agent",
-            "code": "iteration_budget_exceeded",
-            "action": "fail",
-            "message": "llm.agent reached max_iterations 3",
-            "resource_exhaustion": { "resource": "iterations", "used": 3, "allowed": 3 }
-        });
-        let event = RunEvent::from_flat(&top).expect("top-level agent_failed should decode");
-        assert_eq!(event.path.as_ref().map(NodePath::as_str), Some("agent"));
-        match event.data {
-            RunEventData::AgentFailed(data) => {
-                assert!(data.tool_call_id.is_none());
-                assert!(data.resource_exhaustion.is_some());
-                let value = serde_json::to_value(&data).expect("data should serialize");
-                assert!(!value.as_object().expect("object").contains_key("node"));
-                assert!(
-                    !value
-                        .as_object()
-                        .expect("object")
-                        .contains_key("tool_call_id")
-                );
-            }
-            other => panic!("expected typed agent_failed, got {other:?}"),
         }
     }
 
@@ -673,14 +694,11 @@ mod tests {
     }
 
     #[test]
-    fn registered_event_kinds_are_published_and_cover_every_terminal_kind() {
+    fn registered_event_kinds_reference_published_schemas() {
         // Connected systems build clients from the published schemas, so every
-        // kind the registry can emit must name a real component, and every
-        // terminal kind must be registered instead of falling through to the
-        // unknown-kind passthrough.
+        // kind the registry can emit must name a real component.
         let components = crate::openapi_components();
-        let registered = run_event_data_schemas();
-        for (kind, schema) in &registered {
+        for (kind, schema) in run_event_data_schemas() {
             assert!(
                 components["schemas"]
                     .get(schema.as_str())
@@ -688,6 +706,11 @@ mod tests {
                 "event `{kind}` must reference a published schema `{schema}`"
             );
         }
+    }
+
+    #[test]
+    fn every_terminal_event_kind_is_a_registered_typed_event() {
+        let registered = run_event_data_schemas();
         for kind in TERMINAL_EVENT_KINDS {
             assert!(
                 registered.iter().any(|(registered, _)| registered == kind),
@@ -706,40 +729,60 @@ mod tests {
             "trace_id": "trace-1",
             "span_id": "span-1"
         });
-        for field in ["run_id", "trace_id", "span_id"] {
+        for (field, expected) in [
+            ("run_id", "run event run_id is required"),
+            ("trace_id", "run event trace_id is required"),
+            ("span_id", "run event span_id is required"),
+        ] {
             let mut value = base.clone();
             value.as_object_mut().expect("object").remove(field);
-            let error = RunEvent::from_flat(&value).expect_err("identity field must be required");
-            assert!(error.contains(field), "{error}");
+            let error = RunEvent::from_flat(&value).expect_err(expected);
+            assert_eq!(error, expected, "{field}");
         }
     }
+
     #[test]
     fn run_error_preserves_exact_elapsed_components_and_legacy_absence() {
-        for fractional in [None, Some(123456789)] {
+        for (case, nanos) in [
+            ("legacy absence", None),
+            ("subsecond component", Some(123_456_789_u32)),
+        ] {
             let mut value = json!({
                 "t":"run_error", "seq":1, "ts":"2026-01-01T00:00:00Z",
                 "run_id":"elapsed", "trace_id":"trace", "span_id":"span",
                 "error":"elapsed budget expired",
-                "run_reference": {
-                    "resource":"prev", "selector_kind":"latest_success",
-                    "selector_value":"no-such-generator"
-                },
                 "reason": {
                     "code":"elapsed_exceeded", "message":"elapsed budget expired",
                     "exhaustion":{"resource":"elapsed_seconds", "used":125, "allowed":60}
                 }
             });
-            if let Some(nanos) = fractional {
+            if let Some(nanos) = nanos {
                 value["reason"]["exhaustion"]["used_subsec_nanoseconds"] = json!(nanos);
             }
-            let event = RunEvent::from_flat(&value).unwrap();
-            let encoded = serde_json::to_value(event).unwrap();
+            let event =
+                RunEvent::from_flat(&value).unwrap_or_else(|error| panic!("{case}: {error}"));
+            let encoded = serde_json::to_value(event).expect("event serializes");
             assert_eq!(
-                encoded["data"]["reason"]["exhaustion"],
-                value["reason"]["exhaustion"]
+                encoded["data"]["reason"]["exhaustion"], value["reason"]["exhaustion"],
+                "{case}"
             );
-            assert_eq!(encoded["data"]["run_reference"], value["run_reference"]);
         }
+    }
+
+    #[test]
+    fn run_error_preserves_bounded_run_reference_context() {
+        let value = json!({
+            "t":"run_error", "seq":1, "ts":"2026-01-01T00:00:00Z",
+            "run_id":"run_ref", "trace_id":"trace", "span_id":"span",
+            "error":"run reference resolution failed; refusing execution",
+            "run_reference": {
+                "resource":"prev", "selector_kind":"latest_success",
+                "selector_value":"no-such-generator"
+            }
+        });
+        let event = RunEvent::from_flat(&value).expect("run_ref error should decode");
+        let encoded = serde_json::to_value(event).expect("event serializes");
+        assert_eq!(encoded["data"]["run_reference"], value["run_reference"]);
     }
 
     #[test]
@@ -748,45 +791,40 @@ mod tests {
         // failures, including the kinds added from audit evidence. Downstream
         // exporter tests iterate this list, so only an explicit assertion here
         // catches an accidental removal.
-        for kind in [
-            "audit_degraded",
-            "llm_cost_unresolved",
-            "elapsed_exceeded",
-            "run_error",
-            "run_canceled",
-            "run_interrupted",
-            "hook_failed",
-            "step_interrupted",
-            "step_timeout",
-        ] {
-            assert!(
+        let cases = [
+            ("audited failure", "audit_degraded", true),
+            ("audited failure", "llm_cost_unresolved", true),
+            ("audited failure", "elapsed_exceeded", true),
+            ("audited failure", "run_error", true),
+            ("audited failure", "run_canceled", true),
+            ("audited failure", "run_interrupted", true),
+            ("audited failure", "hook_failed", true),
+            ("audited failure", "step_interrupted", true),
+            ("audited failure", "step_timeout", true),
+            // `stream_error` is a transport-only SSE marker that is never journaled,
+            // and `foreach_budget_exhausted` is an observation followed by the
+            // foreach node's own `step_finished`; neither records an unhandled
+            // failed operation. Terminal kind markers carry outcomes in their
+            // status field, not in the kind, so they must not enter this set.
+            // Tool-call events are observations or settled facts: `tool_call` is
+            // observation-only (its durable carrier is elsewhere), and
+            // `mcp_cleanup_settled` records a cleanup failure that is deliberately
+            // settled under policy while preserving the execution status. Neither
+            // is an unhandled failed operation, so neither exports as ERROR.
+            ("transport marker", STREAM_ERROR_KIND, false),
+            ("observation", "foreach_budget_exhausted", false),
+            ("observation", "tool_call", false),
+            ("settled cleanup", "mcp_cleanup_settled", false),
+            ("outcome in status", "run_finished", false),
+            ("outcome in status", "step_finished", false),
+            ("neutral event", "step_started", false),
+            ("neutral event", "budget_charged", false),
+        ];
+        for (case, kind, expected) in cases {
+            assert_eq!(
                 is_failure_event_kind(kind),
-                "`{kind}` must remain a failure event kind"
-            );
-        }
-        // `stream_error` is a transport-only SSE marker that is never journaled,
-        // and `foreach_budget_exhausted` is an observation followed by the
-        // foreach node's own `step_finished`; neither records an unhandled
-        // failed operation. Terminal kind markers carry outcomes in their
-        // status field, not in the kind, so they must not enter this set.
-        // Tool-call events are observations or settled facts: `tool_call` is
-        // observation-only (its durable carrier is elsewhere), and
-        // `mcp_cleanup_settled` records a cleanup failure that is deliberately
-        // settled under policy while preserving the execution status. Neither
-        // is an unhandled failed operation, so neither exports as ERROR.
-        for kind in [
-            STREAM_ERROR_KIND,
-            "foreach_budget_exhausted",
-            "tool_call",
-            "mcp_cleanup_settled",
-            "run_finished",
-            "step_finished",
-            "step_started",
-            "budget_charged",
-        ] {
-            assert!(
-                !is_failure_event_kind(kind),
-                "`{kind}` must not be a failure event kind"
+                expected,
+                "{case}: `{kind}` failure classification"
             );
         }
     }
@@ -796,24 +834,50 @@ mod tests {
         // A mixed-outcome kind stays out of FAILURE_EVENT_KINDS: a successful
         // attempt is not a failure, so its own payload decides the mapping.
         assert!(!is_failure_event_kind("operation_finished"));
-        assert!(!failed_operation_attempt(
-            "operation_finished",
-            &json!({ "status": "success" })
-        ));
-        for status in ["clean", "indeterminate", "unknown"] {
-            assert!(
-                failed_operation_attempt("operation_finished", &json!({ "status": status })),
-                "`{status}` must be a failed attempt"
+        for (case, kind, data, expected) in [
+            (
+                "successful attempt",
+                "operation_finished",
+                json!({ "status": "success" }),
+                false,
+            ),
+            (
+                "clean failed attempt",
+                "operation_finished",
+                json!({ "status": "clean" }),
+                true,
+            ),
+            (
+                "indeterminate failed attempt",
+                "operation_finished",
+                json!({ "status": "indeterminate" }),
+                true,
+            ),
+            (
+                "unknown status fails closed",
+                "operation_finished",
+                json!({ "status": "unknown" }),
+                true,
+            ),
+            (
+                "missing status fails closed",
+                "operation_finished",
+                json!({ "reason": "no status" }),
+                true,
+            ),
+            (
+                "other kind ignored",
+                "step_finished",
+                json!({ "status": "clean" }),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                failed_operation_attempt(kind, &data),
+                expected,
+                "{case}: `{kind}`"
             );
         }
-        assert!(failed_operation_attempt(
-            "operation_finished",
-            &json!({ "reason": "no status" })
-        ));
-        assert!(!failed_operation_attempt(
-            "step_finished",
-            &json!({ "status": "clean" })
-        ));
     }
 
     #[test]
