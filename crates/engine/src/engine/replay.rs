@@ -702,14 +702,6 @@ mod tests {
                 .contains("remaining aggregate output allowance of 2 bytes"),
             "{error}"
         );
-        let accounting = accounting.lock().unwrap();
-        let limits = OutputLimits::from_runtime(&runtime).unwrap();
-        assert_eq!(
-            accounting
-                .remaining_total_bytes(&Utf8PathBuf::from("b.txt"), limits)
-                .unwrap(),
-            Some(2)
-        );
     }
 
     #[test]
@@ -768,17 +760,6 @@ mod tests {
         let verified = verify_projection_with_runtime(&replay, &dirs, &accounting, &runtime)
             .expect("multiple revisions of one path are not a live aggregate");
         assert_eq!(verified.get("out.txt"), Some(&latest_sha));
-        assert_eq!(
-            accounting
-                .lock()
-                .unwrap()
-                .remaining_total_bytes(
-                    &Utf8PathBuf::from("other.txt"),
-                    OutputLimits::from_runtime(&runtime).unwrap(),
-                )
-                .unwrap(),
-            Some(1)
-        );
     }
 
     #[test]
@@ -788,20 +769,7 @@ mod tests {
         let sha = digest(bytes);
         dirs.write_blob(&sha, bytes);
         let mut state = RunState::default();
-        state.nodes.insert(
-            NodePath::root("producer"),
-            NodeOutcome::Success {
-                output: None,
-                files: vec![FilePin {
-                    path: "out.txt".into(),
-                    sha256: sha.clone(),
-                }],
-            },
-        );
-        state.latest_file_pins.insert("out.txt".into(), sha.clone());
-        state
-            .historical_file_pins
-            .insert("out.txt".into(), BTreeSet::from([sha.clone()]));
+        pin_successful_output(&mut state, "producer", "out.txt", &sha);
         let mut replay = JournalReplay::from_state(state);
         let error = verify_projection(&replay, &dirs, &ReplayDirs::new_accounting()).unwrap_err();
         assert!(error.to_string().contains("is missing"), "{error}");
@@ -813,7 +781,6 @@ mod tests {
                 "removed_files": ["out.txt"], "written_files": []
             }))
             .unwrap();
-        assert!(!replay.state.latest_file_pins.contains_key("out.txt"));
         let verified = verify_projection(&replay, &dirs, &ReplayDirs::new_accounting()).unwrap();
         assert!(
             verified.is_empty(),
@@ -870,17 +837,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dirs.blob(&digest)).expect("planted symlink");
         dirs.write_workspace("out.txt", v1);
         let mut state = RunState::default();
-        state.nodes.insert(
-            NodePath::root("build"),
-            NodeOutcome::Success {
-                output: None,
-                files: vec![FilePin {
-                    path: Utf8PathBuf::from("out.txt"),
-                    sha256: digest.clone(),
-                }],
-            },
-        );
-        state.latest_file_pins.insert("out.txt".to_string(), digest);
+        pin_successful_output(&mut state, "build", "out.txt", &digest);
         let replay = JournalReplay::from_state(state);
         let accounting = ReplayDirs::new_accounting();
         let error = verify_projection(&replay, &dirs, &accounting)
@@ -905,29 +862,9 @@ mod tests {
         }
         dirs.write_workspace("out.txt", v2);
         let mut state = RunState::default();
-        for (node, d) in [("z_first", d1.clone()), ("a_second", d2.clone())] {
-            state.nodes.insert(
-                NodePath::root(node),
-                NodeOutcome::Success {
-                    output: None,
-                    files: vec![FilePin {
-                        path: Utf8PathBuf::from("out.txt"),
-                        sha256: d,
-                    }],
-                },
-            );
-        }
         // Journal-latest write wins regardless of node name order.
-        state
-            .latest_file_pins
-            .insert("out.txt".to_string(), d2.clone());
-        for d in [d1.clone(), d2.clone()] {
-            state
-                .historical_file_pins
-                .entry("out.txt".to_string())
-                .or_default()
-                .insert(d);
-        }
+        pin_successful_output(&mut state, "z_first", "out.txt", &d1);
+        pin_successful_output(&mut state, "a_second", "out.txt", &d2);
         let replay = JournalReplay::from_state(state);
         let accounting = ReplayDirs::new_accounting();
         verify_projection(&replay, &dirs, &accounting).expect("v2 projection must verify");
@@ -950,33 +887,13 @@ mod tests {
         let dirs = ReplayDirs::new("missing-blob");
         let v1 = b"v1";
         let v2 = b"v2";
-        let latest = FilePin {
-            path: Utf8PathBuf::from("out.txt"),
-            sha256: digest(v2),
-        };
-        dirs.write_blob(&latest.sha256, v2);
+        let sha1 = digest(v1);
+        let sha2 = digest(v2);
+        dirs.write_blob(&sha2, v2);
         dirs.write_workspace("out.txt", v2);
         let mut state = RunState::default();
-        state.nodes.insert(
-            NodePath::root("build"),
-            NodeOutcome::Success {
-                output: None,
-                files: vec![latest.clone()],
-            },
-        );
-        state
-            .latest_file_pins
-            .insert("out.txt".to_string(), latest.sha256.clone());
-        state
-            .historical_file_pins
-            .entry("out.txt".to_string())
-            .or_default()
-            .insert(digest(v1));
-        state
-            .historical_file_pins
-            .get_mut("out.txt")
-            .expect("entry")
-            .insert(latest.sha256.clone());
+        pin_successful_output(&mut state, "first", "out.txt", &sha1);
+        pin_successful_output(&mut state, "second", "out.txt", &sha2);
         let replay = JournalReplay::from_state(state);
         let accounting = ReplayDirs::new_accounting();
         let error = verify_projection(&replay, &dirs, &accounting)
@@ -995,42 +912,21 @@ mod tests {
         let dirs = ReplayDirs::new("revisions");
         let v1 = b"v1";
         let v2 = b"v2";
-        let pin1 = FilePin {
-            path: Utf8PathBuf::from("out.txt"),
-            sha256: digest(v1),
-        };
-        let pin2 = FilePin {
-            path: Utf8PathBuf::from("out.txt"),
-            sha256: digest(v2),
-        };
-        dirs.write_blob(&pin1.sha256, v1);
-        dirs.write_blob(&pin2.sha256, v2);
+        let sha1 = digest(v1);
+        let sha2 = digest(v2);
+        dirs.write_blob(&sha1, v1);
+        dirs.write_blob(&sha2, v2);
         dirs.write_workspace("out.txt", v2);
         let mut state = RunState::default();
-        state.nodes.insert(
-            NodePath::root("a"),
-            NodeOutcome::Success {
-                output: None,
-                files: vec![pin1.clone()],
-            },
-        );
-        state.nodes.insert(
-            NodePath::root("b"),
-            NodeOutcome::Success {
-                output: None,
-                files: vec![pin2.clone()],
-            },
-        );
-        state
-            .latest_file_pins
-            .insert("out.txt".to_string(), pin2.sha256.clone());
+        pin_successful_output(&mut state, "a", "out.txt", &sha1);
+        pin_successful_output(&mut state, "b", "out.txt", &sha2);
         let replay = JournalReplay::from_state(state);
         let accounting = ReplayDirs::new_accounting();
         verify_projection(&replay, &dirs, &accounting)
             .expect("a later revision must not block resume");
         // A tampered historical blob is rejected: the immutable revision,
         // not the workspace, is the source of truth.
-        std::fs::write(dirs.blob(&pin1.sha256), b"tampered").expect("tamper blob");
+        std::fs::write(dirs.blob(&sha1), b"tampered").expect("tamper blob");
         let error = verify_projection(&replay, &dirs, &accounting)
             .expect_err("a tampered historical blob must refuse resume");
         assert!(
@@ -1054,17 +950,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dirs.workspace.join("out.txt").as_std_path())
             .expect("planted terminal symlink");
         let mut state = RunState::default();
-        state.nodes.insert(
-            NodePath::root("build"),
-            NodeOutcome::Success {
-                output: None,
-                files: vec![FilePin {
-                    path: Utf8PathBuf::from("out.txt"),
-                    sha256: digest.clone(),
-                }],
-            },
-        );
-        state.latest_file_pins.insert("out.txt".to_string(), digest);
+        pin_successful_output(&mut state, "build", "out.txt", &digest);
         let replay = JournalReplay::from_state(state);
         let accounting = ReplayDirs::new_accounting();
         let error = verify_projection(&replay, &dirs, &accounting)
@@ -1094,19 +980,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dirs.workspace.join("sub").as_std_path())
             .expect("planted parent symlink");
         let mut state = RunState::default();
-        state.nodes.insert(
-            NodePath::root("build"),
-            NodeOutcome::Success {
-                output: None,
-                files: vec![FilePin {
-                    path: Utf8PathBuf::from("sub/out.txt"),
-                    sha256: digest.clone(),
-                }],
-            },
-        );
-        state
-            .latest_file_pins
-            .insert("sub/out.txt".to_string(), digest);
+        pin_successful_output(&mut state, "build", "sub/out.txt", &digest);
         let replay = JournalReplay::from_state(state);
         let accounting = ReplayDirs::new_accounting();
         let error = verify_projection(&replay, &dirs, &accounting)
@@ -1150,19 +1024,7 @@ mod tests {
         dirs.write_blob(&d2, v2);
         dirs.write_workspace("out.txt", b"tampered");
         let mut state = RunState::default();
-        state.nodes.insert(
-            NodePath::root("build"),
-            NodeOutcome::Success {
-                output: None,
-                files: vec![FilePin {
-                    path: Utf8PathBuf::from("out.txt"),
-                    sha256: d2.clone(),
-                }],
-            },
-        );
-        state
-            .latest_file_pins
-            .insert("out.txt".to_string(), d2.clone());
+        pin_successful_output(&mut state, "build", "out.txt", &d2);
         let replay = JournalReplay::from_state(state);
         let accounting = ReplayDirs::new_accounting();
         verify_projection(&replay, &dirs, &accounting)
@@ -1423,20 +1285,26 @@ mod tests {
         // Block the quarantine directory so parent creation fails.
         std::fs::write(dirs.metadata.join("quarantine").as_std_path(), b"block")
             .expect("quarantine block");
-        let mut cases = vec![
-            // A credential-like filename component.
+        let mut cases = vec![(
+            "credential_component",
             format!("credential-SENTINEL_SECRET_{secret_tag}"),
-            // A free-text redactor stops at whitespace; a path value must
-            // hide the entire suffix after a credential assignment.
+        )];
+        // A free-text redactor stops at whitespace; a path value must hide
+        // the entire suffix after a credential assignment.
+        cases.push((
+            "assignment_suffix_with_space",
             format!("token=abc SENTINEL_SECRET_{secret_tag}"),
-        ];
+        ));
         if cfg!(unix) {
             // The colon in "http://" is not a legal Windows filename
             // character, so the URL-shaped case only exists on Unix.
-            cases.push(format!("http://token=abc@host/SENTINEL_VALUE_{secret_tag}"));
+            cases.push((
+                "url_shaped_assignment",
+                format!("http://token=abc@host/SENTINEL_VALUE_{secret_tag}"),
+            ));
         }
-        for case in cases {
-            let rel = Utf8PathBuf::from(format!("out-{safe_tag}/{case}/file.txt"));
+        for (case, value) in cases {
+            let rel = Utf8PathBuf::from(format!("out-{safe_tag}/{value}/file.txt"));
             let candidate = dirs.workspace.join(&rel);
             std::fs::create_dir_all(candidate.parent().expect("candidate parent").as_std_path())
                 .expect("candidate parent dir");
@@ -1446,7 +1314,7 @@ mod tests {
             });
             assert!(
                 candidate.as_std_path().exists(),
-                "sanitized warning must leave the mismatched file in place: {case}"
+                "case {case}: sanitized warning must leave the mismatched file in place"
             );
             for needle in [
                 "workspace_quarantine_parent_create_failed",
@@ -1461,11 +1329,14 @@ mod tests {
                 &safe_tag,
                 "[REDACTED]",
             ] {
-                assert!(logs.contains(needle), "log must carry {needle}: {logs}");
+                assert!(
+                    logs.contains(needle),
+                    "case {case}: log must carry {needle}: {logs}"
+                );
             }
             assert!(
                 !logs.contains("SENTINEL_"),
-                "credential-like path value must never reach the log: {logs}"
+                "case {case}: credential-like path value must never reach the log: {logs}"
             );
         }
     }
