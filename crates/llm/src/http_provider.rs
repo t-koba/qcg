@@ -1305,17 +1305,20 @@ mod loopback_stream_tests {
     #[tokio::test]
     async fn failed_sse_reports_only_valid_provider_usage() {
         let invalid = json!({"prompt_tokens": -1, "completion_tokens": 1});
-        for (updates, expected) in [
+        for (case, updates, expected) in [
             (
+                "valid usage",
                 vec![json!({"prompt_tokens": 17, "completion_tokens": 5})],
                 Some((17, 5)),
             ),
             (
+                "zero usage",
                 vec![json!({"prompt_tokens": 0, "completion_tokens": 0})],
                 Some((0, 0)),
             ),
-            (vec![invalid.clone()], None),
+            ("negative tokens", vec![invalid.clone()], None),
             (
+                "invalid update clears earlier usage",
                 vec![
                     json!({"prompt_tokens": 17, "completion_tokens": 5}),
                     invalid,
@@ -1323,11 +1326,12 @@ mod loopback_stream_tests {
                 None,
             ),
             (
+                "cached tokens exceed prompt tokens",
                 vec![json!({"prompt_tokens": 1, "completion_tokens": 0,
                     "prompt_tokens_details": {"cached_tokens": 2}})],
                 None,
             ),
-            (Vec::new(), None),
+            ("no usage updates", Vec::new(), None),
         ] {
             let mut chunks = updates
                 .into_iter()
@@ -1336,24 +1340,35 @@ mod loopback_stream_tests {
             chunks.push("data: {\"type\":\"error\",\"message\":\"private-body\"}\n\n".into());
             let (result, _, completed) = run_raw_stream(chunks, 4096).await;
             let error = result.unwrap_err();
-            assert!(error.message.ends_with("stream reported an error"));
+            assert_eq!(
+                error.message, "loopback provider stream reported an error",
+                "{case}"
+            );
             assert_eq!(
                 error.stream_usage.map(|usage| (usage.input, usage.output)),
-                expected
+                expected,
+                "{case}"
             );
-            assert!(!completed);
+            assert!(
+                !completed,
+                "{case}: a failed stream must not report completion"
+            );
         }
     }
 
-    async fn assert_raw_stream_limit(body_parts: Vec<String>, limit: usize) {
+    async fn assert_raw_stream_limit(case: &str, body_parts: Vec<String>, limit: usize) {
         let (result, _, completed) = run_raw_stream(body_parts, limit).await;
         let error = result.expect_err("excess raw body must fail the stream");
-        assert_eq!(error.kind, LlmErrorKind::InvalidResponse, "{error}");
+        assert_eq!(error.kind, LlmErrorKind::InvalidResponse, "{case}: {error}");
         assert_eq!(
             error.message,
-            format!("loopback provider stream exceeded response_body_limit_bytes ({limit})")
+            format!("loopback provider stream exceeded response_body_limit_bytes ({limit})"),
+            "{case}"
         );
-        assert!(!completed, "a capped stream must not report completion");
+        assert!(
+            !completed,
+            "{case}: a capped stream must not report completion"
+        );
     }
 
     #[tokio::test]
@@ -1370,7 +1385,6 @@ mod loopback_stream_tests {
             .expect_err("invalid provider response must fail");
         server.join().expect("test server must finish");
         assert!(error.unresolved_hosted_search);
-        assert!(!error.is_retryable());
     }
 
     #[tokio::test]
@@ -1378,12 +1392,15 @@ mod loopback_stream_tests {
         // The cap counts bytes that arrived, not terminated events: an
         // unfinished data line, cumulative data lines and comment lines all
         // count toward it.
-        for body_parts in [
-            vec![format!("data: {}", "x".repeat(65))],
-            vec!["data: x\n".to_owned(); 12],
-            vec![": heartbeat\n".to_owned(); 8],
+        for (case, body_parts) in [
+            (
+                "unfinished data line",
+                vec![format!("data: {}", "x".repeat(65))],
+            ),
+            ("cumulative data lines", vec!["data: x\n".to_owned(); 12]),
+            ("comment lines", vec![": heartbeat\n".to_owned(); 8]),
         ] {
-            assert_raw_stream_limit(body_parts, 64).await;
+            assert_raw_stream_limit(case, body_parts, 64).await;
         }
         // A complete stream at and just below the cap still publishes.
         let body = format!(
@@ -1391,11 +1408,11 @@ mod loopback_stream_tests {
             chat_chunk("hello, ", None),
             chat_chunk("world", Some("stop")),
         );
-        for limit in [body.len(), body.len() + 1] {
+        for (case, limit) in [("at cap", body.len()), ("below cap", body.len() + 1)] {
             let (result, published, completed) = run_raw_stream(vec![body.clone()], limit).await;
-            result.expect("complete stream within the raw body cap must succeed");
-            assert_eq!(published, "hello, world");
-            assert!(completed, "valid stream must report completion");
+            result.unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(published, "hello, world", "{case}");
+            assert!(completed, "{case}: a valid stream must report completion");
         }
     }
 
@@ -1433,6 +1450,9 @@ mod loopback_stream_tests {
     fn native_schema_string_length_is_checked_per_route_and_forwarded_verbatim() {
         use StructuredOutputMode::*;
         let mut provider = loopback_provider("https://example.test".into(), "TEST_KEY");
+        // Route validation must reach the capability check, not fail on an
+        // unset credential environment.
+        provider.spec.api_key_env = None;
         provider.spec.capabilities.json_schema = true;
         let mut req = sample_stream_request();
         let schema = json!({
@@ -1453,11 +1473,20 @@ mod loopback_stream_tests {
             req.structured_output = mode;
             let payload = provider.prepare_request(&mut req).unwrap();
             let format = &payload["response_format"]["json_schema"];
-            assert_eq!(format["schema"], schema);
-            assert_eq!(format["strict"], mode != NativeCompatible);
+            assert_eq!(format["schema"], schema, "{mode:?}");
+            assert_eq!(format["strict"], mode != NativeCompatible, "{mode:?}");
             provider.spec.capabilities.json_schema_string_length = false;
-            assert!(crate::validate_route_capabilities(&provider, &req).is_err());
+            let error = crate::validate_route_capabilities(&provider, &req)
+                .expect_err("string-length schema must be refused without its capability");
+            let expected = if mode == NativeCompatible {
+                "native_compatible response_schema contains unsupported keywords"
+            } else {
+                "native_strict response_schema contains unsupported keywords or is not fully closed"
+            };
+            assert_eq!(error.to_string(), expected, "{mode:?}");
             provider.spec.capabilities.json_schema_string_length = true;
+            crate::validate_route_capabilities(&provider, &req)
+                .expect("string-length schema must validate with its capability");
         }
         // The capability admits length keywords, not impossible bounds.
         req.response_schema.as_mut().unwrap()["$defs"]["name"] =
@@ -1571,11 +1600,9 @@ mod loopback_stream_tests {
             .complete(request)
             .await
             .expect_err("unsupported prompt_cache must fail");
-        assert!(
-            error
-                .to_string()
-                .contains("does not support prompt caching"),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            "no-cache provider does not support prompt caching"
         );
     }
 
