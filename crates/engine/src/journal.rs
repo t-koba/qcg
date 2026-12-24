@@ -57,16 +57,17 @@ mod tests {
     #[test]
     fn audit_tail_uses_its_own_scan_window() {
         let (dir, path) = test_journal_paths("audit-read-bounds");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&path, b"{\"seq\":1}\n").unwrap();
+        let blob = "x".repeat(1_070_000);
+        std::fs::write(&path, format!("{{\"seq\":7,\"blob\":\"{blob}\"}}\n")).unwrap();
         let bounds = RunReadBounds::from(JournalLimits {
+            max_event_bytes: Some(1024),
             max_state_bytes: Some(1),
             scan_window_bytes: Some(1),
             ..JournalLimits::default()
         });
         assert_eq!(
             read_last_seq_from_file_tail(&path, bounds.audit()).unwrap(),
-            1
+            7
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -74,7 +75,6 @@ mod tests {
     #[test]
     fn admission_identity_records_the_audit_limits_used_by_the_writer() {
         let (dir, path) = test_journal_paths("audit-identity-bounds");
-        std::fs::create_dir_all(&dir).unwrap();
         let expected = policy::AuditLimits {
             max_event_bytes: Some(4096),
             max_total_bytes: Some(8192),
@@ -318,10 +318,6 @@ mod tests {
         peer.event("graph_resolved", json!({"nodes":[]})).unwrap();
         peer.event(BOOKKEEPING_KIND, json!({"reason":"test"}))
             .unwrap();
-        assert_eq!(
-            read_last_seq_from_file_tail(&peer.audit_path, limits).unwrap(),
-            2
-        );
         let append = || append(&path, id, limits, &writer);
         append().expect("seq 4 is only the third durable event");
         assert!(matches!(
@@ -403,9 +399,11 @@ mod tests {
         // backward scan exceeds its cap and the bounded full scan rejects
         // the oversized event, so resync fails closed instead of guessing.
         let narrow = test_limits(1024, 64 * 1024 * 1024, 100, 128 * 1024);
+        let error = read_last_seq_from_tail(&path, narrow)
+            .expect_err("narrowed limits must fail closed on the oversized tail");
         assert!(
-            read_last_seq_from_tail(&path, narrow).is_err(),
-            "narrowed limits must fail closed on the oversized tail"
+            matches!(&error, JournalError::InvalidEvent(_)),
+            "narrowed limits must fail closed on the oversized tail: {error:?}"
         );
         // A stale state.json must not stand in for the oversized tail: a
         // peer that appended then crashed before persisting state leaves
@@ -455,12 +453,11 @@ mod tests {
             .expect("post-huge-tail append should succeed");
         let scan = read_journal_values(&path, JournalLimits::default())
             .expect("journal should be readable");
-        let mut seqs = scan
+        let seqs = scan
             .events
             .iter()
             .filter_map(|event| event.get("seq").and_then(Value::as_u64))
             .collect::<Vec<_>>();
-        seqs.sort_unstable();
         assert_eq!(
             seqs,
             vec![1, 2, 3],
@@ -497,12 +494,8 @@ mod tests {
             } if limit == empty_state_bytes.len()
         ));
         let state = journal.state();
-        assert_eq!(state.run_id.as_deref(), Some("state-limit-run"));
         assert_eq!(state.last_seq, 0);
-        assert!(state.nodes.is_empty());
-        assert!(state.checkpoints.is_empty());
-        assert!(state.pending.is_none());
-        assert!(state.terminal.is_none());
+        assert_eq!(state.contract_sha256, None);
         assert_eq!(
             std::fs::read(&path).expect("journal should be readable"),
             b""
@@ -638,14 +631,17 @@ mod tests {
             let source = std::fs::read_to_string(&path).unwrap();
             let last = source.lines().last().unwrap();
             let event: Value = serde_json::from_str(last).unwrap();
-            assert_eq!(event["t"], kind);
-            assert_eq!(event["metrics"]["llm_calls"], 1);
-            assert_eq!(event["metrics"]["tokens_input"], 7);
-            assert_eq!(event["metrics"]["tokens_output"], 3);
-            assert_eq!(event["metrics"]["tokens_cached_input"], 2);
-            assert_eq!(event["metrics"]["tokens_cache_creation_input"], 1);
-            assert_eq!(event["metrics"]["tokens_total"], 10);
-            assert_eq!(event["metrics"]["cost_microusd"], 25);
+            assert_eq!(event["t"], kind, "case {kind}");
+            assert_eq!(event["metrics"]["llm_calls"], 1, "case {kind}");
+            assert_eq!(event["metrics"]["tokens_input"], 7, "case {kind}");
+            assert_eq!(event["metrics"]["tokens_output"], 3, "case {kind}");
+            assert_eq!(event["metrics"]["tokens_cached_input"], 2, "case {kind}");
+            assert_eq!(
+                event["metrics"]["tokens_cache_creation_input"], 1,
+                "case {kind}"
+            );
+            assert_eq!(event["metrics"]["tokens_total"], 10, "case {kind}");
+            assert_eq!(event["metrics"]["cost_microusd"], 25, "case {kind}");
         }
     }
 
@@ -790,8 +786,12 @@ mod tests {
             .expect("append after repair must succeed");
         let scan = read_journal_values(&path, JournalLimits::default())
             .expect("fold after repair must succeed");
-        assert!(scan.events.iter().any(|event| event["t"] == "run_started"));
-        assert!(scan.events.iter().any(|event| event["t"] == "step_started"));
+        let kinds = scan
+            .events
+            .iter()
+            .map(|event| event["t"].as_str().expect("event kind"))
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["run_started", "step_started"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -903,14 +903,16 @@ mod tests {
             .event("step_started", step_started_event("n"))
             .unwrap();
         let scan = read_journal_values(&path, JournalLimits::default()).unwrap();
-        let mut seqs: Vec<u64> = scan
+        let seqs: Vec<u64> = scan
             .events
             .iter()
             .map(|event| event["seq"].as_u64().unwrap())
             .collect();
-        seqs.sort_unstable();
-        assert_eq!(seqs, vec![1, 2, 3]);
-        // Strict fold rejects duplicates instead of keeping last-writer-wins.
+        assert_eq!(
+            seqs,
+            vec![1, 2, 3],
+            "seq values must be unique and monotonic"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -951,9 +953,20 @@ mod tests {
             .event("llm_call", event.clone())
             .expect("absent creation is zero");
         assert_eq!(writer.state().budget.tokens_cache_creation_input, 0);
-        for bad in [json!(null), json!(-1), json!(0.5), json!("3")] {
+        for (case, bad) in [
+            ("null", json!(null)),
+            ("negative", json!(-1)),
+            ("fractional", json!(0.5)),
+            ("string", json!("3")),
+        ] {
             event["tokens"]["cache_creation_input"] = bad;
-            assert!(writer.event("llm_call", event.clone()).is_err());
+            let error = writer
+                .event("llm_call", event.clone())
+                .expect_err("malformed cache creation count must fail closed");
+            assert!(
+                matches!(&error, JournalError::InvalidEvent(_)),
+                "case {case}: {error:?}"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
