@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -485,6 +485,53 @@ async fn other_package_test() {}
     ],
   };
   assert.deepEqual(declaredOutsideTests(metadata, ["scoped"]), new Set(["other_package_test"]));
+});
+
+test("matrix wrapper passes each scoped package to Cargo separately", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "capability-multi-package-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scripts = join(root, "scripts");
+  const docs = join(root, "docs");
+  const crates = join(root, "crates");
+  const bin = join(root, "bin");
+  mkdirSync(scripts);
+  mkdirSync(docs);
+  mkdirSync(crates);
+  mkdirSync(bin);
+  for (const file of ["check-capability-matrix.sh", "check-capabilities.mjs"])
+    copyFileSync(new URL(file, import.meta.url), join(scripts, file));
+  const wrapper = join(scripts, "check-capability-matrix.sh");
+  writeFileSync(
+    join(docs, "capability-matrix.md"),
+    "| A | engine contract | `engine::tests::engine_case` |\n| B | service contract | `service::tests::service_case` |\n",
+  );
+  writeFileSync(join(crates, ".keep"), "");
+  const metadata = join(root, "metadata.json");
+  const listing = join(root, "listing.txt");
+  const cargoLog = join(root, "cargo-args.log");
+  writeFileSync(metadata, JSON.stringify({ packages: [] }));
+  writeFileSync(listing, "engine::tests::engine_case: test\nservice::tests::service_case: test\n");
+  const fakeCargo = join(bin, "cargo");
+  writeFileSync(
+    fakeCargo,
+    `#!/bin/sh\nprintf 'CALL\\n' >> "$CARGO_ARGS_LOG"\nprintf '<%s>\\n' "$@" >> "$CARGO_ARGS_LOG"\nif [ "$1" = metadata ]; then cat "$CARGO_METADATA_FILE"; else cat "$CARGO_LISTING_FILE"; fi\n`,
+    { mode: 0o755 },
+  );
+  const result = spawnSync("bash", [wrapper, "engine", "service"], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      CARGO_ARGS_LOG: cargoLog,
+      CARGO_METADATA_FILE: metadata,
+      CARGO_LISTING_FILE: listing,
+    },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /mapping passed \(2 references\)/);
+  const calls = readFileSync(cargoLog, "utf8");
+  assert.match(calls, /<test>\n<--color>\n<never>\n<-p>\n<engine>\n<-p>\n<service>\n<--locked>/);
 });
 
 test("matrix wrapper requires --all or package names", () => {

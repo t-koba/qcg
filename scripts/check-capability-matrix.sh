@@ -34,7 +34,11 @@ if [[ $all -eq 1 ]]; then
     exit 1
   }
 else
-  cargo test --color never -p "${packages[@]}" --locked --offline --message-format=json -- --list >"$tmp/listing" 2>&1 || {
+  cargo_args=(test --color never)
+  for package in "${packages[@]}"; do
+    cargo_args+=(-p "$package")
+  done
+  cargo "${cargo_args[@]}" --locked --offline --message-format=json -- --list >"$tmp/listing" 2>&1 || {
     cat "$tmp/listing" >&2
     exit 1
   }
