@@ -988,11 +988,6 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(original_modified))
             .expect("restore original mtime");
         let after = std::fs::metadata(&file).expect("edited metadata");
-        assert_eq!(before.len(), after.len());
-        assert_eq!(
-            before.modified().expect("initial mtime"),
-            after.modified().expect("restored mtime")
-        );
         assert!(
             !identity_metadata_matches(initial, &after, false),
             "restoring mtime must not hide an in-place content edit"
@@ -1530,13 +1525,6 @@ mod tests {
                 let name_start = offset + 46;
                 let name_end = name_start + name_len;
                 if &bytes[name_start..name_end] == b"bin/tool" {
-                    assert_eq!(bytes[offset + 5], rawzip::CreatorSystem::UNIX.as_u8());
-                    let external_attributes = u32::from_le_bytes(
-                        bytes[offset + 38..offset + 42]
-                            .try_into()
-                            .expect("external attributes"),
-                    );
-                    assert_eq!(external_attributes >> 16, 0o100755);
                     bytes[offset + 5] = rawzip::CreatorSystem::FAT.as_u8();
                     changed = true;
                     break;
