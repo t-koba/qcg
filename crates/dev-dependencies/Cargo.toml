@@ -12,28 +12,52 @@ publish.workspace = true
 # by being present, and the crate's code uses none of them.
 [package.metadata.cargo-machete]
 ignored = [
+    "bitflags",
     "chrono",
+    "digest",
+    "digest-0-10",
+    "form_urlencoded",
     "futures",
+    "futures-io",
     "futures-util",
+    "generic-array",
+    "hashbrown",
     "hyper-rustls",
     "hyper-util",
+    "indexmap",
+    "lazy_static",
+    "log",
+    "num",
+    "num-bigint",
+    "num-traits",
     "proc-macro2",
     "process-wrap",
     "quote",
+    "regex-automata",
+    "regex-syntax",
     "reqwest",
     "rmcp",
     "serde",
+    "serde_core",
     "serde_json",
+    "sha2",
+    "slab",
     "sse-stream",
+    "subtle",
     "syn",
     "syn3",
     "tokio",
     "tokio-stream",
     "tokio-util",
+    "toml_datetime",
+    "toml_parser",
     "tower",
     "tower-http",
+    "tracing-core",
+    "unicode-normalization",
     "url",
     "uuid",
+    "winnow",
 ]
 
 # Dev-only feature unification. Every workspace member uses this crate as a
@@ -114,6 +138,35 @@ tower-http = { workspace = true, features = ["cors", "default", "follow-redirect
 url = { workspace = true, features = ["default", "serde", "std"] }
 uuid = { workspace = true, features = ["default", "rng", "serde", "std", "v4", "v7"] }
 
+# Second wave: shared crates found still resolving to per-package feature
+# sets across selections (their unions below are the features enabled
+# anywhere in the workspace test graphs). digest and sha2 each appear in
+# two locked versions, so the older lines are renamed deps.
+bitflags = { version = "2", features = ["std"] }
+digest = { version = "0.11", features = ["alloc", "block-api", "default", "mac", "oid"] }
+digest-0-10 = { package = "digest", version = "0.10", features = ["alloc", "const-oid", "core-api", "default", "mac", "oid", "std", "subtle"] }
+form_urlencoded = { version = "1", features = ["alloc", "default", "std"] }
+futures-io = { version = "0.3", features = ["default", "std"] }
+generic-array = { version = "0.14", features = ["more_lengths", "zeroize"] }
+hashbrown = { version = "0.17", features = ["allocator-api2", "default", "default-hasher", "equivalent", "inline-more", "raw-entry"] }
+indexmap = { version = "2", features = ["default", "serde", "std"] }
+lazy_static = { version = "1", features = ["spin", "spin_no_std"] }
+log = { version = "0.4", features = ["alloc", "std"] }
+num = { version = "0.4", features = ["default", "num-bigint", "std"] }
+num-bigint = { version = "0.4", features = ["default", "std"] }
+num-traits = { version = "0.2", features = ["default", "i128", "libm", "std"] }
+regex-syntax = { version = "0.8", features = ["default", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
+regex-automata = { version = "0.4", features = ["alloc", "dfa-build", "dfa-onepass", "dfa-search", "hybrid", "meta", "nfa", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
+serde_core = { version = "1.0", features = ["alloc", "default", "rc", "result", "std"] }
+sha2 = { version = "0.10", features = ["default", "oid", "std"] }
+slab = { version = "0.4", features = ["default", "std"] }
+subtle = { version = "2", features = ["default", "i128", "std"] }
+toml_datetime = { version = "1", features = ["alloc", "default", "serde", "std"] }
+toml_parser = { version = "1", features = ["alloc", "default", "std"] }
+tracing-core = { version = "0.1", features = ["default", "once_cell", "std"] }
+unicode-normalization = { version = "0.1", features = ["default", "std"] }
+winnow = { version = "1", features = ["alloc", "ascii", "binary", "default", "parser", "std"] }
+
 # Build-dependency union for the host context. Proc-macro crates (derive
 # macros, tokio-macros, ...) are host units whose shared dependencies are not
 # unified with the target context above, so without this their compiled forms
@@ -124,3 +177,13 @@ proc-macro2 = { version = "1", features = ["default", "proc-macro"] }
 quote = { version = "1", features = ["default", "proc-macro"] }
 syn = { version = "2", features = ["clone-impls", "default", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
 syn3 = { package = "syn", version = "3", features = ["clone-impls", "default", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
+
+# Host-context copies of the same shared crates (proc-macro/build graphs)
+# unified the same way, so they too compile once per kind of build.
+hashbrown = { version = "0.17", features = ["allocator-api2", "default", "default-hasher", "equivalent", "inline-more", "raw-entry"] }
+indexmap = { version = "2", features = ["default", "serde", "std"] }
+num-bigint = { version = "0.4", features = ["default", "std"] }
+serde = { workspace = true, features = ["alloc", "default", "derive", "rc", "std"] }
+serde_core = { version = "1.0", features = ["alloc", "default", "rc", "result", "std"] }
+regex-syntax = { version = "0.8", features = ["default", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
+toml_datetime = { version = "1", features = ["alloc", "default", "serde", "std"] }
