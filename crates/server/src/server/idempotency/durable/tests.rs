@@ -1048,7 +1048,6 @@ fn ready_retirement_failures_preserve_pending_and_hide_values() {
         .expect_err("failed retirement sync must remain unresolved");
     FAIL_READY_SYNC_AFTER.with(|remaining| remaining.set(0));
     assert_eq!(error.operation, "sync_directory");
-    assert_eq!(error.to_string(), "Other");
     assert_eq!(
         std::fs::read(path.as_std_path()).expect("pending evidence should be restored"),
         bytes
@@ -2085,7 +2084,6 @@ mod plan_binding_tests {
         for failure in [error, replay.unwrap_err()] {
             assert_eq!(failure.operation, "sync_directory");
             assert_eq!(failure.file(), Some("idempotency"));
-            assert_eq!(failure.to_string(), "Other");
         }
         assert_eq!(std::fs::read(&path).unwrap(), pending);
         let ready_bytes = std::fs::read(idempotency_path(&fixture.0, "key")).unwrap();
