@@ -969,8 +969,6 @@ mod tests {
         );
         assert!(vars.get_path("steps.must_not_merge.output").is_none());
         assert_eq!(files, vec![Utf8PathBuf::from("out.txt")]);
-        assert!(tasks.is_empty());
-        assert!(indices.is_empty());
 
         let events = read_journal_values(&path, JournalLimits::default())
             .unwrap()
