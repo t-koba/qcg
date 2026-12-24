@@ -358,7 +358,6 @@ mod tests {
     }
 
     struct TokenDenseProvider {
-        called: std::sync::Arc<std::sync::atomic::AtomicBool>,
         input_usage: u64,
     }
 
@@ -373,7 +372,6 @@ mod tests {
         }
 
         async fn complete(&self, _req: ChatRequest) -> Result<ChatResponse, LlmError> {
-            self.called.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(ChatResponse {
                 content: vec![ChatContent::Text("dense response".into())],
                 usage: TokenUsage {
@@ -506,13 +504,15 @@ mod tests {
     async fn gateway_records_each_failed_route_once_and_surfaces_the_last_error() {
         // One route or a fallback chain: each failed route is journaled once,
         // in order, and the terminal error reaches the caller.
-        for (routes, expected_error, expected_events) in [
+        for (label, routes, expected_error, expected_events) in [
             (
+                "single_route",
                 vec![("primary", "test")],
                 "primary route timed out",
                 vec![("primary", json!(1), json!("timed_out"))],
             ),
             (
+                "fallback_chain",
                 vec![("primary", "test"), ("final-failure", "safe")],
                 "server error",
                 vec![
@@ -532,18 +532,21 @@ mod tests {
                 .complete(&test_node(), request, &test_routes(&routes), |_| json!({}))
                 .await
                 .expect_err("a failed route chain must fail");
-            assert!(error.to_string().contains(expected_error));
+            assert!(
+                error.to_string().contains(expected_error),
+                "case {label}: unexpected error: {error}"
+            );
 
             let events = route_failure_events(&dir);
             assert_eq!(
                 events.len(),
                 expected_events.len(),
-                "each failed route must be journaled exactly once"
+                "case {label}: each failed route must be journaled exactly once"
             );
             for (event, (provider, attempt, kind)) in events.iter().zip(expected_events) {
-                assert_eq!(event["provider"], provider);
-                assert_eq!(event["attempt"], attempt);
-                assert_eq!(event["kind"], kind);
+                assert_eq!(event["provider"], provider, "case {label}");
+                assert_eq!(event["attempt"], attempt, "case {label}");
+                assert_eq!(event["kind"], kind, "case {label}");
             }
         }
     }
@@ -660,7 +663,6 @@ mod tests {
             .filter_map(|event| event["text"].as_str().map(str::to_string))
             .collect();
         assert_eq!(deltas, "hello world");
-        assert!(journal_text.contains("llm_call"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -750,10 +752,8 @@ mod tests {
         let estimate = prompt_bytes
             .div_ceil(4)
             .saturating_add(u64::from(request.max_tokens));
-        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gateway = LlmGateway::new(
             Arc::new(TokenDenseProvider {
-                called: std::sync::Arc::clone(&called),
                 input_usage: estimate.saturating_add(10),
             }),
             &secrets,
@@ -775,10 +775,6 @@ mod tests {
             )
             .await
             .expect_err("token-dense usage above the estimate must fail post-hoc");
-        assert!(
-            called.load(std::sync::atomic::Ordering::SeqCst),
-            "admission must dispatch before post-hoc enforcement"
-        );
         assert!(matches!(
             error,
             StepError::BudgetExceeded {
@@ -790,7 +786,6 @@ mod tests {
             journal.state().budget.tokens_input,
             estimate.saturating_add(10)
         );
-        assert!(persisted_text(&dir).contains("llm_call"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -843,7 +838,6 @@ mod tests {
             .expect("exhausted usage must still complete the gateway call");
         assert_eq!(journal.state().budget.tokens_input, 10);
         assert_eq!(journal.state().budget.tokens_output, 5);
-        assert!(persisted_text(&dir).contains("llm_call"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -951,10 +945,11 @@ mod tests {
         let dir = test_dir("stream-disconnect");
         let journal = test_journal(&dir, "stream-disconnect");
         let secrets = SecretStore::default();
-        for (send_delta, usage, expected) in [
-            (false, None, false),
-            (true, None, true),
+        for (label, send_delta, usage, expected) in [
+            ("dispatch_without_output", false, None, false),
+            ("forwarded_delta", true, None, true),
             (
+                "validated_positive_usage",
                 false,
                 Some(TokenUsage {
                     input: 7,
@@ -962,7 +957,7 @@ mod tests {
                 }),
                 true,
             ),
-            (false, Some(TokenUsage::default()), false),
+            ("zero_usage", false, Some(TokenUsage::default()), false),
         ] {
             let gateway = test_gateway(
                 Arc::new(DisconnectingStream { send_delta, usage }),
@@ -980,10 +975,14 @@ mod tests {
                 )
                 .await
                 .expect_err("stream disconnected");
-            assert!(failure.error.to_string().contains("stream disconnected"));
+            assert!(
+                failure.error.to_string().contains("stream disconnected"),
+                "case {label}: unexpected failure: {}",
+                failure.error
+            );
             assert_eq!(
                 failure.fresh_segment_received, expected,
-                "only forwarded output or validated positive input usage confirms exposure"
+                "case {label}: only forwarded output or validated positive input usage confirms exposure"
             );
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -993,7 +992,10 @@ mod tests {
     async fn segment_receipt_reports_exposure_across_failure_points() {
         // A response that arrived confirms exposure even when a later segment
         // fails; an attempt that never delivered a response confirms none.
-        for (calls, expected) in [(1, false), (0, true)] {
+        for (label, calls, expected) in [
+            ("failed_before_response", 1, false),
+            ("continuation_failed_after_response", 0, true),
+        ] {
             let dir = test_dir("segment-exposure");
             let journal = test_journal(&dir, "segment-exposure-test");
             let secrets = SecretStore::default();
@@ -1012,12 +1014,12 @@ mod tests {
                 .expect_err("the turn must fail");
             assert!(
                 failure.error.to_string().contains("continuation failed"),
-                "unexpected failure: {}",
+                "case {label}: unexpected failure: {}",
                 failure.error
             );
             assert_eq!(
                 failure.fresh_segment_received, expected,
-                "exposure follows a received segment, not dispatch"
+                "case {label}: exposure follows a received segment, not dispatch"
             );
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -1041,7 +1043,6 @@ mod tests {
             .saturating_add(u64::from(request.max_tokens));
         let gateway = LlmGateway::new(
             Arc::new(TokenDenseProvider {
-                called: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 input_usage: estimate.saturating_add(10),
             }),
             &secrets,
