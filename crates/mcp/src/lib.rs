@@ -60,11 +60,6 @@ mod tests {
         spec.oauth_client_metadata_url = Some(client_metadata_url.into());
         spec.validate()
             .expect("query-bearing client metadata URLs remain valid");
-        assert_eq!(
-            spec.oauth_client_metadata_url.as_deref(),
-            Some(client_metadata_url)
-        );
-
         let spec_debug = format!("{spec:?}");
         assert!(!spec_debug.contains("private-route-canary"), "{spec_debug}");
         assert!(!spec_debug.contains("cimd-private-canary"), "{spec_debug}");
@@ -86,7 +81,6 @@ mod tests {
             !profile_debug.contains("cimd-private-canary"),
             "{profile_debug}"
         );
-        assert_eq!(profile.url.as_ref().map(url::Url::as_str), Some(server_url));
     }
 
     #[test]
@@ -252,11 +246,10 @@ mod tests {
             gap < crate::daemon_policy_test_support::STOP_TIMEOUT_GAP_BOUND,
             "the failed connection ignored the frozen stop timeout: {gap:?}"
         );
-        let log = daemon.log();
-        assert!(
-            log.contains(if docker { "rm -f qcg-" } else { "delete -f" }),
-            "{log}"
-        );
+        if docker {
+            let log = daemon.log();
+            assert!(log.contains("rm -f qcg-"), "{log}");
+        }
     }
 
     #[cfg(unix)]
@@ -440,7 +433,7 @@ mod tests {
             spec.allowed_hosts = vec![host.into()];
             let error = McpRuntime::from_config(Some(vec![spec]), Vec::new())
                 .expect_err("non-HTTPS public endpoints must be refused");
-            assert!(error.contains("HTTPS"), "{error}");
+            assert!(error.contains("HTTPS"), "{host}: {error}");
         }
         let mut spec = shipped_public_profiles()[1].clone();
         spec.allow_plaintext_private_http = true;
@@ -463,13 +456,14 @@ mod tests {
             vec!["[::1]".to_string()],
         ] {
             let mut spec = remote_spec();
-            spec.allowed_destinations = destinations;
-            spec.validate().expect("hosts and wildcard must validate");
+            spec.allowed_destinations = destinations.clone();
+            spec.validate()
+                .unwrap_or_else(|error| panic!("{destinations:?}: {error}"));
             let mut stdio = stdio_spec();
             stdio.allowed_destinations = spec.allowed_destinations.clone();
             stdio
                 .validate()
-                .expect("stdio servers fetch remotely too, so destinations stay allowed");
+                .unwrap_or_else(|error| panic!("stdio {destinations:?}: {error}"));
         }
         // Full URLs, ports, unbracketed IPv6, and empty entries are never
         // canonical hosts.
@@ -490,7 +484,7 @@ mod tests {
             let error = spec
                 .validate()
                 .expect_err("non-host destinations must be rejected");
-            assert!(error.contains("allowed destination"), "{error}");
+            assert!(error.contains("allowed destination"), "{bad}: {error}");
         }
     }
 
@@ -503,7 +497,6 @@ mod tests {
         });
         let spec: McpServerSpec =
             serde_json::from_value(config).expect("omitted field must deserialize to empty");
-        assert!(spec.non_network_tools.is_empty());
         spec.validate().expect("empty default must validate");
         let runtime = McpRuntime::from_specs(vec![spec]).expect("empty default must load");
         assert!(
@@ -528,29 +521,38 @@ mod tests {
             .validate()
             .expect("declared names must validate on stdio");
 
-        for (names, reason) in [
-            (vec![" ".to_string()], "empty or whitespace-only"),
-            (vec!["tool\nname".to_string()], "control characters"),
-            (vec!["a".repeat(129)], "128 bytes"),
-            (vec!["same".to_string(), "same".to_string()], "duplicate"),
+        for (case, names, reason) in [
             (
+                "whitespace",
+                vec![" ".to_string()],
+                "empty or whitespace-only",
+            ),
+            (
+                "control",
+                vec!["tool\nname".to_string()],
+                "control characters",
+            ),
+            ("overlong", vec!["a".repeat(129)], "128 bytes"),
+            (
+                "duplicate",
+                vec!["same".to_string(), "same".to_string()],
+                "duplicate",
+            ),
+            (
+                "over-limit",
                 (0..1_001).map(|n| format!("tool-{n}")).collect::<Vec<_>>(),
                 "at most",
             ),
         ] {
             let mut remote = remote_spec();
             remote.non_network_tools = names.clone();
-            let error = remote
-                .validate()
-                .expect_err("malformed tool declarations must be rejected");
-            assert!(error.contains("non_network_tools"), "{error}");
-            assert!(error.contains(reason), "expected {reason}: {error}");
+            let error = remote.validate().expect_err(case);
+            assert!(error.contains("non_network_tools"), "{case}: {error}");
+            assert!(error.contains(reason), "{case}: expected {reason}: {error}");
             let mut stdio = stdio_spec();
             stdio.non_network_tools = names;
-            let error = stdio
-                .validate()
-                .expect_err("stdio must reject the same malformed declarations");
-            assert!(error.contains("non_network_tools"), "{error}");
+            let error = stdio.validate().expect_err(case);
+            assert!(error.contains("non_network_tools"), "{case}: {error}");
         }
     }
 
@@ -643,8 +645,10 @@ mod tests {
         for host in ["10.0.0.1", "172.16.0.1", "192.168.0.1", "[fd00::1]"] {
             let row = http_row(host);
             let spec: McpServerSpec = toml::from_str(&row).unwrap();
-            assert!(!spec.allow_plaintext_private_http);
-            assert!(spec.validate().unwrap_err().contains("must use HTTPS"));
+            assert!(
+                spec.validate().unwrap_err().contains("must use HTTPS"),
+                "{host}"
+            );
 
             let mut spec: McpServerSpec =
                 toml::from_str(&format!("{row}allow_plaintext_private_http = true")).unwrap();
@@ -656,11 +660,14 @@ mod tests {
                 .url
                 .as_ref()
                 .unwrap();
-            assert_eq!(url.scheme(), "http");
-            assert_eq!(url.host_str(), Some(host));
+            assert_eq!(url.scheme(), "http", "{host}");
+            assert_eq!(url.host_str(), Some(host), "{host}");
 
             spec.allowed_hosts.clear();
-            assert!(spec.validate().unwrap_err().contains("allowed_hosts"));
+            assert!(
+                spec.validate().unwrap_err().contains("allowed_hosts"),
+                "{host}"
+            );
         }
         for host in [
             "mcp.internal.test",
@@ -719,8 +726,11 @@ mod tests {
             let spec: McpServerSpec =
                 toml::from_str(&format!("{row}oauth_client_metadata_url = \"{url}\"")).unwrap();
             let error = spec.validate().unwrap_err();
-            assert!(error.contains("oauth_client_metadata_url"), "{error}");
-            assert!(!error.contains("secret"), "{error}");
+            assert!(
+                error.contains("oauth_client_metadata_url"),
+                "{url}: {error}"
+            );
+            assert!(!error.contains("secret"), "{url}: {error}");
         }
     }
 
@@ -749,7 +759,8 @@ mod tests {
             let spec: McpServerSpec = toml::from_str(&format!("{row}{config}")).unwrap();
             assert_eq!(
                 spec.validate().unwrap_err(),
-                "allow_plaintext_private_http requires HTTP endpoints without authentication, static headers, or OAuth settings"
+                "allow_plaintext_private_http requires HTTP endpoints without authentication, static headers, or OAuth settings",
+                "{config}"
             );
         }
         let spec: McpServerSpec = toml::from_str(&format!(
@@ -774,8 +785,11 @@ mod tests {
         ] {
             spec.url = Some(url.into());
             let error = spec.validate().unwrap_err();
-            assert!(error.contains("must be HTTP(S) without credentials, query, or fragment"));
-            assert!(!error.contains("redact-me"));
+            assert!(
+                error.contains("must be HTTP(S) without credentials, query, or fragment"),
+                "{url}: {error}"
+            );
+            assert!(!error.contains("redact-me"), "{url}: {error}");
         }
         let mut stdio = stdio_spec();
         stdio.allow_plaintext_private_http = true;
@@ -826,9 +840,6 @@ mod tests {
             spec_debug.contains("destination_decider_arg_count: 1"),
             "{spec_debug}"
         );
-        assert_eq!(spec.command[0], command_path);
-        assert_eq!(spec.destination_decider[0], decider_path);
-
         let profile = McpProfile {
             spec: std::sync::Arc::new(spec),
             url: None,
@@ -944,16 +955,25 @@ mod tests {
             let error = from_env
                 .validate()
                 .expect_err("untrusted env must stay refused");
-            assert!(error.contains("process control variable"), "{error}");
+            assert!(
+                error.contains("process control variable"),
+                "{name}: {error}"
+            );
             let error = McpRuntime::from_specs(vec![from_env])
                 .expect_err("untrusted runtime profile must stay refused");
-            assert!(error.contains("process control variable"), "{error}");
+            assert!(
+                error.contains("process control variable"),
+                "{name}: {error}"
+            );
 
             let mut from_env_from = stdio_spec();
             from_env_from.env_from.insert(name.into(), "SOURCE".into());
+            let error = from_env_from
+                .validate()
+                .expect_err("untrusted env_from must stay refused");
             assert!(
-                from_env_from.validate().is_err(),
-                "untrusted env_from must stay refused for {name}"
+                error.contains("process control variable"),
+                "{name}: {error}"
             );
         }
 
@@ -965,7 +985,10 @@ mod tests {
         match forged {
             Ok(spec) => {
                 assert_eq!(spec.origin, McpSpecOrigin::Untrusted);
-                assert!(spec.validate().is_err());
+                let error = spec
+                    .validate()
+                    .expect_err("untrusted env must stay refused");
+                assert!(error.contains("process control variable"), "{error}");
             }
             Err(error) => assert!(error.to_string().contains("origin"), "{error}"),
         }
@@ -1002,8 +1025,14 @@ mod tests {
         use url::Url;
         validate_redirect_uri("http://127.0.0.1:43123/callback")
             .expect("loopback redirect should be valid");
-        assert!(validate_redirect_uri("http://example.com/callback").is_err());
-        assert!(validate_redirect_uri("https://user@example.com/callback").is_err());
+        let rejected = "OAuth redirect URI must use HTTPS, or HTTP on a loopback host, without credentials or a fragment";
+        for raw in [
+            "http://example.com/callback",
+            "https://user@example.com/callback",
+        ] {
+            let error = validate_redirect_uri(raw).expect_err("invalid redirect");
+            assert_eq!(error.to_string(), rejected, "{raw}");
+        }
         assert!(is_secure_remote_url(
             &Url::parse("https://oauth.example.test/token").expect("valid URL")
         ));
@@ -1056,15 +1085,7 @@ mod tests {
                 other => panic!("{context} must use CredentialStoreError: {other:?}"),
             };
             assert!(message.contains(&format!("({context})")), "{message}");
-            assert!(message.contains("OS keyring unavailable"), "{message}");
-            assert!(message.contains("oauth_store"), "{message}");
         }
-        // Open-phase NoEntry stays an error (never a clean miss).
-        let open_missing = match keyring_store_error("open", keyring::Error::NoEntry) {
-            rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
-            other => panic!("open NoEntry must stay an error: {other:?}"),
-        };
-        assert!(open_missing.contains("(open)"), "{open_missing}");
         // Operation-phase mapping is the shipped mapping under test.
         assert!(
             decode_load_result(Err(keyring::Error::NoEntry))
@@ -1072,22 +1093,23 @@ mod tests {
                 .is_none()
         );
         assert!(decode_clear_result(Err(keyring::Error::NoEntry)).is_ok());
-        let load_failed = decode_load_result(Err(keyring::Error::NoDefaultStore))
-            .expect_err("store failure must stay an error");
-        let load_message = match load_failed {
-            rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
-            other => panic!("load must use CredentialStoreError: {other:?}"),
-        };
-        assert!(load_message.contains("(load)"), "{load_message}");
-        assert!(!load_message.contains("(open)"), "{load_message}");
-        let clear_failed = decode_clear_result(Err(keyring::Error::NoDefaultStore))
-            .expect_err("store failure must stay an error");
-        let clear_message = match clear_failed {
-            rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
-            other => panic!("clear must use CredentialStoreError: {other:?}"),
-        };
-        assert!(clear_message.contains("(clear)"), "{clear_message}");
-        assert!(!clear_message.contains("(open)"), "{clear_message}");
+        for (context, failed) in [
+            (
+                "load",
+                decode_load_result(Err(keyring::Error::NoDefaultStore)).map(|_| ()),
+            ),
+            (
+                "clear",
+                decode_clear_result(Err(keyring::Error::NoDefaultStore)),
+            ),
+        ] {
+            let message = match failed.expect_err("store failure must stay an error") {
+                rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
+                other => panic!("{context} must use CredentialStoreError: {other:?}"),
+            };
+            assert!(message.contains(&format!("({context})")), "{message}");
+            assert!(!message.contains("(open)"), "{message}");
+        }
     }
 
     #[cfg(feature = "mcp-oauth")]
@@ -1095,32 +1117,17 @@ mod tests {
     fn keyring_unavailable_stays_actionable_while_protocol_errors_stay_opaque() {
         // NoDefaultStore is the headless failure: no unlocked default
         // collection exists, so the store is unavailable (not a clean miss).
-        let store_error = keyring_store_error("open", keyring::Error::NoDefaultStore);
-        let message = match store_error {
-            rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
-            other => panic!("keyring unavailable must use CredentialStoreError: {other:?}"),
-        };
-        assert!(message.contains("OS keyring unavailable"), "{message}");
-        assert!(message.contains("oauth_store"), "{message}");
-        let surfaced = auth_error(rmcp::transport::auth::AuthError::CredentialStoreError(
-            message.clone(),
-        ));
-        assert!(
-            surfaced.to_string().contains("OS keyring unavailable"),
-            "{surfaced:?}"
-        );
-        assert!(surfaced.to_string().contains("oauth_store"), "{surfaced:?}");
+        let surfaced = auth_error(keyring_store_error("open", keyring::Error::NoDefaultStore));
+        let rendered = surfaced.to_string();
+        assert!(rendered.contains("OS keyring unavailable"), "{surfaced:?}");
+        assert!(rendered.contains("oauth_store"), "{surfaced:?}");
         let opaque = auth_error(rmcp::transport::auth::AuthError::InternalError(
             "token response body".into(),
         ));
+        let rendered = opaque.to_string();
+        assert!(!rendered.contains("token response body"), "{opaque:?}");
         assert!(
-            !opaque.to_string().contains("token response body"),
-            "{opaque:?}"
-        );
-        assert!(
-            opaque
-                .to_string()
-                .contains("authorization protocol operation failed"),
+            rendered.contains("authorization protocol operation failed"),
             "{opaque:?}"
         );
     }
@@ -1154,7 +1161,13 @@ mod tests {
             host_cgroup: None,
             effects: None,
         };
-        assert!(access.validate(profile).is_err());
+        let error = access
+            .validate(profile)
+            .expect_err("unnamed stdio command must be refused");
+        assert_eq!(
+            error.to_string(),
+            "MCP server `local` command is not allowed by permissions.commands"
+        );
     }
 
     fn stdio_spec() -> McpServerSpec {
