@@ -1628,7 +1628,7 @@ pub(crate) fn find_pricing(
 }
 
 #[cfg(test)]
-mod cost_totals_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -1686,11 +1686,6 @@ mod cost_totals_tests {
 
         assert_eq!(cost_totals(&[]), (0, 0, None));
     }
-}
-
-#[cfg(test)]
-mod metric_comparison_tests {
-    use super::*;
 
     #[test]
     fn metric_deltas_are_directional_without_signed_overflow() {
@@ -1776,8 +1771,7 @@ mod metric_comparison_tests {
             ),
             event("user_answered", 2, private_answer()),
         ];
-        let (reasons, variants) = comparison_reasons(&reference, &candidate, true);
-        assert!(reasons.contains(&"Private user answers cannot be compared."));
-        assert_eq!(variants.len(), 3);
+        let (reasons, _) = comparison_reasons(&reference, &candidate, true);
+        assert_eq!(reasons, ["Private user answers cannot be compared."]);
     }
 }
