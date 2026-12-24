@@ -1177,8 +1177,6 @@ mod tests {
         let root = temp_root("skill-library-malformed");
         let broken = root.join("broken");
         std::fs::create_dir_all(&broken).expect("malformed skill directory should be created");
-        std::fs::write(broken.join("SKILL.md"), "plain markdown, no frontmatter\n")
-            .expect("malformed SKILL.md should be written");
         let good = root.join("good");
         std::fs::create_dir_all(&good).expect("valid skill directory should be created");
         std::fs::write(
@@ -1187,26 +1185,21 @@ mod tests {
         )
         .expect("valid SKILL.md should be written");
 
-        validate_skill_library("lib", &root, None, &policy::OperationalLimits::default())
-            .expect("one malformed member must not invalidate the rest of the library");
-        let error = validate_skill_resource("strict", &broken, None)
-            .expect_err("an explicit skill must reject the same malformed content");
-        assert!(
-            error.to_string().contains("frontmatter"),
-            "explicit skill should report the parse fault: {error}"
-        );
-
-        // A different content-format fault is isolated the same way.
-        std::fs::write(broken.join("SKILL.md"), "---\nname: broken\n---\n")
-            .expect("missing-description SKILL.md should be written");
-        validate_skill_library("lib", &root, None, &policy::OperationalLimits::default())
-            .expect("a missing description must also be isolated per member");
-        let error = validate_skill_resource("strict", &broken, None)
-            .expect_err("an explicit skill must reject a missing description");
-        assert!(
-            error.to_string().contains("description"),
-            "explicit skill should report the missing description: {error}"
-        );
+        for (fault, content, expected) in [
+            ("missing frontmatter", "plain markdown\n", "frontmatter"),
+            ("no description", "---\nname: broken\n---\n", "description"),
+        ] {
+            std::fs::write(broken.join("SKILL.md"), content)
+                .expect("malformed SKILL.md should be written");
+            validate_skill_library("lib", &root, None, &policy::OperationalLimits::default())
+                .expect("a malformed member must not invalidate the rest of the library");
+            let error = validate_skill_resource("strict", &broken, None)
+                .expect_err("an explicit skill must reject the same malformed content");
+            assert!(
+                error.to_string().contains(expected),
+                "explicit skill should report {fault}: {error}"
+            );
+        }
         std::fs::remove_dir_all(&root).expect("temporary directory should be removed");
     }
 
@@ -1263,11 +1256,11 @@ mod tests {
             resource_selected_byte_limit("demo", &resource).expect("absent param is unbounded"),
             None
         );
-        for invalid in [
-            serde_json::json!(0),
-            serde_json::json!(-1),
-            serde_json::json!(1.5),
-            serde_json::json!("128"),
+        for (label, invalid) in [
+            ("zero", serde_json::json!(0)),
+            ("negative", serde_json::json!(-1)),
+            ("fractional", serde_json::json!(1.5)),
+            ("string", serde_json::json!("128")),
         ] {
             resource
                 .params
@@ -1276,7 +1269,7 @@ mod tests {
                 .expect_err("an invalid budget must be a hard contract error");
             assert!(
                 error.to_string().contains("max_selected_bytes"),
-                "error must name the param: {error}"
+                "{label} budget error must name the param: {error}"
             );
         }
         resource
