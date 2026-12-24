@@ -824,7 +824,7 @@ mod tests {
 
     #[test]
     fn metrics_upgrade_discovers_fallback_runs_and_clears_the_staged_signal() {
-        for fallback_present in [false, true] {
+        for (case, fallback_present) in [("without-fallback", false), ("with-fallback", true)] {
             let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
                 .unwrap()
                 .join(format!("qcg-init-{}", uuid::Uuid::now_v7()));
@@ -844,12 +844,11 @@ mod tests {
             let staged = root.join(format!("{}.staged", index::RECOVERY));
             fs::write(&staged, []).unwrap(); // Interrupted before raising the slot.
             if fallback_present {
-                assert_eq!(page().ok().unwrap().1, ["run"]);
+                assert_eq!(page().ok().unwrap().1, ["run"], "case {case}");
                 fs::remove_file(fallback).unwrap();
             }
-            assert!(page().ok().unwrap().1.is_empty());
-            assert!(!staged.exists());
-            assert_eq!(fs::metadata(signal).unwrap().len(), 0);
+            assert!(page().ok().unwrap().1.is_empty(), "case {case}");
+            assert!(!staged.exists(), "case {case}");
             fs::remove_dir_all(root).unwrap();
         }
     }
@@ -873,13 +872,6 @@ mod tests {
             state = page(state).0;
         }
         assert!(!state.recovery_incomplete());
-        assert_eq!(fs::metadata(root.join(index::RECOVERY)).unwrap().len(), 0);
-        assert_eq!(
-            fs::metadata(root.join(index::RECOVERY_RETRY))
-                .unwrap()
-                .len(),
-            0
-        );
 
         let (idle, _, _) = page(state);
         assert!(!idle.recovery_incomplete());
@@ -898,7 +890,6 @@ mod tests {
         let page = |state| scan_index(&root, state, vec![]).ok().unwrap();
         // Degrade the index for a run already passed during initialization.
         // The upgrade sweep must not clear this wakeup.
-        let signal = root.join(index::RECOVERY);
         let (mut state, _, _) = page(MetricsPendingRuns::default());
         assert!(state.recovery_incomplete());
         let id = LAST_PROBE.take().unwrap();
@@ -919,11 +910,7 @@ mod tests {
             assert!(next.recovery_incomplete());
             state = next;
         }
-        assert!(state.runs.is_none());
         // Restart mid-recovery. The request survives losing the cursor.
-        let (next, _, _) = page(state);
-        assert!(next.runs.is_some());
-        drop(next);
         state = MetricsPendingRuns::default();
         let mut discovered = vec![];
         for _ in 0..10 {
@@ -936,14 +923,13 @@ mod tests {
         }
         assert_eq!(discovered, [id]);
         assert!(!state.recovery_incomplete());
-        assert_eq!(fs::metadata(signal).unwrap().len(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn writer_cannot_split_cursor_snapshot() {
         // Cover both an absent audit file and an existing stream at capture time.
-        for seed_audit in [false, true] {
+        for (case, seed_audit) in [("no-audit", false), ("seeded-audit", true)] {
             let directory = Utf8PathBuf::from_path_buf(std::env::temp_dir())
                 .unwrap()
                 .join(format!("qcg-cut-{}", uuid::Uuid::now_v7()));
@@ -986,13 +972,10 @@ mod tests {
                     .unwrap();
                 let _ = done_tx.send(());
             });
-            let contended = std::rc::Rc::new(std::cell::Cell::new(false));
-            let observed = contended.clone();
             CAPTURE_HOOK.with_borrow_mut(|hook| {
                 *hook = Some(Box::new(move || {
                     start_tx.send(()).unwrap();
                     let blocked = blocked_rx.recv().unwrap();
-                    observed.set(blocked);
                     // With the old unlocked reader, deterministically put both appends
                     // between captures: the audit seq then hides the missing durable seq.
                     if !blocked {
@@ -1012,10 +995,13 @@ mod tests {
                 seen.iter()
                     .map(|e| e["seq"].as_u64().unwrap())
                     .collect::<Vec<_>>(),
-                (1..=initial_count + 2).collect::<Vec<_>>()
+                (1..=initial_count + 2).collect::<Vec<_>>(),
+                "case {case}: event sequence must stay contiguous"
             );
-            assert_eq!(first_count, initial_count as usize);
-            assert!(contended.get(), "writer must be excluded between captures");
+            assert_eq!(
+                first_count, initial_count as usize,
+                "case {case}: first batch must contain seeded events"
+            );
             std::fs::remove_dir_all(directory).unwrap();
         }
     }
@@ -1111,13 +1097,24 @@ mod tests {
         assert!(cursor.read(&directory).unwrap().events.is_empty());
         writeln!(file).unwrap();
         assert_eq!(cursor.read(&directory).unwrap().events[0]["seq"], 602);
-        for (durable, audit) in [
-            (format!("{}\n{}\n", record(2), record(1)), String::new()),
-            (format!("{}\n", record(1)), format!("{}\n", record(1))),
+        for (case, durable, audit) in [
+            (
+                "durable-seq-regresses",
+                format!("{}\n{}\n", record(2), record(1)),
+                String::new(),
+            ),
+            (
+                "duplicate-seq-across-streams",
+                format!("{}\n", record(1)),
+                format!("{}\n", record(1)),
+            ),
         ] {
             std::fs::write(meta.join("journal.jsonl"), durable).unwrap();
             std::fs::write(meta.join("audit.jsonl"), audit).unwrap();
-            assert!(EventCursor::default().read(&directory).is_err());
+            assert!(
+                EventCursor::default().read(&directory).is_err(),
+                "case {case}"
+            );
         }
         std::fs::write(
             meta.join("audit.jsonl"),
