@@ -84,9 +84,14 @@ pub(crate) fn reap_install_tmps_before(
         let path = parent.join(name);
         // Symlinks are never followed: `symlink_metadata` reads the link
         // itself, never its target, so the age gate cannot inspect outside
-        // the install tree. An entry that cannot be inspected is reported,
-        // never silently kept; an entry whose age cannot be read is kept
-        // (unreadable age never proves staleness). The age gate applies to
+        // the install tree. An entry that vanishes between listing and
+        // inspection (its owner finished and removed it) or that this
+        // process may not inspect (a foreign private dir in a shared
+        // parent such as the OS temp dir) is skipped: neither proves
+        // staleness we may act on, and neither may fail an unrelated
+        // install. Other inspection errors are reported, never silently
+        // kept; an entry whose age cannot be read is kept (unreadable age
+        // never proves staleness). The age gate applies to
         // every entry including same-process ones: the pid only proves which
         // process created an entry, never that it is dead, so a concurrent
         // install in this process must not lose its live staging to a
@@ -95,6 +100,14 @@ pub(crate) fn reap_install_tmps_before(
         // `remove_dir_all`.
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
             Err(error) => {
                 failures.push(format!("failed to inspect `{name}`: {error}"));
                 continue;
@@ -796,6 +809,30 @@ version = "{version}"
         assert!(!foreign_archive.exists(), "an archive file must be reaped");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn reap_skips_entries_it_cannot_inspect() {
+        // A foreign private dir in a shared parent that this process may
+        // not inspect (parent read-only: listing works, stat of the child
+        // is denied) proves no staleness and must not fail an unrelated
+        // sweep; the entry is kept, not reaped.
+        use std::os::unix::fs::PermissionsExt as _;
+        let (root, _temp_guard) = test_dir("reap-uninspectable");
+        std::fs::create_dir_all(&root).expect("root should be created");
+        let foreign = root.join(".install-private-foreign-old");
+        std::fs::create_dir_all(&foreign).expect("foreign staging should be created");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o400))
+            .expect("parent should become read-only");
+        let result =
+            reap_install_tmps_before(&root, ".install-private-", std::time::SystemTime::now());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("parent should become writable again");
+        result.expect("uninspectable foreign entry must not fail the sweep");
+        assert!(
+            foreign.exists(),
+            "uninspectable entry must be kept, not reaped"
+        );
+    }
     #[test]
     fn backup_maintenance_excludes_live_commits_and_retains_unknown_ownership() {
         if env_process::isolated() {
