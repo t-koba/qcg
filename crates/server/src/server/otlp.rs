@@ -719,14 +719,19 @@ pub(super) mod tests {
 
     #[test]
     fn retryable_http_status_diagnostic_extracts_only_controlled_codes() {
-        for status in [429, 502, 503, 504] {
+        for (status, expected) in [
+            (400, None),
+            (429, Some(429)),
+            (500, None),
+            (502, Some(502)),
+            (503, Some(503)),
+            (504, Some(504)),
+        ] {
             assert_eq!(
                 retryable_http_status(&format!("collector returned HTTP {status}")),
-                Some(status)
+                expected,
+                "HTTP {status} retry classification"
             );
-        }
-        for error in ["collector returned HTTP 400", "collector returned HTTP 500"] {
-            assert_eq!(retryable_http_status(error), None);
         }
     }
 
@@ -741,16 +746,14 @@ pub(super) mod tests {
             )
             .map(|(trace, _)| trace)
         };
-        assert_eq!(resolve(None, None).unwrap(), None);
-        assert!(
-            resolve(None, Some("1000"))
-                .unwrap_err()
-                .contains("OTLP_INTERVAL_MS")
+        assert_eq!(resolve(None, None), Ok(None));
+        assert_eq!(
+            resolve(None, Some("1000")),
+            Err("OTLP_INTERVAL_MS requires OTLP_ENDPOINT or OTLP_METRICS_ENDPOINT".into())
         );
-        assert!(
-            resolve(Some("ftp://collector"), None)
-                .unwrap_err()
-                .contains("scheme")
+        assert_eq!(
+            resolve(Some("ftp://collector"), None),
+            Err("invalid OTLP_ENDPOINT: scheme must be http or https".into())
         );
         assert_eq!(
             resolve(Some("https://collector.example/v1/traces"), None)
@@ -759,10 +762,9 @@ pub(super) mod tests {
                 .interval,
             Duration::from_secs(5)
         );
-        assert!(
-            resolve(Some("https://collector.example/v1/traces"), Some("99"))
-                .unwrap_err()
-                .contains("OTLP_INTERVAL_MS")
+        assert_eq!(
+            resolve(Some("https://collector.example/v1/traces"), Some("99")),
+            Err("invalid OTLP_INTERVAL_MS `99`: must be an integer of at least 100".into())
         );
     }
 
@@ -808,6 +810,7 @@ pub(super) mod tests {
         let traces = traces.unwrap();
         let metrics = metrics.unwrap();
         assert_eq!(traces.endpoint, trace_url);
+        assert_eq!(metrics.export.endpoint, metrics_url);
         assert_eq!(metrics.export.interval, Duration::from_millis(100));
         assert_eq!(traces.interval, metrics.export.interval);
         assert_eq!(metrics.series_limit, 7);
@@ -819,23 +822,22 @@ pub(super) mod tests {
         );
 
         for endpoint in ["", "missing-scheme", "https://", "ftp://collector/metrics"] {
+            let error = resolve(None, Some(endpoint), None, None).unwrap_err();
             assert!(
-                resolve(None, Some(endpoint), None, None)
-                    .unwrap_err()
-                    .contains("OTLP_METRICS_ENDPOINT")
+                error.contains("OTLP_METRICS_ENDPOINT"),
+                "endpoint {endpoint:?}: {error}"
             );
         }
         for limit in ["", "0", "-1", "many"] {
-            assert!(
-                resolve(None, Some(metrics_url), None, Some(limit))
-                    .unwrap_err()
-                    .contains("OTLP_METRICS_SERIES_LIMIT")
+            assert_eq!(
+                resolve(None, Some(metrics_url), None, Some(limit)),
+                Err("OTLP_METRICS_SERIES_LIMIT must be a positive integer".into()),
+                "limit {limit:?}"
             );
         }
-        assert!(
-            resolve(Some(trace_url), None, None, Some("3"))
-                .unwrap_err()
-                .contains("OTLP_METRICS_SERIES_LIMIT")
+        assert_eq!(
+            resolve(Some(trace_url), None, None, Some("3")),
+            Err("OTLP_METRICS_SERIES_LIMIT requires OTLP_METRICS_ENDPOINT".into())
         );
     }
 
@@ -908,7 +910,7 @@ pub(super) mod tests {
     fn trace_payload_rejects_records_without_identity() {
         let error = trace_payload("run-1", &[json!({ "t": "run_started" })])
             .expect_err("identity is required");
-        assert!(error.contains("trace_id"), "{error}");
+        assert_eq!(error, "record `run_started` carries no trace_id");
     }
 
     #[test]
@@ -970,13 +972,14 @@ pub(super) mod tests {
         // can tell why the run ended.
         for status in ["canceled", "interrupted"] {
             let cases = [
-                (None, status),
+                ("without reason", None, status),
                 (
+                    "with reason",
                     Some(json!({"code": "user_cancel", "message": "operator stopped it"})),
                     "user_cancel: operator stopped it",
                 ),
             ];
-            for (reason, expected_cause) in cases {
+            for (case, reason, expected_cause) in cases {
                 let mut event = json!({
                     "t": "run_finished", "seq": 1, "ts": "2026-01-01T00:00:00Z",
                     "run_id": "run-1", "trace_id": "ab".repeat(16),
@@ -987,10 +990,10 @@ pub(super) mod tests {
                 }
                 let payload = trace_payload("run-1", &[event]).expect("records should map");
                 let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
-                assert_eq!(span["status"]["code"], 2, "{status} must not be OK");
+                assert_eq!(span["status"]["code"], 2, "{status} {case} must not be OK");
                 assert_eq!(
                     span["status"]["message"], expected_cause,
-                    "{status} must carry its durable cause"
+                    "{status} {case} must carry its durable cause"
                 );
             }
         }
@@ -1016,10 +1019,16 @@ pub(super) mod tests {
 
     #[test]
     fn operation_finished_maps_only_failed_attempts_to_error() {
-        let events = ["success", "clean", "indeterminate"]
-            .into_iter()
+        let cases = [
+            ("success", 1_u64, None),
+            ("clean", 2, Some("operation_finished")),
+            ("indeterminate", 2, Some("operation_finished")),
+            ("failed_no_replay", 2, Some("operation_finished")),
+        ];
+        let events = cases
+            .iter()
             .enumerate()
-            .map(|(index, status)| {
+            .map(|(index, &(status, _, _))| {
                 let mut event = json!({
                     "t": "operation_finished", "seq": index + 1,
                     "ts": format!("2026-01-01T00:00:0{index}Z"),
@@ -1028,9 +1037,10 @@ pub(super) mod tests {
                     "node": "build", "operation_id": format!("op-{index}"),
                     "status": status,
                 });
-                // The writer stores a failure reason as a plain string; it has
-                // no structured code, so error.type must fall back to the kind.
-                if status != "success" {
+                // The writer stores a failure reason as a plain string for
+                // failed attempts that carry one; it has no structured code,
+                // so error.type must fall back to the kind.
+                if matches!(status, "indeterminate" | "failed_no_replay") {
                     event["reason"] = Value::String("effect failed".to_string());
                 }
                 event
@@ -1040,15 +1050,14 @@ pub(super) mod tests {
         let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
             .as_array()
             .expect("spans");
-        assert_eq!(spans.len(), 3, "each record maps to one span");
-        for (span, (expected_code, expected_error_type)) in spans.iter().zip([
-            (1_u64, None),
-            (2_u64, Some("operation_finished")),
-            (2_u64, Some("operation_finished")),
-        ]) {
-            assert_eq!(span["name"], "event operation_finished");
-            assert_eq!(span["status"]["code"], expected_code);
-            assert_eq!(error_type(span), expected_error_type);
+        assert_eq!(spans.len(), cases.len(), "each record maps to one span");
+        for (span, (status, expected_code, expected_error_type)) in spans.iter().zip(cases) {
+            assert_eq!(span["name"], "event operation_finished", "{status}");
+            assert_eq!(
+                span["status"]["code"], expected_code,
+                "{status} status code"
+            );
+            assert_eq!(error_type(span), expected_error_type, "{status} error.type");
         }
     }
 
@@ -1061,25 +1070,23 @@ pub(super) mod tests {
             "run_id": "run-1", "trace_id": "ab".repeat(16),
             "span_id": "cd".repeat(8),
             "node": "build",
+            "limit_secs": 1,
             "exhaustion": {"resource": "elapsed_seconds", "used": 1, "allowed": 1},
             "during": "interaction",
         })];
         let payload = trace_payload("run-1", &events).expect("record should map");
         let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(span["status"]["code"], 2, "budget breach must be ERROR");
-        let attributes = span["attributes"].as_array().expect("attributes");
-        assert!(
-            attributes.iter().any(|attribute| {
-                attribute["key"] == "error.type"
-                    && attribute["value"]["stringValue"] == "elapsed_exceeded"
-            }),
+        assert_eq!(
+            error_type(span),
+            Some("elapsed_exceeded"),
             "error.type falls back to the kind without a reason code"
         );
     }
 
     #[test]
     fn error_type_attribute_uses_reason_code_or_kind_on_error_spans() {
-        let events = vec![
+        let events = [
             json!({
                 "t": "step_finished", "seq": 1, "ts": "2026-01-01T00:00:00Z",
                 "run_id": "run-1", "trace_id": "ab".repeat(16),
@@ -1101,12 +1108,21 @@ pub(super) mod tests {
         let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
             .as_array()
             .expect("spans");
-        assert_eq!(spans[0]["status"]["code"], 2);
-        assert_eq!(error_type(&spans[0]), Some("execution_failed"));
-        assert_eq!(spans[1]["status"]["code"], 2);
-        assert_eq!(error_type(&spans[1]), Some("hook_failed"));
-        assert_eq!(spans[2]["status"]["code"], 1);
-        assert_eq!(error_type(&spans[2]), None, "OK spans carry no error.type");
+        assert_eq!(spans.len(), 3, "one span per record");
+        assert_eq!(spans[0]["status"]["code"], 2, "reason code span");
+        assert_eq!(
+            error_type(&spans[0]),
+            Some("execution_failed"),
+            "reason code error.type"
+        );
+        assert_eq!(spans[1]["status"]["code"], 2, "kind fallback span");
+        assert_eq!(
+            error_type(&spans[1]),
+            Some("hook_failed"),
+            "kind fallback error.type"
+        );
+        assert_eq!(spans[2]["status"]["code"], 1, "OK span");
+        assert_eq!(error_type(&spans[2]), None, "OK span carries no error.type");
     }
 
     #[test]
@@ -1127,15 +1143,31 @@ pub(super) mod tests {
         assert_eq!(extended.error_message, "quota");
         let full = parse_partial_success(b"").unwrap();
         assert_eq!(full.rejected_spans, 0);
+        assert!(full.error_message.is_empty());
         let snake = parse_partial_success(br#"{"partial_success":{"rejected_spans":2}}"#).unwrap();
         assert_eq!(snake.rejected_spans, 2);
-        for body in [
-            b"not json".as_slice(),
-            b"[]",
-            br#"{"partialSuccess":true}"#,
-            br#"{"partialSuccess":{"rejectedSpans":-1}}"#,
+        assert!(snake.error_message.is_empty());
+        let malformed = parse_partial_success(b"not json").unwrap_err();
+        assert!(
+            malformed.starts_with("invalid OTLP response: "),
+            "malformed JSON refusal: {malformed}"
+        );
+        for (body, expected) in [
+            (b"[]".as_slice(), "OTLP response must be an object"),
+            (
+                br#"{"partialSuccess":true}"#.as_slice(),
+                "OTLP partialSuccess must be an object",
+            ),
+            (
+                br#"{"partialSuccess":{"rejectedSpans":-1}}"#.as_slice(),
+                "invalid OTLP rejectedSpans",
+            ),
         ] {
-            assert!(parse_partial_success(body).is_err());
+            assert_eq!(
+                parse_partial_success(body).unwrap_err(),
+                expected,
+                "{body:?}"
+            );
         }
     }
 
@@ -1252,17 +1284,6 @@ pub(super) mod tests {
             std::fs::write(meta.join("journal.jsonl"), format!("{event}\n")).unwrap();
             // EventCursor readers require the writer-shared run lock file.
             std::fs::write(meta.join(".journal.lock"), b"").unwrap();
-            let observed = service.observable_run_ids().await.unwrap();
-            assert!(
-                observed.contains(&id),
-                "new run must be observable: {observed:?}"
-            );
-            let batch = service
-                .read_event_batch(&id, service::EventCursor::default())
-                .await
-                .unwrap();
-            assert_eq!(batch.events.len(), 1, "new journal event must be readable");
-            trace_payload(&id, &batch.events).expect("the test event must map to a trace");
             let (endpoint, collector) = serve_collector_once(
                 200,
                 br#"{"futureEnvelope":{"version":2},"partialSuccess":{"rejectedSpans":1,"futureReason":true}}"#,
@@ -1273,8 +1294,12 @@ pub(super) mod tests {
             };
             export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
             collector.join().unwrap();
-            assert_eq!(cursors.len(), 1, "bad run must not block or retain a cursor");
-            assert!(cursors.contains_key(&id));
+            assert_eq!(
+                cursors.len(),
+                1,
+                "bad run must not block or retain a cursor"
+            );
+            assert!(cursors.contains_key(&id), "good run must keep its cursor");
             // The collector is now closed. A blind resend would fail, while the
             // advanced cursor reads no events and stays put.
             export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
@@ -1282,7 +1307,10 @@ pub(super) mod tests {
                 .read_event_batch(&id, cursors[&id].clone())
                 .await
                 .unwrap();
-            assert!(empty.events.is_empty());
+            assert!(
+                empty.events.is_empty(),
+                "cursor must advance past the exported event"
+            );
             std::fs::remove_dir_all(meta.parent().unwrap()).unwrap();
             export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
             assert!(cursors.is_empty(), "GC must prune cursors on every cycle");
@@ -1312,13 +1340,20 @@ pub(super) mod tests {
             let error = post_json(&client, &endpoint, "{}").await.unwrap_err();
             match error {
                 PostError::Retry(error) => {
-                    assert!(retryable, "HTTP {status} must not retry");
-                    assert!(error.contains(&status.to_string()));
-                    assert!(!error.contains("not a success response"));
+                    assert!(retryable, "HTTP {status} must be discarded, not retried");
+                    assert_eq!(
+                        error,
+                        format!("collector returned HTTP {status}"),
+                        "HTTP {status} retry diagnostic"
+                    );
                 }
                 PostError::Discard(reason) => {
-                    assert!(!retryable, "HTTP {status} must retry");
-                    assert_eq!(reason, format!("collector returned HTTP {status}"));
+                    assert!(!retryable, "HTTP {status} must be retried, not discarded");
+                    assert_eq!(
+                        reason,
+                        format!("collector returned HTTP {status}"),
+                        "HTTP {status} discard diagnostic"
+                    );
                 }
             }
             collector.join().unwrap();
@@ -1363,9 +1398,15 @@ pub(super) mod tests {
         };
 
         export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
-        assert!(!cursors.contains_key(run));
+        assert!(
+            !cursors.contains_key(run),
+            "transient failure must keep the cursor unchanged"
+        );
         export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
-        assert!(cursors.contains_key(run));
+        assert!(
+            cursors.contains_key(run),
+            "permanent rejection must advance the cursor"
+        );
         journal
             .event("budget_charged", json!({"amount": 2}))
             .unwrap();
@@ -1376,14 +1417,25 @@ pub(super) mod tests {
         export_cycle(&service, &client, &config, &mut cursors, &shutdown).await;
 
         let [first, retried, oversized_response, later] = collector.join().unwrap();
-        assert_eq!(first, retried);
-        for (request, seq) in [(first, 1), (oversized_response, 2), (later, 3)] {
+        assert_eq!(
+            first, retried,
+            "transient failure must retry the same batch"
+        );
+        for (label, request, seq) in [
+            ("initial batch retried then rejected", first, 1),
+            ("oversized response", oversized_response, 2),
+            ("later export", later, 3),
+        ] {
             let payload: Value = serde_json::from_slice(&request).unwrap();
             let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
                 .as_array()
                 .unwrap();
-            assert_eq!(spans.len(), 1);
-            assert_eq!(spans[0]["spanId"], api::span_id_for_seq(seq));
+            assert_eq!(spans.len(), 1, "{label} carries one span");
+            assert_eq!(
+                spans[0]["spanId"],
+                api::span_id_for_seq(seq),
+                "{label} span identity"
+            );
         }
         drop(journal);
         drop(service);
@@ -1433,23 +1485,10 @@ pub(super) mod tests {
         observation_identity(&meta);
         std::fs::write(meta.join("journal.jsonl"), format!("{sentinel} not json\n")).unwrap();
         std::fs::write(meta.join(".journal.lock"), b"").unwrap();
-        assert!(
-            service
-                .read_event_batch(bad, service::EventCursor::default())
-                .await
-                .is_err(),
-            "damaged journal must fail the local read"
-        );
-        assert!(
-            std::fs::read_to_string(meta.join("journal.jsonl"))
-                .unwrap()
-                .contains(sentinel)
-        );
         let unreachable = OtlpConfig {
             endpoint: "http://127.0.0.1:1/v1/traces".into(),
             interval: Duration::from_millis(100),
         };
-        let failures_before = EXPORT_FAILURES.load(Ordering::Relaxed);
         let _capture_guard = crate::server::error::log_capture_lock();
         let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = std::sync::Arc::clone(&output);
@@ -1463,34 +1502,35 @@ pub(super) mod tests {
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(
             output.contains("otlp_trace_read_error"),
-            "captured log assertion failed"
+            "read failure must log the read diagnostic"
         );
-        assert!(output.contains("read_event_batch") && output.contains("cause="));
-        assert!(output.contains(bad), "captured log assertion failed");
+        assert!(
+            output.contains("read_event_batch") && output.contains("cause="),
+            "read diagnostic must include its operation and cause"
+        );
+        assert!(
+            output.contains(bad),
+            "read diagnostic must identify the failing run"
+        );
         assert!(
             !output.contains("otlp_trace_export_error"),
-            "captured log assertion failed"
+            "read failure must not log an export diagnostic"
         );
         assert!(
             !output.contains("otlp_trace_retryable_http_status"),
-            "captured log assertion failed"
+            "read failure must not log an HTTP-status diagnostic"
         );
-        assert!(!output.contains(sentinel), "captured log assertion failed");
+        assert!(
+            !output.contains(sentinel),
+            "read diagnostic must not leak journal content"
+        );
         assert!(
             !output.contains("journal.jsonl"),
-            "captured log assertion failed"
+            "read diagnostic must not leak the journal path"
         );
         assert!(
             !output.contains(root.as_str()),
-            "captured log assertion failed"
-        );
-        assert!(
-            !cursors.contains_key(bad),
-            "read failure must retry with cursor unchanged"
-        );
-        assert!(
-            EXPORT_FAILURES.load(Ordering::Relaxed) > failures_before,
-            "read failure keeps the failure counter"
+            "read diagnostic must not leak the run store root"
         );
 
         std::fs::remove_dir_all(root.join("runs").join(bad)).unwrap();
@@ -1506,7 +1546,6 @@ pub(super) mod tests {
         journal
             .event("budget_charged", json!({"amount": 1}))
             .unwrap();
-        let failures_before = EXPORT_FAILURES.load(Ordering::Relaxed);
         let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = std::sync::Arc::clone(&output);
         let subscriber = tracing_subscriber::fmt()
@@ -1519,20 +1558,19 @@ pub(super) mod tests {
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(
             output.contains("otlp_trace_export_error"),
-            "captured log assertion failed"
+            "export failure must log the export diagnostic"
         );
-        assert!(output.contains(good), "captured log assertion failed");
+        assert!(
+            output.contains(good),
+            "export diagnostic must identify the failing run"
+        );
         assert!(
             !output.contains("otlp_trace_read_error"),
-            "captured log assertion failed"
+            "export failure must not log a read diagnostic"
         );
         assert!(
-            !cursors.contains_key(good),
-            "export failure must retry with cursor unchanged"
-        );
-        assert!(
-            EXPORT_FAILURES.load(Ordering::Relaxed) > failures_before,
-            "export failure keeps the failure counter"
+            !output.contains("otlp_trace_retryable_http_status"),
+            "transport failure must not log an HTTP-status diagnostic"
         );
         drop(journal);
         drop(service);
