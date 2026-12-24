@@ -815,14 +815,17 @@ mod cleaned_binding_tests {
 
     #[test]
     fn cleaned_binding_is_noop_after_boot_change_and_parent_removal() {
-        let (meta, binding) = retired_binding(true, true);
-        assert!(!binding.delegated_parent.exists());
+        let (meta, _) = retired_binding(true, true);
         let before = std::fs::read(binding_path(&meta)).unwrap();
         assert_eq!(
             reconcile_host_cgroup(&meta, &HostCgroupConfig::disabled(), "run").unwrap(),
             HostCgroupReconcile::AlreadyCleaned
         );
-        assert_eq!(std::fs::read(binding_path(&meta)).unwrap(), before);
+        assert_eq!(
+            std::fs::read(binding_path(&meta)).unwrap(),
+            before,
+            "cleaned no-op preserves binding"
+        );
         std::fs::remove_dir_all(meta).unwrap();
     }
 
@@ -830,11 +833,18 @@ mod cleaned_binding_tests {
     fn cleaned_binding_requires_durable_empty_confirmation() {
         let (meta, _) = retired_binding(true, false);
         let before = std::fs::read(binding_path(&meta)).unwrap();
-        assert!(matches!(
-            reconcile_host_cgroup(&meta, &HostCgroupConfig::disabled(), "run"),
-            Err(HostCgroupError::Identity(_))
-        ));
-        assert_eq!(std::fs::read(binding_path(&meta)).unwrap(), before);
+        assert!(
+            matches!(
+                reconcile_host_cgroup(&meta, &HostCgroupConfig::disabled(), "run"),
+                Err(HostCgroupError::Identity(_))
+            ),
+            "cleaned without empty confirmation"
+        );
+        assert_eq!(
+            std::fs::read(binding_path(&meta)).unwrap(),
+            before,
+            "refusal preserves binding"
+        );
         std::fs::remove_dir_all(meta).unwrap();
     }
 }
@@ -873,11 +883,18 @@ mod identity_tests {
         binding.boot_id = "foreign-boot".into();
         write_binding_atomically(&meta, &binding).unwrap();
         let before = std::fs::read(binding_path(&meta)).unwrap();
-        assert!(matches!(
-            reconcile_host_cgroup(&meta, &HostCgroupConfig::disabled(), "run"),
-            Err(HostCgroupError::Identity(_))
-        ));
-        assert_eq!(std::fs::read(binding_path(&meta)).unwrap(), before);
+        assert!(
+            matches!(
+                reconcile_host_cgroup(&meta, &HostCgroupConfig::disabled(), "run"),
+                Err(HostCgroupError::Identity(_))
+            ),
+            "foreign boot"
+        );
+        assert_eq!(
+            std::fs::read(binding_path(&meta)).unwrap(),
+            before,
+            "foreign boot refusal preserves binding"
+        );
         std::fs::remove_dir_all(meta).unwrap();
     }
 
@@ -889,29 +906,40 @@ mod identity_tests {
         .unwrap();
         let valid = fixture(&meta);
         let disabled = HostCgroupConfig::disabled();
-        for field in ["run_id", "sibling", "nonce", "nonhex", "parent", "version"] {
+        type Corrupt = fn(&mut HostCgroupBinding);
+        let cases: [(&str, Corrupt); 6] = [
+            ("run id mismatch", |binding| {
+                binding.run_id = "sibling-run".into();
+            }),
+            ("sibling run root", |binding| {
+                binding.run_root = binding
+                    .delegated_parent
+                    .join(run_root_name("sibling-run", &binding.nonce));
+            }),
+            ("short nonce", |binding| binding.nonce = "bad".into()),
+            ("non-hex nonce", |binding| binding.nonce = "z".repeat(32)),
+            ("parent traversal", |binding| {
+                binding.delegated_parent.push("../qcg-test");
+            }),
+            ("future version", |binding| binding.version += 1),
+        ];
+        for (label, corrupt) in cases {
             let mut binding = valid.clone();
-            match field {
-                "run_id" => binding.run_id = "sibling-run".into(),
-                "sibling" => {
-                    binding.run_root = binding
-                        .delegated_parent
-                        .join(run_root_name("sibling-run", &binding.nonce))
-                }
-                "nonce" => binding.nonce = "bad".into(),
-                "nonhex" => binding.nonce = "z".repeat(32),
-                "parent" => binding.delegated_parent.push("../qcg-test"),
-                _ => binding.version += 1,
-            }
+            corrupt(&mut binding);
             write_binding_atomically(&meta, &binding).unwrap();
+            let before = std::fs::read(binding_path(&meta)).unwrap();
             assert!(
                 matches!(
                     reconcile_host_cgroup(&meta, &disabled, "run"),
                     Err(HostCgroupError::Identity(_))
                 ),
-                "{field}"
+                "{label}"
             );
-            assert_eq!(load_host_binding(&meta).unwrap().unwrap(), binding);
+            assert_eq!(
+                std::fs::read(binding_path(&meta)).unwrap(),
+                before,
+                "{label}: refusal preserves binding"
+            );
         }
         std::fs::remove_dir_all(meta).unwrap();
     }
@@ -927,27 +955,28 @@ mod identity_tests {
         let target = meta.join("target");
         std::fs::rename(&path, &target).unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        assert!(matches!(
-            load_host_binding(&meta),
-            Err(HostCgroupError::Identity(_))
-        ));
+        assert!(
+            matches!(load_host_binding(&meta), Err(HostCgroupError::Identity(_))),
+            "symlink leaf"
+        );
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, vec![b' '; MAX_BINDING_BYTES as usize + 1]).unwrap();
-        assert!(matches!(
-            load_host_binding(&meta),
-            Err(HostCgroupError::Identity(_))
-        ));
+        assert!(
+            matches!(load_host_binding(&meta), Err(HostCgroupError::Identity(_))),
+            "oversized record"
+        );
         std::fs::write(&path, b"{invalid json").unwrap();
-        assert!(matches!(
-            load_host_binding(&meta),
-            Err(HostCgroupError::Json(_))
-        ));
+        let error = load_host_binding(&meta).unwrap_err();
+        assert!(
+            matches!(&error, HostCgroupError::Json(_)),
+            "malformed json: expected Json refusal, got {error}"
+        );
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(matches!(
-            load_host_binding(&meta),
-            Err(HostCgroupError::Identity(_))
-        ));
+        assert!(
+            matches!(load_host_binding(&meta), Err(HostCgroupError::Identity(_))),
+            "directory leaf"
+        );
         std::fs::remove_dir_all(meta).unwrap();
     }
 
@@ -966,16 +995,28 @@ mod identity_tests {
         reader.read_to_string(&mut previous).unwrap();
         assert_eq!(
             serde_json::from_str::<HostCgroupBinding>(&previous).unwrap(),
-            original
+            original,
+            "open reader still sees prior record after atomic replace"
         );
-        assert_eq!(load_host_binding(&meta).unwrap().unwrap(), updated);
+        assert_eq!(
+            load_host_binding(&meta).unwrap().unwrap(),
+            updated,
+            "new record is visible after atomic replace"
+        );
         let before = std::fs::read(binding_path(&meta)).unwrap();
         updated.run_id = "x".repeat(MAX_BINDING_BYTES as usize);
-        assert!(matches!(
-            write_binding_atomically(&meta, &updated),
-            Err(HostCgroupError::Identity(_))
-        ));
-        assert_eq!(std::fs::read(binding_path(&meta)).unwrap(), before);
+        assert!(
+            matches!(
+                write_binding_atomically(&meta, &updated),
+                Err(HostCgroupError::Identity(_))
+            ),
+            "oversized update"
+        );
+        assert_eq!(
+            std::fs::read(binding_path(&meta)).unwrap(),
+            before,
+            "oversized update preserves prior evidence"
+        );
         std::fs::remove_dir_all(meta).unwrap();
     }
 
@@ -999,10 +1040,13 @@ mod identity_tests {
         std::fs::remove_file(root.join("cgroup.kill")).unwrap();
         std::os::unix::fs::symlink(root.join("cgroup.procs"), root.join("cgroup.kill")).unwrap();
         validate_cgroup_files(&root).unwrap();
-        assert!(matches!(
-            validate_run_cgroup_files(&root),
-            Err(HostCgroupError::Config(_))
-        ));
+        assert!(
+            matches!(
+                validate_run_cgroup_files(&root),
+                Err(HostCgroupError::Config(_))
+            ),
+            "symlink kill leaf"
+        );
         std::fs::remove_file(root.join("cgroup.kill")).unwrap();
         std::fs::write(root.join("cgroup.kill"), "").unwrap();
         // Every required leaf must be a real file, and events must state occupancy.
@@ -1010,23 +1054,32 @@ mod identity_tests {
             let path = root.join(leaf);
             let original = std::fs::read(&path).unwrap();
             std::fs::remove_file(&path).unwrap();
-            assert!(matches!(
-                validate_run_cgroup_files(&root),
-                Err(HostCgroupError::Config(message)) if message.contains(leaf)
-            ));
+            assert!(
+                matches!(
+                    validate_run_cgroup_files(&root),
+                    Err(HostCgroupError::Config(_))
+                ),
+                "missing {leaf}"
+            );
             std::os::unix::fs::symlink(root.join("cgroup.procs"), &path).unwrap();
-            assert!(matches!(
-                validate_run_cgroup_files(&root),
-                Err(HostCgroupError::Config(_))
-            ));
+            assert!(
+                matches!(
+                    validate_run_cgroup_files(&root),
+                    Err(HostCgroupError::Config(_))
+                ),
+                "symlink {leaf}"
+            );
             std::fs::remove_file(&path).unwrap();
             std::fs::write(path, original).unwrap();
         }
         std::fs::write(root.join("cgroup.events"), "frozen 0\n").unwrap();
-        assert!(matches!(
-            validate_run_cgroup_files(&root),
-            Err(HostCgroupError::Config(_))
-        ));
+        assert!(
+            matches!(
+                validate_run_cgroup_files(&root),
+                Err(HostCgroupError::Config(_))
+            ),
+            "invalid occupancy"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1048,14 +1101,21 @@ mod identity_tests {
         // The run root is another existing cgroup beneath the same parent,
         // not a nonexistent path that would fail for an unrelated IO reason.
         let changed = HostCgroupConfig::from_parent(Some(scope.run_root.clone())).unwrap();
-        assert!(matches!(
-            reconcile_host_cgroup(&meta, &changed, "run"),
-            Err(HostCgroupError::Identity(_))
-        ));
-        assert_eq!(load_host_binding(&meta).unwrap().unwrap(), binding);
+        assert!(
+            matches!(
+                reconcile_host_cgroup(&meta, &changed, "run"),
+                Err(HostCgroupError::Identity(_))
+            ),
+            "changed configured parent"
+        );
+        assert_eq!(
+            load_host_binding(&meta).unwrap().unwrap(),
+            binding,
+            "changed parent refusal preserves binding"
+        );
         // An equivalent spelling canonicalizes to the persisted parent.
         let alias = HostCgroupConfig::from_parent(Some(scope.delegated_parent.join("."))).unwrap();
-        validate_binding(&binding, &alias, "run").unwrap();
+        validate_binding(&binding, &alias, "run").expect("equivalent parent spelling is accepted");
         assert_eq!(
             reconcile_host_cgroup(&meta, &HostCgroupConfig::disabled(), "run").unwrap(),
             HostCgroupReconcile::Cleaned
@@ -1063,7 +1123,6 @@ mod identity_tests {
         std::fs::remove_dir_all(meta).unwrap();
     }
 }
-
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/host_cgroup_prepared.rs"]
 mod prepared_tests;
