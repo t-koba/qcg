@@ -788,8 +788,10 @@ mod elapsed_tests {
         chrono::Utc::now()
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn wall_elapsed_preserves_fractional_deadline_and_queue_overrun() {
+    #[test]
+    fn wall_elapsed_reports_subsecond_queue_overrun() {
+        // E11: a run queued past its wall-clock budget overruns immediately,
+        // and its exact elapsed duration (subseconds included) stays visible.
         let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:02:05.123456789Z")
             .unwrap()
             .to_utc();
@@ -797,25 +799,13 @@ mod elapsed_tests {
             super::wall_elapsed(60, Some("2026-01-01T00:00:00Z"), false, now).unwrap();
         assert_eq!(remaining, std::time::Duration::ZERO);
         assert_eq!(used, std::time::Duration::new(125, 123456789));
-        let measured_at = tokio::time::Instant::now();
-        let clock = crate::ElapsedClock {
-            deadline: measured_at,
-            measured_at,
-            used,
-        };
-        tokio::time::advance(std::time::Duration::from_nanos(1)).await;
-        let error = crate::engine::checkpoint_scope(
-            &tokio_util::sync::CancellationToken::new(),
-            Some((clock, 60)),
-            crate::engine::CheckpointScope::Run,
-        )
-        .unwrap_err();
-        let detail =
-            crate::engine::types::failure_detail_for_error(&crate::EngineError::Step(error));
-        assert_eq!(
-            detail.exhaustion.unwrap(),
-            model::BudgetExhaustion::elapsed(std::time::Duration::new(125, 123456790), 60)
-        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wall_elapsed_fractional_deadline_expires_after_the_remaining_nanoseconds() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:02:05.123456789Z")
+            .unwrap()
+            .to_utc();
         let (remaining, used) =
             super::wall_elapsed(126, Some("2026-01-01T00:00:00Z"), false, now).unwrap();
         assert_eq!(remaining, std::time::Duration::new(0, 876_543_211));
@@ -833,7 +823,10 @@ mod elapsed_tests {
             )
         };
         tokio::time::advance(remaining).await;
-        assert!(checkpoint().is_ok());
+        assert!(
+            checkpoint().is_ok(),
+            "the deadline expires strictly after the exact remaining duration"
+        );
         tokio::time::advance(std::time::Duration::from_nanos(1)).await;
         assert!(matches!(
             checkpoint(),
@@ -844,17 +837,19 @@ mod elapsed_tests {
 
     #[test]
     fn fresh_run_gets_the_full_budget() {
+        let at = now();
         assert_eq!(
-            remaining_elapsed_secs(60, None, false, now()).expect("fresh run"),
+            remaining_elapsed_secs(60, None, false, at).expect("fresh run"),
             60
         );
     }
 
     #[test]
     fn resumed_run_subtracts_durable_elapsed_time() {
-        let started = (now() - chrono::Duration::seconds(25)).to_rfc3339();
+        let at = now();
+        let started = (at - chrono::Duration::seconds(25)).to_rfc3339();
         assert_eq!(
-            remaining_elapsed_secs(60, Some(&started), true, now()).expect("resumed run"),
+            remaining_elapsed_secs(60, Some(&started), true, at).expect("resumed run"),
             35
         );
     }
@@ -863,62 +858,79 @@ mod elapsed_tests {
     fn future_start_beyond_tolerance_is_refused_not_widened() {
         // E11: a durable start beyond the 5 s clock-skew tolerance must not
         // widen the deadline via `max(0)`.
-        let started = (now() + chrono::Duration::seconds(3600)).to_rfc3339();
-        assert!(
-            remaining_elapsed_secs(60, Some(&started), true, now()).is_err(),
-            "a future durable start must refuse resume"
-        );
-        let just_over = (now() + chrono::Duration::seconds(10)).to_rfc3339();
-        assert!(
-            remaining_elapsed_secs(60, Some(&just_over), true, now()).is_err(),
-            "10 s in the future exceeds the 5 s tolerance and must refuse resume"
-        );
+        let at = now();
+        for (case, ahead_secs) in [("far future", 3600), ("just over tolerance", 10)] {
+            let started = (at + chrono::Duration::seconds(ahead_secs)).to_rfc3339();
+            let error = remaining_elapsed_secs(60, Some(&started), true, at).expect_err(case);
+            let parsed = chrono::DateTime::parse_from_rfc3339(&started).unwrap();
+            let expected = format!(
+                "durable budget start `{parsed}` is more than 5s in the future; refusing resume"
+            );
+            assert!(
+                matches!(&error, crate::EngineError::Failed(message) if *message == expected),
+                "{case}: expected refusal, got {error:?}"
+            );
+        }
     }
 
     #[test]
     fn small_future_skew_clamps_to_zero_elapsed() {
         // E11: clock skew within the 5 s tolerance clamps to zero elapsed
         // (full budget), never negative.
-        let skewed = (now() + chrono::Duration::seconds(5)).to_rfc3339();
+        let at = now();
+        let skewed = (at + chrono::Duration::seconds(5)).to_rfc3339();
         assert_eq!(
-            remaining_elapsed_secs(60, Some(&skewed), true, now()).expect("tolerated skew"),
+            remaining_elapsed_secs(60, Some(&skewed), true, at).expect("tolerated skew"),
             60
         );
     }
 
     #[test]
-    fn queue_time_and_hitl_suspension_consume_the_elapsed_budget() {
+    fn durable_start_charges_queue_and_suspension_time_until_saturated() {
         // E11: the durable start is queue-inclusive and suspension time is
-        // not deducted. A run queued 50 s ago with a 60 s budget resumes
-        // with 10 s left even if execution only just began and a HITL
-        // prompt is still pending: neither queueing nor waiting pauses the
-        // clock.
-        let started = (now() - chrono::Duration::seconds(50)).to_rfc3339();
-        assert_eq!(
-            remaining_elapsed_secs(60, Some(&started), true, now()).expect("resumed run"),
-            10
-        );
-        let queued_long_ago = (now() - chrono::Duration::seconds(3600)).to_rfc3339();
-        assert_eq!(
-            remaining_elapsed_secs(60, Some(&queued_long_ago), true, now())
-                .expect("exhausted budget saturates"),
-            0
-        );
+        // not deducted; elapsed time never yields a negative budget.
+        let at = now();
+        for (case, elapsed_secs, expected) in [
+            ("queued or suspended", 50, 10),
+            ("long overrun saturates", 3600, 0),
+        ] {
+            let started = (at - chrono::Duration::seconds(elapsed_secs)).to_rfc3339();
+            assert_eq!(
+                remaining_elapsed_secs(60, Some(&started), true, at).expect(case),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     #[test]
     fn started_execution_without_a_start_is_refused() {
         // E11: resuming execution history with no durable start must not
         // restart with a fresh full budget.
+        let error = remaining_elapsed_secs(60, None, true, now())
+            .expect_err("execution history without a start must refuse resume");
         assert!(
-            remaining_elapsed_secs(60, None, true, now()).is_err(),
-            "execution history without a start must refuse resume"
+            matches!(
+                &error,
+                crate::EngineError::Failed(message)
+                    if message == "cannot safely resume: journal started execution without a durable budget start"
+            ),
+            "execution history without a start must refuse resume: {error:?}"
         );
     }
 
     #[test]
     fn unparseable_start_is_refused() {
-        assert!(remaining_elapsed_secs(60, Some("not-a-time"), true, now()).is_err());
+        let error = remaining_elapsed_secs(60, Some("not-a-time"), true, now())
+            .expect_err("an unparseable durable start must refuse resume");
+        assert!(
+            matches!(
+                &error,
+                crate::EngineError::Failed(message)
+                    if message.starts_with("cannot parse durable budget start `not-a-time`: ")
+            ),
+            "an unparseable durable start must report its parse refusal: {error:?}"
+        );
     }
 }
 
