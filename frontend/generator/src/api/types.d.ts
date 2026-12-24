@@ -576,7 +576,13 @@ type QcgModel64 = {
      */
     cost_microusd: number;
     /**
-     * Known usage from failed streaming retries on this route; telemetry only.
+     * Sum of individually priced known retry attempts; absent when no retry
+     * usage is known or its price cannot be established.
+     */
+    failed_retry_cost_microusd?: number | null;
+    /**
+     * Known token usage from failed streaming retries on this route, separate
+     * from the successful response's `tokens` and included in run budgets.
      */
     failed_retry_tokens?: QcgModel150 | null;
     /**
@@ -739,11 +745,11 @@ type QcgModel70 = {
 };
 
 /**
- * Unrepresentable failed-charge liability journaled before its audit record.
+ * Unresolved LLM budget liability journaled before any dependent audit record.
  *
- * The first durable record of a combined token and hosted-search failure:
- * known token usage with the `actual_cost_unrepresentable` marker, plus the
- * null-unit hosted-search marker when search spend is also unresolved.
+ * Carries known usage for an unrepresentable actual charge, or a zero token
+ * placeholder with `retry_usage_unrepresentable` when a retry-usage aggregate
+ * cannot fit the journal's u64 counters.
  */
 type QcgModel71 = {
     liability: string;

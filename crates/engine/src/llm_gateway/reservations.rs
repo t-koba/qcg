@@ -440,10 +440,15 @@ impl<'a> LlmGateway<'a> {
             self.write_unresolved_liability_event(node, provider, model, usage, liability, false);
         lock_reservations(self.journal).finish_unresolved_cost_write(tracked, write_result.is_ok());
         if let Err(error) = write_result {
+            let liability_kind = match liability {
+                "actual_cost_unrepresentable" => "unknown-cost",
+                "retry_usage_unrepresentable" => "retry-usage",
+                _ => "unresolved budget",
+            };
             return Err(StepError::failed(
                 &node.id,
                 format!(
-                    "{failure_context}; unable to durably record unresolved budget liability: {error}"
+                    "{failure_context}; unable to durably record {liability_kind} liability: {error}"
                 ),
             ));
         }
