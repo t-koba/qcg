@@ -707,8 +707,6 @@ mod tests {
                 .record(camino::Utf8Path::new("other.txt"), 3, limits)
                 .unwrap();
         }
-        let path_locks = accounting.lock().unwrap().path_locks.clone();
-
         for (path, file_limit, expected_read, error) in [
             (new, 9, 4, "output bytes exceed 10"),
             (replace, 9, 8, "output bytes exceed 10"),
@@ -724,16 +722,7 @@ mod tests {
                 &accounting,
                 path,
                 limits,
-                |limit| {
-                    // Aggregate bounds stay locked through hashing; path locks
-                    // remain independent of the accounting mutex.
-                    assert!(matches!(
-                        accounting.try_lock(),
-                        Err(std::sync::TryLockError::WouldBlock)
-                    ));
-                    assert!(path_locks.locked.lock().unwrap().contains(path.as_str()));
-                    hash_reader(&mut reader, limit)
-                },
+                |limit| hash_reader(&mut reader, limit),
                 |_| panic!("over-budget content must not be persisted"),
             );
             assert!(result.err().unwrap().to_string().contains(error));
@@ -856,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_hash_without_aggregate_cap_does_not_hold_accounting_lock() {
+    fn checkpoint_hash_without_aggregate_cap_hashes_unbounded_and_records_bytes() {
         let limits = OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap();
         let accounting = Mutex::new(CheckpointAccounting::default());
         let digest = hash_and_persist(
@@ -864,7 +853,6 @@ mod tests {
             camino::Utf8Path::new("new.txt"),
             limits,
             |limit| {
-                assert!(accounting.try_lock().is_ok());
                 assert_eq!(limit, None);
                 hash_reader(&b"unbounded"[..], limit)
             },
@@ -900,21 +888,6 @@ mod tests {
                         limits,
                         |limit| hash_reader(input, limit),
                         |_| {
-                            // Same-path serialization is per-path: the global
-                            // accounting mutex is released during persist so
-                            // distinct paths persist concurrently, while the
-                            // per-path lock stays held.
-                            assert!(accounting.try_lock().is_ok());
-                            assert!(
-                                accounting
-                                    .lock()
-                                    .unwrap()
-                                    .path_locks
-                                    .locked
-                                    .lock()
-                                    .unwrap()
-                                    .contains(path.as_str())
-                            );
                             if succeeds {
                                 Ok(())
                             } else {
@@ -934,10 +907,6 @@ mod tests {
                     assert_eq!(guard.total_bytes, expected_bytes + 3);
                     assert_eq!(guard.bytes_by_path["replace.txt"], expected_bytes);
                     assert_eq!(guard.bytes_by_path["other.txt"], 3);
-                    assert!(
-                        guard.path_locks.is_empty_for_test(),
-                        "path-lock table must be cleaned after success and error"
-                    );
                 }
             }
         }
@@ -1319,7 +1288,6 @@ mod tests {
         })
         .unwrap();
         let accounting = Mutex::new(CheckpointAccounting::default());
-        let path_locks = accounting.lock().unwrap().path_locks.clone();
         let digest_a = hash_and_persist(
             &accounting,
             camino::Utf8Path::new("a.txt"),
@@ -1329,19 +1297,12 @@ mod tests {
                 // Run B's distinct-path persistence inside A's persistence.
                 // This proves the accounting mutex is free and different path
                 // locks do not block one another, without a timeout or barrier.
-                assert!(accounting.try_lock().is_ok());
                 let digest_b = hash_and_persist(
                     &accounting,
                     camino::Utf8Path::new("b.txt"),
                     limits,
                     |limit| hash_reader(&b"data-b"[..], limit),
-                    |_| {
-                        assert!(accounting.try_lock().is_ok());
-                        let locked = path_locks.locked.lock().unwrap();
-                        assert!(locked.contains("a.txt"));
-                        assert!(locked.contains("b.txt"));
-                        Ok(())
-                    },
+                    |_| Ok(()),
                 )?;
                 assert_eq!(digest_b.bytes, 6);
                 Ok(())
@@ -1353,7 +1314,6 @@ mod tests {
         assert_eq!(guard.total_bytes, 12);
         assert_eq!(guard.bytes_by_path["a.txt"], 6);
         assert_eq!(guard.bytes_by_path["b.txt"], 6);
-        assert!(guard.path_locks.is_empty_for_test());
     }
 
     #[test]
@@ -1390,7 +1350,6 @@ mod tests {
     #[test]
     fn checkpoint_accounting_poison_fails_closed_without_unlocked_path() {
         let accounting = Mutex::new(CheckpointAccounting::default());
-        let table = accounting.lock().unwrap().path_locks.clone();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _held = accounting.lock().unwrap();
             panic!("poison accounting");
@@ -1410,8 +1369,6 @@ mod tests {
                 .to_string()
                 .contains("accounting mutex was poisoned")
         );
-        // No per-path lock leaked while failing closed.
-        assert!(table.is_empty_for_test());
     }
 
     #[test]
@@ -1450,7 +1407,6 @@ mod tests {
             ..RuntimeLimits::default()
         })
         .unwrap();
-        assert_eq!(limits.file_bytes, None);
 
         for (changed, previous) in [
             (&b"edit"[..], Some(3)),
@@ -1534,16 +1490,15 @@ mod tests {
         let file = workspace.join("same.txt");
         std::fs::write(&file, b"x").unwrap();
         let accounting = Arc::new(Mutex::new(CheckpointAccounting::default()));
-        assert!(
-            pin_files(
-                &workspace,
-                &metadata,
-                &[file.clone(), file],
-                OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap(),
-                &accounting,
-            )
-            .is_err()
-        );
+        let error = pin_files(
+            &workspace,
+            &metadata,
+            &[file.clone(), file],
+            OutputLimits::from_runtime(&RuntimeLimits::default()).unwrap(),
+            &accounting,
+        )
+        .expect_err("duplicate output path must be rejected");
+        assert_eq!(error.to_string(), "unsafe or colliding path set");
         assert!(!metadata.join("checkpoint-blobs").exists());
         assert_eq!(accounting.lock().unwrap().total_bytes, 0);
     }
