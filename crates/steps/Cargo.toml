@@ -41,8 +41,11 @@ windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 [dev-dependencies]
 dev-dependencies.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-engine = { path = "../engine", features = ["test-support"] }
+engine = { path = "../engine", features = ["test-support", "test-probe"] }
+llm = { path = "../llm", features = ["test-probe"] }
 # Tests use MCP session probes and the shared OAuth fixture; production builds do not.
 mcp = { path = "../mcp", features = ["test-probe", "test-support"] }
+# Self dev-edge selects the test feature when this crate is the test target.
+steps = { path = ".", default-features = false, features = ["test-probe"] }
 axum.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }

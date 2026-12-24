@@ -34,4 +34,7 @@ url.workspace = true
 
 [dev-dependencies]
 dev-dependencies.workspace = true
+# Self dev-edge selects the union test feature when this crate is the test target.
+llm = { path = ".", default-features = false, features = ["test-probe"] }
+mcp = { path = "../mcp", features = ["test-probe", "test-support"] }
 tokio = { workspace = true, features = ["test-util"] }

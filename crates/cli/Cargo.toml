@@ -48,5 +48,7 @@ zip.workspace = true
 
 [dev-dependencies]
 dev-dependencies.workspace = true
-service = { path = "../service", features = ["test-probe"] }
+engine = { path = "../engine", features = ["test-support", "test-probe"] }
+mcp = { path = "../mcp", features = ["test-probe", "test-support"] }
+service = { path = "../service", features = ["test-hooks", "test-probe"] }
 tracing.workspace = true

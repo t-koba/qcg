@@ -26,3 +26,6 @@ toml.workspace = true
 
 [dev-dependencies]
 dev-dependencies.workspace = true
+engine = { path = "../../crates/engine", features = ["test-support", "test-probe"] }
+mcp = { path = "../../crates/mcp", features = ["test-probe", "test-support"] }
+service = { path = "../../crates/service", features = ["test-hooks", "test-probe"] }

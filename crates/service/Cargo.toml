@@ -51,5 +51,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 dev-dependencies.workspace = true
-engine = { path = "../engine", features = ["test-support"] }
+# Self dev-edge selects the union test features when this crate is the test target.
+engine = { path = "../engine", features = ["test-support", "test-probe"] }
+mcp = { path = "../mcp", features = ["test-probe", "test-support"] }
+service = { path = ".", default-features = false, features = ["test-hooks", "test-probe"] }
 tokio = { workspace = true, features = ["net", "test-util"] }

@@ -38,8 +38,9 @@ tower-http = { workspace = true, optional = true }
 
 [dev-dependencies]
 dev-dependencies.workspace = true
-engine = { path = "../engine", features = ["test-probe"] }
-service = { path = "../service", features = ["test-hooks"] }
+engine = { path = "../engine", features = ["test-support", "test-probe"] }
+mcp = { path = "../mcp", features = ["test-probe", "test-support"] }
+service = { path = "../service", features = ["test-hooks", "test-probe"] }
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

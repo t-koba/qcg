@@ -41,6 +41,10 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 
 [dev-dependencies]
 dev-dependencies.workspace = true
+# Self dev-edge selects the union test features when this crate is the test target.
+engine = { path = ".", default-features = false, features = ["test-support", "test-probe"] }
+llm = { path = "../llm", features = ["test-probe"] }
+mcp = { path = "../mcp", features = ["test-probe", "test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 toml.workspace = true
 

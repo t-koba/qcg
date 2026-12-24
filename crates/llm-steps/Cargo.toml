@@ -34,7 +34,8 @@ url.workspace = true
 [dev-dependencies]
 dev-dependencies.workspace = true
 # Enables engine's test-support builder for approval/resume e2e tests.
-engine = { path = "../engine", features = ["test-support"] }
+engine = { path = "../engine", features = ["test-support", "test-probe"] }
+llm = { path = "../llm", features = ["test-probe"] }
 # Tests use in-process MCP transport, session probes and the shared OAuth fixture.
 axum.workspace = true
 mcp = { path = "../mcp", features = ["test-probe", "test-support"] }

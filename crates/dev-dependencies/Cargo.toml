@@ -42,6 +42,11 @@ ignored = [
 # Each entry lists the features enabled anywhere in the workspace, so a
 # targeted build of any package selects exactly this superset; a dependency
 # added to the workspace with new features belongs here too.
+# Workspace crates' own test-only features (engine, service, mcp, llm, steps)
+# are unified by their members' dev-dependency edges and self dev-edges, not
+# here: listing them here would pull them into every member's test graph and,
+# through service/llm/steps, re-enable mcp's default mcp-oauth under
+# --no-default-features.
 # It must never become a normal dependency: shipped binary features would
 # then change. Alternative backends are deliberately not selected here:
 # rmcp's TLS features (reqwest, reqwest-native-tls, reqwest-tls-no-provider)
