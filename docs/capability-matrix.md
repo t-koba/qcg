@@ -2,10 +2,15 @@
 
 Each row maps a user-visible guarantee to the live test that covers it,
 named by its full qualified test identity exactly as Cargo lists it.
-`scripts/check-capability-matrix.sh` fails when a named qualified identity is
-no longer registered in Cargo’s test listing for the current build, so a guarantee cannot be silently dropped while its claim stays
-behind (ADR 0001: no inert promises). Registration verifies identity — that the
-test exists under that path — not the substance of its assertions.
+`scripts/check-capability-matrix.sh --all` lists the full workspace and fails
+when a named qualified identity is no longer registered in Cargo’s test listing
+for the current build, so a guarantee cannot be silently dropped while its
+claim stays behind (ADR 0001: no inert promises).
+`scripts/check-capability-matrix.sh <package>...` lists only the named packages
+and fails a missing identity unless its basename is declared as a `#[test]`
+function in an unscoped package, which is assumed to own the reference.
+Registration verifies identity — that the test exists under that path — not
+the substance of its assertions.
 
 | ID | Guarantee | Test |
 |----|-----------|------|

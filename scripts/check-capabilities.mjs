@@ -257,6 +257,46 @@ export function unixGatedInFile(source) {
   return platformGatedInFile(source, "win32");
 }
 
+// Declared test basenames in a Rust source tree, ignoring comments and
+// literals. This is a declaration scan, not a build: cfg gates, feature flags
+// and macro-generated tests are not evaluated.
+export function declaredTestBasenamesInSource(source) {
+  const found = new Set();
+  const clean = stripRustNoise(source);
+  const pattern =
+    /#\[(?:tokio::)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(/g;
+  for (const match of clean.matchAll(pattern)) found.add(match[1]);
+  return found;
+}
+
+function declaredTestBasenamesInDir(rootDir) {
+  const found = new Set();
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir)) {
+      const path = join(dir, entry);
+      if (statSync(path).isDirectory()) walk(path);
+      else if (entry.endsWith(".rs"))
+        for (const name of declaredTestBasenamesInSource(readFileSync(path, "utf8")))
+          found.add(name);
+    }
+  };
+  walk(rootDir);
+  return found;
+}
+
+// In scoped mode, refs whose basename is declared in an unscoped package are
+// assumed owned there and skipped when the scoped listing does not register
+// them. The scan walks each unscoped package's manifest directory.
+export function declaredOutsideTests(metadata, scopedPackages) {
+  const scoped = new Set(scopedPackages);
+  const found = new Set();
+  for (const pkg of metadata.packages) {
+    if (scoped.has(pkg.name)) continue;
+    for (const name of declaredTestBasenamesInDir(dirname(pkg.manifest_path))) found.add(name);
+  }
+  return found;
+}
+
 // The wrapper runs Cargo and this transform from the same directory. Join
 // relative Running paths to absolute executables only within this capture.
 export function labelListing(listing, { packages }) {
@@ -347,6 +387,7 @@ export function verify(
   platform = process.platform,
   unixGated = new Set(),
   windowsGated = new Set(),
+  outsideDeclared = null,
 ) {
   const { registered, ambiguousBare } = parseTestListing(listing);
   if (!registered.size) throw new Error("test registry is empty");
@@ -390,18 +431,37 @@ export function verify(
       throw new Error(
         `test identity is ambiguous across targets, qualify it with its binary: ${name}`,
       );
-    if (gated?.has(name.split("::").at(-1))) continue;
-    if (!registered.has(name))
+    const basename = name.split("::").at(-1);
+    if (gated?.has(basename)) continue;
+    if (!registered.has(name)) {
+      if (outsideDeclared?.has(basename)) continue;
       throw new Error(`test is not registered in this build: ${name}`);
+    }
   }
   return names.length;
 }
 if (process.argv[1]?.endsWith("check-capabilities.mjs")) {
-  if (process.argv[2] === "--label-listing") {
-    const [, , , listing, metadata] = process.argv;
+  const args = process.argv.slice(2);
+  if (args[0] === "--label-listing") {
+    const [, listing, metadata] = args;
     process.stdout.write(labelListing(readFileSync(listing, "utf8"), JSON.parse(readFileSync(metadata, "utf8"))));
   } else {
-    const [, , matrix, listing, crates] = process.argv;
+    const scopedAt = args.indexOf("--scoped");
+    const positional = scopedAt === -1 ? args : args.slice(0, scopedAt);
+    const [matrix, listing, crates] = positional;
+    let outsideDeclared = null;
+    if (scopedAt !== -1) {
+      const metadataPath = args[scopedAt + 1];
+      const scopedPackages = args.slice(scopedAt + 2);
+      if (!metadataPath || !scopedPackages.length) {
+        console.error("usage: --scoped <metadata.json> <package>...");
+        process.exit(2);
+      }
+      outsideDeclared = declaredOutsideTests(
+        JSON.parse(readFileSync(metadataPath, "utf8")),
+        scopedPackages,
+      );
+    }
     const cratesDir = crates ?? join(dirname(matrix ?? "docs/capability-matrix.md"), "..", "crates");
     const windows = windowsTarget(process.platform);
     const unavailable = platformGatedTests(cratesDir, process.platform);
@@ -411,6 +471,7 @@ if (process.argv[1]?.endsWith("check-capabilities.mjs")) {
       process.platform,
       windows === true ? unavailable : undefined,
       windows === false ? unavailable : undefined,
+      outsideDeclared,
     );
     console.log(`capability matrix mapping passed (${references} references)`);
   }

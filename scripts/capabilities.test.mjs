@@ -7,6 +7,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   verify,
+  declaredOutsideTests,
   labelListing,
   parseTestListing,
   platformGatedInFile,
@@ -420,6 +421,81 @@ test("listing labels distinguish unresolved binaries and qualify unique targets"
   );
 });
 
+test("scoped verify fails missing in-scope refs and skips intact outside refs", () => {
+  const listing = "engine::tests::kept_test: test";
+  // --all mode: every matrix ref must be registered in the listing.
+  assert.throws(
+    () => verify("| A | outside | `server::tests::elsewhere_test` |", listing),
+    /test is not registered in this build: server::tests::elsewhere_test$/,
+  );
+  // Scoped mode: a ref present in the scoped listing passes.
+  assert.equal(
+    verify("| A | in scope | `engine::tests::kept_test` |", listing, "linux", undefined, undefined, new Set()),
+    1,
+  );
+  // Scoped mode: an unscoped ref whose basename is declared outside is skipped.
+  assert.equal(
+    verify(
+      "| A | in scope | `engine::tests::kept_test` |\n| B | outside | `server::tests::elsewhere_test` |",
+      listing,
+      "linux",
+      undefined,
+      undefined,
+      new Set(["elsewhere_test"]),
+    ),
+    2,
+  );
+  // Scoped mode: a missing in-scope ref still fails even when other packages
+  // declare unrelated test basenames.
+  assert.throws(
+    () =>
+      verify(
+        "| A | renamed in scope | `engine::tests::renamed_test` |",
+        listing,
+        "linux",
+        undefined,
+        undefined,
+        new Set(["elsewhere_test"]),
+      ),
+    /test is not registered in this build: engine::tests::renamed_test$/,
+  );
+});
+
+test("scoped outside declaration scan reads only unscoped package directories", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "capability-scope-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const scopedDir = join(root, "scoped");
+  const otherDir = join(root, "other");
+  mkdirSync(join(scopedDir, "src"), { recursive: true });
+  mkdirSync(join(otherDir, "tests"), { recursive: true });
+  writeFileSync(join(scopedDir, "Cargo.toml"), "");
+  writeFileSync(join(otherDir, "Cargo.toml"), "");
+  writeFileSync(join(scopedDir, "src/lib.rs"), "#[test] fn only_in_scoped_package() {}\n");
+  writeFileSync(
+    join(otherDir, "tests/integration.rs"),
+    `// #[test] fn commented_out() {}
+#[tokio::test]
+async fn other_package_test() {}
+`,
+  );
+  const metadata = {
+    packages: [
+      { name: "scoped", manifest_path: join(scopedDir, "Cargo.toml") },
+      { name: "other", manifest_path: join(otherDir, "Cargo.toml") },
+    ],
+  };
+  assert.deepEqual(declaredOutsideTests(metadata, ["scoped"]), new Set(["other_package_test"]));
+});
+
+test("matrix wrapper requires --all or package names", () => {
+  const wrapper = fileURLToPath(new URL("check-capability-matrix.sh", import.meta.url));
+  for (const args of [[], ["--bogus"], ["--all", "engine"]]) {
+    const result = spawnSync("bash", [wrapper, ...args], { encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /pass package names for a scoped check or --all/);
+  }
+});
+
 test("matrix wrapper distinguishes packages across Cargo build configurations", (t) => {
   const root = mkdtempSync(join(tmpdir(), "capability-workspace-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -452,7 +528,7 @@ ${features}
     function check(...identities) {
       const refs = identities.map((identity) => `\`${identity}\``).join(" ");
       writeFileSync(join(root, "docs/capability-matrix.md"), `| A | guarantee | ${refs} \`suite::workspace_feature\` |\n`);
-      const result = spawnSync("bash", [join(root, "scripts", wrapper)], {
+      const result = spawnSync("bash", [join(root, "scripts", wrapper), "--all"], {
         encoding: "utf8",
         env: { ...process.env, CARGO_TARGET_DIR: join(root, target), RUSTFLAGS: flags },
       });
