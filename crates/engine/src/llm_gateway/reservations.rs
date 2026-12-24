@@ -395,12 +395,13 @@ impl<'a> LlmGateway<'a> {
         lock_reservations(self.journal).release_pending(&reservation);
     }
 
-    pub(super) fn write_unrepresentable_liability_event(
+    pub(super) fn write_unresolved_liability_event(
         &self,
         node: &NodeDef,
         provider: &str,
         model: &str,
         usage: &TokenUsage,
+        liability: &str,
         unknown_search: bool,
     ) -> Result<(), StepError> {
         let mut payload = json!({
@@ -408,7 +409,7 @@ impl<'a> LlmGateway<'a> {
             "provider": provider,
             "model": model,
             "tokens": usage,
-            "liability": "actual_cost_unrepresentable"
+            "liability": liability
         });
         // A combined failure carries both liabilities in the first durable
         // record: the token charge plus the hosted-search marker, mirroring
@@ -425,6 +426,30 @@ impl<'a> LlmGateway<'a> {
             .step_err(&node.id)
     }
 
+    fn record_unresolved_liability(
+        &self,
+        node: &NodeDef,
+        provider: &str,
+        model: &str,
+        usage: &TokenUsage,
+        liability: &str,
+        failure_context: &str,
+    ) -> Result<(), StepError> {
+        let tracked = lock_reservations(self.journal).begin_unresolved_cost_write();
+        let write_result =
+            self.write_unresolved_liability_event(node, provider, model, usage, liability, false);
+        lock_reservations(self.journal).finish_unresolved_cost_write(tracked, write_result.is_ok());
+        if let Err(error) = write_result {
+            return Err(StepError::failed(
+                &node.id,
+                format!(
+                    "{failure_context}; unable to durably record unresolved budget liability: {error}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn record_unrepresentable_liability(
         &self,
         node: &NodeDef,
@@ -432,18 +457,31 @@ impl<'a> LlmGateway<'a> {
         model: &str,
         usage: &TokenUsage,
     ) -> Result<(), StepError> {
-        let tracked = lock_reservations(self.journal).begin_unresolved_cost_write();
-        let write_result =
-            self.write_unrepresentable_liability_event(node, provider, model, usage, false);
-        lock_reservations(self.journal).finish_unresolved_cost_write(tracked, write_result.is_ok());
-        if let Err(error) = write_result {
-            return Err(StepError::failed(
-                &node.id,
-                format!(
-                    "reported LLM usage has an unrepresentable actual charge; unable to durably record unknown-cost liability: {error}"
-                ),
-            ));
-        }
-        Ok(())
+        self.record_unresolved_liability(
+            node,
+            provider,
+            model,
+            usage,
+            "actual_cost_unrepresentable",
+            "reported LLM usage has an unrepresentable actual charge",
+        )
+    }
+
+    pub(super) fn record_unrepresentable_retry_usage(
+        &self,
+        node: &NodeDef,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), StepError> {
+        // The aggregate cannot be represented by the journal's u64 counters;
+        // store no fabricated partial count and make the budget unresolved.
+        self.record_unresolved_liability(
+            node,
+            provider,
+            model,
+            &TokenUsage::default(),
+            "retry_usage_unrepresentable",
+            "validated LLM retry usage cannot be represented in the run budget",
+        )
     }
 }

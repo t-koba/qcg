@@ -1130,9 +1130,9 @@ a null attempt because cancellation during backoff versus an active attempt
 cannot be distinguished there; it never invents an additional dispatched attempt.
 These observation events
 follow the configured audit policy. They contain no request body, endpoint,
-credentials, or upstream error text. Successful calls still account usage once;
-failed attempts can incur unreported upstream usage, so retries/fallback are not
-an upstream spending guarantee.
+credentials, or upstream error text. Successful calls settle their reported
+usage and validated failed-retry usage exactly once; attempts without usage
+remain unknown, so retries/fallback are not an upstream spending guarantee.
 
 ### Budget and fallback policy guidance
 
@@ -1146,9 +1146,11 @@ flagged, since totals may understate spend. Chat token and cost ceilings use
 estimated preflight admission (prompt bytes/4 plus the requested max output,
 priced on the initial route) plus post-hoc accounting from reported usage:
 local admission and accounting cannot guarantee that the provider never
-exceeds the ceiling, since token-dense input, a pricier fallback route, and
-retry attempts with unreported usage can all exceed the estimate. Do not
-treat the local ceiling as an upstream spending guarantee.
+exceeds the ceiling: token-dense input, a pricier fallback route, or retry
+attempts without reported usage can exceed the estimate. Reported retry usage
+joins settled totals before later work is admitted, but this is not a live
+upstream cap and does not prevent an in-flight provider retry. Do not treat the
+local ceiling as an upstream spending guarantee.
 
 Policy guidance for authors:
 

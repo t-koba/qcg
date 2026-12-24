@@ -17,7 +17,9 @@ versions, prompt-cache settings and subscription-auth policy. Deployments can
 override shipped authentication settings while issuer-anchored HTTPS discovery
 and request validation remain enforced. Requests fail closed when a selected
 provider cannot honor declared transport or request controls. Cost reports
-include failed attempts and conservatively handle usage that cannot be priced;
+include failed attempts and conservatively handle usage that cannot be priced.
+Known usage from failed streaming retries is charged once at each attempt's
+pricing tier, included in run budgets and cost reports, and preserved on replay.
 `runs compare` verifies recorded generator packages before reporting. OTLP
 traces go to the configured endpoint without following redirects.
 

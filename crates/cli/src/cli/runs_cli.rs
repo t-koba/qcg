@@ -1358,9 +1358,9 @@ pub(crate) fn show_costs(
             // liability and never cleared, so liability presence here is the
             // folded-state signal: known tokens with unknown dollars keep
             // the report from reading as fully priced. Tokens join the
-            // provider/model aggregates; the unknown charge never invents a
-            // value and never changes cost totals. The token-less audit row
-            // stays audit-only below and settles nothing twice.
+            // provider/model aggregates; an unknown charge never invents a
+            // value or changes cost totals. The token-less audit row stays
+            // audit-only below and settles nothing twice.
             if let api::RunEventData::LlmCostUnresolved(data) = &event.data {
                 unpriced = true;
                 if !by_model {
@@ -1379,9 +1379,8 @@ pub(crate) fn show_costs(
             }
             // Failed attempts settle exactly once via their journaled charge:
             // usage-bearing `llm_route_failed` rows join the same
-            // provider/model aggregates as settled calls, while
-            // `failed_retry_tokens` on the later `llm_call` stays
-            // telemetry-only and is never added here.
+            // provider/model aggregates as settled calls. Successful calls
+            // aggregate their separate retry usage and charge below.
             if let api::RunEventData::LlmRouteFailed(data) = &event.data {
                 unpriced |= data.web_search.is_some();
                 let Some(tokens) = data.tokens.as_ref() else {
@@ -1418,13 +1417,33 @@ pub(crate) fn show_costs(
             let api::RunEventData::LlmCall(data) = &event.data else {
                 continue;
             };
-            let billed = data.tokens.input.saturating_add(data.tokens.output) > 0;
+            let mut tokens = data.tokens.clone();
+            if let Some(retry) = &data.failed_retry_tokens {
+                tokens.input = tokens.input.saturating_add(retry.input);
+                tokens.output = tokens.output.saturating_add(retry.output);
+                tokens.reasoning = tokens.reasoning.saturating_add(retry.reasoning);
+                tokens.cached_input = tokens.cached_input.saturating_add(retry.cached_input);
+                tokens.cache_creation_input = tokens
+                    .cache_creation_input
+                    .saturating_add(retry.cache_creation_input);
+                tokens.cached_input_omitted |= retry.cached_input_omitted;
+                tokens.cache_creation_input_omitted |= retry.cache_creation_input_omitted;
+            }
+            let billed = tokens.input.saturating_add(tokens.output) > 0;
+            let retry_billed = data
+                .failed_retry_tokens
+                .as_ref()
+                .is_some_and(|retry| retry.input.saturating_add(retry.output) > 0);
+            let cost = data
+                .cost_microusd
+                .saturating_add(data.failed_retry_cost_microusd.unwrap_or(0));
             let pricing = contract
                 .as_ref()
                 .and_then(|contract| find_pricing(contract, &data.provider, &data.model));
             let search = data.web_search.as_ref();
             let unpriced_call = search.is_some_and(|usage| usage.cost_microusd.is_none())
-                || (billed && data.cost_microusd == 0 && pricing.is_none())
+                || (retry_billed && data.failed_retry_cost_microusd.is_none())
+                || (billed && cost == 0 && pricing.is_none())
                 // A conservatively settled cache split is exact-or-higher,
                 // so it joins the same not-exact signal via the existing flag.
                 || data.cost_estimated;
@@ -1437,8 +1456,8 @@ pub(crate) fn show_costs(
                 contract.as_ref(),
                 &data.provider,
                 &data.model,
-                &data.tokens,
-                Some(data.cost_microusd),
+                &tokens,
+                Some(cost),
                 unpriced_call,
             );
         }

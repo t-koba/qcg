@@ -183,7 +183,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `repair_attempt_finished` | `attempt`, `status` |
 | `regenerate_attempt_started` | `attempt`, `max_attempts` |
 | `regenerate_attempt_finished` | `attempt`, `status` |
-| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `inference`, `failed_retry_tokens`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
+| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `inference`, `failed_retry_tokens`, `failed_retry_cost_microusd`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
 | `llm_delta` | `provider`, `model`, `index`, `text` |
 | `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |
 | `agent_checkpoint` | `turn`, `phase`, `checkpoint` |
@@ -289,8 +289,17 @@ or secret.
 On a successful streaming route, `llm_call.failed_retry_tokens` reports the sum
 of known, validated usage from failed attempts retried on that route. Missing
 or invalid usage is skipped; explicit zeros are retained. The field is absent
-if no usage is known or the sum overflows. `tokens` still describes only the
-successful attempt; retry usage does not change costs or budgets.
+if no usage is known. Each known retry is priced at its own provider/model
+context tier; `failed_retry_cost_microusd` is the sum of those settled charges
+and is absent when no retry usage is known or its price cannot be established.
+`cost_microusd` remains the successful response charge, while run budgets and
+`runs costs` include both fields. `cost_estimated` is true if either settled
+portion is conservative. `tokens` still describes only the successful attempt;
+`failed_retry_tokens` remains separate for attribution and trace projection.
+If known retry token totals overflow the journal's u64 counters, the gateway
+records an `llm_cost_unresolved` liability with `retry_usage_unrepresentable`
+and stops further budgeted work rather than treating the missing aggregate as
+zero.
 
 `llm_route_failed.attempt` remains the one-based route position, not an internal
 transport-attempt count. `fallback_index` is its zero-based equivalent;

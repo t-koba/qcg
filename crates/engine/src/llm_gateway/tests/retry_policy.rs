@@ -305,7 +305,7 @@ async fn gateway_revalidates_fallback_model_without_stripping_seed_or_effort() {
 }
 
 #[tokio::test]
-async fn successful_stream_retry_usage_is_telemetry_only() {
+async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
     let usage = |input| {
         Some(TokenUsage {
             input,
@@ -325,10 +325,11 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
         ..Default::default()
     });
     let success = &[("input_tokens", 3), ("output_tokens", 2)][..];
-    for (attempts, expected, projected) in [
+    for (attempts, expected, expected_retry_cost, projected) in [
         (
             vec![valid, usage(7)],
             Some((20, 4, 2, 3, 5)),
+            Some(145),
             &[
                 ("input_tokens", 23),
                 ("output_tokens", 6),
@@ -337,10 +338,13 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
                 ("cache_write.input_tokens", 5),
             ][..],
         ),
-        (vec![None, invalid.clone()], None, success),
-        (vec![invalid, usage(0)], Some((0, 0, 0, 0, 0)), success),
-        (vec![usage(u64::MAX), usage(1)], None, success),
-        (vec![usage(u64::MAX)], Some((u64::MAX, 0, 0, 0, 0)), &[]),
+        (vec![None, invalid.clone()], None, None, success),
+        (
+            vec![invalid, usage(0)],
+            Some((0, 0, 0, 0, 0)),
+            Some(0),
+            success,
+        ),
     ] {
         let attempts_count = attempts.len();
         let mut primary = TransportProvider::new("primary", attempts_count, "retry");
@@ -349,31 +353,58 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
         let primary = Arc::new(primary);
         let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
         let dir = test_dir("successful-stream-retry-usage");
-        let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let journal = test_journal(&dir, &run_id);
         let secrets = SecretStore::default();
         let mut routes = test_routes(&[("primary", "test")]);
         routes[0].input_cost_per_million_usd = Some(1.0);
         routes[0].output_cost_per_million_usd = Some(2.0);
+        routes[0].cache_read_input_cost_per_million_usd = Some(1.0);
+        routes[0].cache_creation_input_cost_per_million_usd = Some(1.0);
+        routes[0].cost_tiers = vec![policy::CostTier {
+            threshold_tokens: 10,
+            input_cost_per_million_usd: Some(10.0),
+            cache_read_input_cost_per_million_usd: Some(1.0),
+            cache_creation_input_cost_per_million_usd: Some(1.0),
+            output_cost_per_million_usd: Some(20.0),
+        }];
         let gateway = LlmGateway::new(
             router(primary.clone(), fallback),
             &secrets,
             &journal,
             CancellationToken::new(),
             LlmCostBudget {
-                max_tokens: Some(256),
-                max_cost_microusd: Some(256),
+                max_tokens: Some(128),
+                max_cost_microusd: Some(1200),
                 require_pricing: true,
             },
             routes.clone(),
-        );
+        )
+        .with_reuse(true, None, &dir);
+        let node = test_node();
         let request = request_for("primary", true);
-        let response = gateway
-            .complete(&test_node(), request, &routes, |_| json!({}))
+        let outcome = gateway
+            .complete_with_reuse(&node, request.clone(), &routes, |_| json!({}))
             .await
             .unwrap();
-        assert_eq!((response.usage.input, response.usage.output), (3, 2));
+        assert!(!outcome.reused);
+        assert_eq!(
+            (outcome.response.usage.input, outcome.response.usage.output),
+            (3, 2)
+        );
         assert_eq!(primary.calls.load(Ordering::SeqCst), attempts_count + 1);
         assert!(route_failure_events(&dir).is_empty());
+        let expected_failed = expected.unwrap_or((0, 0, 0, 0, 0));
+        assert_eq!(
+            (
+                outcome.failed_usage.input,
+                outcome.failed_usage.output,
+                outcome.failed_usage.reasoning,
+                outcome.failed_usage.cached_input,
+                outcome.failed_usage.cache_creation_input,
+            ),
+            expected_failed
+        );
 
         let recorded = events(&dir);
         let call = recorded
@@ -389,6 +420,7 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
             (data.tokens.input, data.tokens.output, data.cost_microusd),
             (3, 2, 7)
         );
+        assert_eq!(data.failed_retry_cost_microusd, expected_retry_cost);
         assert_eq!(
             call.get("failed_retry_tokens").is_some(),
             expected.is_some()
@@ -410,14 +442,146 @@ async fn successful_stream_retry_usage_is_telemetry_only() {
             assert_eq!(route.unwrap().token_usage().collect::<Vec<_>>(), projected);
         }
         let budget = journal.state().budget;
+        let expected_budget = if expected_failed.0 == 20 {
+            (23, 6, 3, 5, 152)
+        } else {
+            (3, 2, 0, 0, 7)
+        };
         assert_eq!(
             (
                 budget.tokens_input,
                 budget.tokens_output,
-                budget.cost_microusd
+                budget.tokens_cached_input,
+                budget.tokens_cache_creation_input,
+                budget.cost_microusd,
             ),
-            (3, 2, 7)
+            expected_budget
         );
+
+        if expected_failed.0 == 20 {
+            let calls_before = primary.calls.load(Ordering::SeqCst);
+            let mut different_request = request.clone();
+            different_request.messages = vec![ChatMessage::text("user", "another request")];
+            assert!(
+                gateway
+                    .complete_with_reuse(&node, different_request, &routes, |_| json!({}))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(primary.calls.load(Ordering::SeqCst), calls_before);
+        }
+
+        journal
+            .event(
+                "step_finished",
+                json!({"node": node.id, "status": "success"}),
+            )
+            .unwrap();
+        if expected_failed.0 == 20 {
+            let source = Arc::new(ReuseSource::from_events(&run_id, &dir, &events(&dir)));
+            let replay_dir = test_dir("successful-stream-retry-memo-replay");
+            let replay_journal = test_journal(&replay_dir, "successful-stream-retry-memo-replay");
+            let replay_provider = Arc::new(TransportProvider::new("primary", 0, "fail_fast"));
+            let replay_fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+            let replay_gateway = LlmGateway::new(
+                router(replay_provider.clone(), replay_fallback),
+                &secrets,
+                &replay_journal,
+                CancellationToken::new(),
+                LlmCostBudget {
+                    max_tokens: Some(128),
+                    max_cost_microusd: Some(1200),
+                    require_pricing: true,
+                },
+                routes.clone(),
+            )
+            .with_reuse(true, Some(source), &replay_dir);
+            let replayed = replay_gateway
+                .complete_with_reuse(&node, request, &routes, |_| json!({}))
+                .await
+                .unwrap();
+            assert!(replayed.reused);
+            assert_eq!(
+                (
+                    replayed.failed_usage.input,
+                    replayed.failed_usage.output,
+                    replayed.failed_usage.reasoning,
+                    replayed.failed_usage.cached_input,
+                    replayed.failed_usage.cache_creation_input,
+                ),
+                (
+                    outcome.failed_usage.input,
+                    outcome.failed_usage.output,
+                    outcome.failed_usage.reasoning,
+                    outcome.failed_usage.cached_input,
+                    outcome.failed_usage.cache_creation_input,
+                )
+            );
+            assert_eq!(replay_provider.calls.load(Ordering::SeqCst), 0);
+            drop(replay_gateway);
+            drop(replay_journal);
+            let _ = std::fs::remove_dir_all(replay_dir);
+        }
+
+        drop(gateway);
+        drop(journal);
+        let reopened = JournalWriter::create(&dir.join("journal.jsonl"), &run_id, false, None)
+            .expect("journal replay should recover retry accounting");
+        let replayed = reopened.state().budget;
+        assert_eq!(
+            (
+                replayed.tokens_input,
+                replayed.tokens_output,
+                replayed.tokens_cached_input,
+                replayed.tokens_cache_creation_input,
+                replayed.cost_microusd,
+            ),
+            expected_budget
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn successful_retry_usage_overflow_is_durable_and_blocks_budgeted_work() {
+    for attempts in [vec![u64::MAX, 1], vec![u64::MAX]] {
+        let mut primary = TransportProvider::new("primary", attempts.len(), "retry");
+        primary.policy = retry_sent("retry");
+        primary.stream_usage = attempts
+            .iter()
+            .map(|input| {
+                Some(TokenUsage {
+                    input: *input,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let primary = Arc::new(primary);
+        let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+        let dir = test_dir("successful-retry-usage-overflow");
+        let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+        let secrets = SecretStore::default();
+        let gateway = test_gateway(router(primary.clone(), fallback), &secrets, &journal);
+        let error = gateway
+            .complete(
+                &test_node(),
+                request_for("primary", true),
+                &test_routes(&[("primary", "test")]),
+                |_| json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot be represented"));
+        assert_eq!(primary.calls.load(Ordering::SeqCst), attempts.len() + 1);
+        let recorded = events(&dir);
+        assert!(recorded.iter().all(|event| event["t"] != "llm_call"));
+        let liability = recorded
+            .iter()
+            .find(|event| event["t"] == "llm_cost_unresolved")
+            .expect("overflow must leave a durable unresolved liability");
+        assert_eq!(liability["liability"], "retry_usage_unrepresentable");
+        assert!(journal.state().budget.unresolved_llm_cost);
     }
 }
 

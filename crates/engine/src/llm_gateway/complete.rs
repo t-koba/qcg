@@ -91,9 +91,9 @@ pub(super) fn checked_budget_add(resource: &str, left: u64, right: u64) -> Resul
 pub struct CompletionOutcome {
     pub response: ChatResponse,
     pub reused: bool,
-    /// Exact failed-attempt usage settled while reaching the successful
-    /// response (including zero); local token ceilings count it alongside
-    /// `response.usage`.
+    /// Exact failed-route and failed-retry usage settled while reaching the
+    /// successful response (including zero); local token ceilings count it
+    /// alongside `response.usage`.
     pub failed_usage: TokenUsage,
 }
 
@@ -657,6 +657,45 @@ impl<'a> LlmGateway<'a> {
         // and post-usage budget enforcement) and must not erase exposure.
         *received = true;
         let usage = response.usage.clone();
+        let retry_attempt_usages = trace.attempt_usages();
+        let failed_retry_tokens = match trace.failed_retry_tokens() {
+            Ok(usage) => usage,
+            Err(()) => {
+                self.record_unrepresentable_retry_usage(node, &provider_id, &model_id)?;
+                return Err(StepError::failed(
+                    &node.id,
+                    "failed retry token usage cannot be represented in the run budget",
+                ));
+            }
+        };
+        let total_failed_usage = if let Some(retry_usage) = &failed_retry_tokens {
+            match failed_usage.checked_add(retry_usage) {
+                Ok(total) => total,
+                Err(_) => {
+                    self.record_unrepresentable_retry_usage(node, &provider_id, &model_id)?;
+                    return Err(StepError::failed(
+                        &node.id,
+                        "failed retry token usage cannot be represented in the run budget",
+                    ));
+                }
+            }
+        } else {
+            failed_usage.clone()
+        };
+        let total_call_usage = if let Some(retry_usage) = &failed_retry_tokens {
+            match usage.checked_add(retry_usage) {
+                Ok(total) => total,
+                Err(_) => {
+                    self.record_unrepresentable_retry_usage(node, &provider_id, &model_id)?;
+                    return Err(StepError::failed(
+                        &node.id,
+                        "successful and failed retry token usage cannot be represented in the run budget",
+                    ));
+                }
+            }
+        } else {
+            usage.clone()
+        };
         // A requested search remains visible even if the provider omitted usage.
         let web_search = response.web_search.clone().or_else(|| {
             request
@@ -679,10 +718,65 @@ impl<'a> LlmGateway<'a> {
             Ok(settled) => settled,
             Err(super::cost::CostError::Invalid(error)) => return Err(error),
             Err(super::cost::CostError::Unrepresentable(error)) => {
-                self.record_unrepresentable_liability(node, &provider_id, &model_id, &usage)?;
+                self.record_unrepresentable_liability(
+                    node,
+                    &provider_id,
+                    &model_id,
+                    &total_call_usage,
+                )?;
                 return Err(error);
             }
         };
+        let mut retry_cost = if retry_attempt_usages.is_empty() {
+            None
+        } else {
+            Some(0_u64)
+        };
+        let mut retry_cost_estimated = false;
+        for attempt_usage in &retry_attempt_usages {
+            match self.cost_microusd(
+                node,
+                routes,
+                &provider_id,
+                &model_id,
+                attempt_usage,
+                request.cache_retention,
+                None,
+            ) {
+                Ok(attempt_cost) => {
+                    retry_cost_estimated |= attempt_cost.estimated;
+                    let Some(total) =
+                        retry_cost.and_then(|total| total.checked_add(attempt_cost.microusd))
+                    else {
+                        self.record_unrepresentable_liability(
+                            node,
+                            &provider_id,
+                            &model_id,
+                            &total_call_usage,
+                        )?;
+                        return Err(StepError::failed(
+                            &node.id,
+                            "failed retry cost is not representable in microusd",
+                        ));
+                    };
+                    retry_cost = Some(total);
+                }
+                Err(super::cost::CostError::Invalid(_)) => {
+                    retry_cost = None;
+                    retry_cost_estimated = false;
+                    break;
+                }
+                Err(super::cost::CostError::Unrepresentable(error)) => {
+                    self.record_unrepresentable_liability(
+                        node,
+                        &provider_id,
+                        &model_id,
+                        &total_call_usage,
+                    )?;
+                    return Err(error);
+                }
+            }
+        }
         let mut event = json!({
             "node": node.id,
             "provider": provider_id,
@@ -705,8 +799,11 @@ impl<'a> LlmGateway<'a> {
         // A conservative settlement is replay-visible as an estimate: the
         // journaled figure is exact-or-higher, never an exact metering.
         // Absent on exact calls so older journals keep decoding as exact.
-        if settled.estimated {
+        if settled.estimated || retry_cost_estimated {
             event["cost_estimated"] = json!(true);
+        }
+        if let Some(cost) = retry_cost {
+            event["failed_retry_cost_microusd"] = json!(cost);
         }
         // The requested cache policy is the TTL cost basis: usage totals may
         // omit the TTL breakdown, so the requested tier rides with the call.
@@ -733,10 +830,8 @@ impl<'a> LlmGateway<'a> {
         }
         merge_event_extra(&mut event, event_extra(&response));
         event["retry_decisions"] = json!(trace.decisions());
-        if let Some(usage) = trace.failed_retry_tokens() {
+        if let Some(usage) = failed_retry_tokens {
             event["failed_retry_tokens"] = json!(usage);
-        } else if let Some(fields) = event.as_object_mut() {
-            fields.remove("failed_retry_tokens");
         }
         event["inference"] = json!(inference);
         self.journal.event("llm_call", event).step_err(&node.id)?;
@@ -767,7 +862,7 @@ impl<'a> LlmGateway<'a> {
                 node: node.id.clone(),
             });
         }
-        Ok((response, failed_usage))
+        Ok((response, total_failed_usage))
     }
 
     fn check_budget(&self) -> Result<(), StepError> {
@@ -933,11 +1028,12 @@ impl<'a> LlmGateway<'a> {
         // unrepresentable charge and never a call record before it.
         if let Some(aggregate) = unrepresentable_tokens {
             let tracked = lock_reservations(self.journal).begin_unresolved_cost_write();
-            let liability_result = self.write_unrepresentable_liability_event(
+            let liability_result = self.write_unresolved_liability_event(
                 node,
                 &route.provider,
                 &route.model,
                 &aggregate,
+                "actual_cost_unrepresentable",
                 unknown_search,
             );
             let liability_durable = liability_result.is_ok();

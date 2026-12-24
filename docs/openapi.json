@@ -1702,6 +1702,15 @@
             "minimum": 0,
             "type": "integer"
           },
+          "failed_retry_cost_microusd": {
+            "description": "Sum of individually priced known retry attempts; absent when no retry\nusage is known or its price cannot be established.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "failed_retry_tokens": {
             "anyOf": [
               {
@@ -1711,7 +1720,7 @@
                 "type": "null"
               }
             ],
-            "description": "Known usage from failed streaming retries on this route; telemetry only."
+            "description": "Known token usage from failed streaming retries on this route, separate\nfrom the successful response's `tokens` and included in run budgets."
           },
           "inference": {
             "anyOf": [
@@ -2223,7 +2232,7 @@
       },
       "LlmCostUnresolvedEventData": {
         "additionalProperties": false,
-        "description": "Unrepresentable failed-charge liability journaled before its audit record.\n\nThe first durable record of a combined token and hosted-search failure:\nknown token usage with the `actual_cost_unrepresentable` marker, plus the\nnull-unit hosted-search marker when search spend is also unresolved.",
+        "description": "Unresolved LLM budget liability journaled before any dependent audit record.\n\nCarries known usage for an unrepresentable actual charge, or a zero token\nplaceholder with `retry_usage_unrepresentable` when a retry-usage aggregate\ncannot fit the journal's u64 counters.",
         "properties": {
           "liability": {
             "type": "string"

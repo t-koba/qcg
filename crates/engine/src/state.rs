@@ -696,13 +696,26 @@ impl RunState {
         } else {
             "llm_call"
         };
-        let Some(tokens) = event.get("tokens").and_then(Value::as_object) else {
+        let Some(tokens) = event.get("tokens") else {
             if require_usage {
                 return Err(crate::JournalError::InvalidEvent(
                     "unresolved LLM cost event requires token usage".into(),
                 ));
             }
             return Ok(());
+        };
+        self.fold_llm_token_usage(tokens, event_kind)
+    }
+
+    fn fold_llm_token_usage(
+        &mut self,
+        tokens: &Value,
+        event_kind: &str,
+    ) -> Result<(), crate::JournalError> {
+        let Some(tokens) = tokens.as_object() else {
+            return Err(crate::JournalError::InvalidEvent(format!(
+                "{event_kind} event has invalid token usage"
+            )));
         };
         let counter = |name: &str| -> Result<u64, crate::JournalError> {
             tokens

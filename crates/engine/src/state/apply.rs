@@ -240,22 +240,39 @@ impl RunState {
 
     pub(super) fn apply_llm_call(&mut self, event: &Value) -> Result<(), crate::JournalError> {
         self.fold_llm_usage(event, false)?;
+        if let Some(tokens) = event.get("failed_retry_tokens") {
+            self.fold_llm_token_usage(tokens, "llm_call")?;
+        }
+        let cost = event
+            .get("cost_microusd")
+            .ok_or_else(|| {
+                crate::JournalError::InvalidEvent(
+                    "llm_call event is missing `cost_microusd`".into(),
+                )
+            })?
+            .as_u64()
+            .ok_or_else(|| crate::JournalError::InvalidEvent("invalid cost counter".into()))?;
+        if event.get("failed_retry_cost_microusd").is_some()
+            && event.get("failed_retry_tokens").is_none()
+        {
+            return Err(crate::JournalError::InvalidEvent(
+                "failed retry cost requires known failed retry tokens".into(),
+            ));
+        }
+        let failed_retry_cost = event
+            .get("failed_retry_cost_microusd")
+            .map(|value| {
+                value.as_u64().ok_or_else(|| {
+                    crate::JournalError::InvalidEvent("invalid failed retry cost counter".into())
+                })
+            })
+            .transpose()?
+            .unwrap_or(0);
         self.budget.cost_microusd = self
             .budget
             .cost_microusd
-            .checked_add(
-                event
-                    .get("cost_microusd")
-                    .ok_or_else(|| {
-                        crate::JournalError::InvalidEvent(
-                            "llm_call event is missing `cost_microusd`".into(),
-                        )
-                    })?
-                    .as_u64()
-                    .ok_or_else(|| {
-                        crate::JournalError::InvalidEvent("invalid cost counter".into())
-                    })?,
-            )
+            .checked_add(cost)
+            .and_then(|total| total.checked_add(failed_retry_cost))
             .ok_or_else(|| crate::JournalError::InvalidEvent("cost counter overflowed".into()))?;
         Ok(())
     }
@@ -269,8 +286,8 @@ impl RunState {
         // successful calls. Token-less failures stay budget-neutral,
         // and a missing charge stays unpriced (flagged by `runs
         // costs`) rather than failing the original route error.
-        // `failed_retry_tokens` on the later `llm_call` stays
-        // telemetry-only and is never folded here.
+        // On `llm_call`, known `failed_retry_tokens` and their optional
+        // per-attempt-priced charge fold alongside the successful response.
         if event.get("tokens").is_some() {
             let calls_before = self.budget.llm_calls;
             self.fold_llm_usage(event, false).map_err(|error| {
@@ -314,7 +331,10 @@ impl RunState {
                 )));
             }
         }
-        if event.get("liability").and_then(Value::as_str) != Some("actual_cost_unrepresentable") {
+        if !matches!(
+            event.get("liability").and_then(Value::as_str),
+            Some("actual_cost_unrepresentable" | "retry_usage_unrepresentable")
+        ) {
             return Err(crate::JournalError::InvalidEvent(
                 "unresolved LLM cost event has an invalid liability marker".into(),
             ));

@@ -303,6 +303,8 @@ fn write_failed_charge_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
             json!({"node": "generate", "provider": "provider", "model": "model",
                 "seed": 1_u64, "max_tokens": 16,
                 "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "failed_retry_tokens": {"input": 2, "output": 1, "cached_input": 0},
+                "failed_retry_cost_microusd": 5_u64,
                 "cost_microusd": 42_u64}),
         )
         .unwrap();
@@ -347,6 +349,7 @@ fn write_unresolved_failed_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
             json!({"node": "generate", "provider": "provider", "model": "model",
                 "seed": 1_u64, "max_tokens": 16,
                 "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "failed_retry_tokens": {"input": 2, "output": 1, "cached_input": 0},
                 "cost_microusd": 42_u64}),
         )
         .unwrap();
@@ -369,24 +372,24 @@ fn write_unresolved_failed_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
 }
 
 #[test]
-fn failed_attempt_charge_joins_totals_and_breakdown_exactly_once() {
+fn retry_and_failed_attempt_charges_join_totals_exactly_once() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()
         .join(format!("runs-costs-failed-{}", uuid::Uuid::now_v7()));
     let runs = write_failed_charge_run(&root, "failed-run");
 
     let value = costs(&runs, true);
-    assert_eq!(value["total_cost_microusd"], 50);
-    assert_eq!(value["runs"][0]["cost_microusd"], 50);
-    assert_eq!(value["runs"][0]["tokens_input"], 110);
-    assert_eq!(value["runs"][0]["tokens_output"], 25);
+    assert_eq!(value["total_cost_microusd"], 55);
+    assert_eq!(value["runs"][0]["cost_microusd"], 55);
+    assert_eq!(value["runs"][0]["tokens_input"], 112);
+    assert_eq!(value["runs"][0]["tokens_output"], 26);
     assert_eq!(value["runs"][0]["unpriced"], false);
     let models = value["models"].as_array().unwrap();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0]["llm_calls"], 2);
-    assert_eq!(models[0]["tokens_input"], 110);
-    assert_eq!(models[0]["tokens_output"], 25);
-    assert_eq!(models[0]["cost_microusd"], 50);
+    assert_eq!(models[0]["tokens_input"], 112);
+    assert_eq!(models[0]["tokens_output"], 26);
+    assert_eq!(models[0]["cost_microusd"], 55);
     assert_eq!(models[0]["unpriced_calls"], 0);
 
     let text = Command::new(env!("CARGO_BIN_EXE_qcg"))
@@ -400,8 +403,8 @@ fn failed_attempt_charge_joins_totals_and_breakdown_exactly_once() {
     assert!(text.status.success());
     let stdout = String::from_utf8(text.stdout).unwrap();
     assert!(
-        stdout.contains("50 microUSD"),
-        "totals must include the failed charge: {stdout}"
+        stdout.contains("55 microUSD"),
+        "totals must include retry and failed-attempt charges: {stdout}"
     );
 
     std::fs::remove_dir_all(root).unwrap();
@@ -418,9 +421,10 @@ fn failed_attempt_without_charge_is_flagged_unpriced_not_dropped() {
     assert_eq!(value["total_cost_microusd"], 42);
     assert_eq!(value["runs"][0]["unpriced"], true);
     let models = value["models"].as_array().unwrap();
-    assert_eq!(models[0]["tokens_input"], 110);
+    assert_eq!(models[0]["tokens_input"], 112);
+    assert_eq!(models[0]["tokens_output"], 26);
     assert_eq!(models[0]["cost_microusd"], 42);
-    assert_eq!(models[0]["unpriced_calls"], 1);
+    assert_eq!(models[0]["unpriced_calls"], 2);
 
     std::fs::remove_dir_all(root).unwrap();
 }

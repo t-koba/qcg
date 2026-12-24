@@ -12,8 +12,8 @@ use crate::routes::invocation_routes;
 pub(crate) struct TextCompletion {
     pub(crate) text: String,
     pub(crate) usage: llm::TokenUsage,
-    /// Exact failed-attempt usage settled while reaching this response;
-    /// local token ceilings count it alongside `usage`.
+    /// Exact failed-route and failed-retry usage settled while reaching this
+    /// response; local token ceilings count it alongside `usage`.
     pub(crate) failed_usage: llm::TokenUsage,
 }
 

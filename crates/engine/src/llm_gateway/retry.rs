@@ -66,13 +66,11 @@ impl RetryTrace {
             .clone()
     }
 
-    pub fn failed_retry_tokens(&self) -> Option<TokenUsage> {
+    pub fn failed_retry_tokens(&self) -> Result<Option<TokenUsage>, ()> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .failed_retry_tokens
-            .as_ref()
-            .ok()?
             .clone()
     }
 

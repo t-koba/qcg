@@ -16,8 +16,8 @@ type Calls = BTreeMap<(String, String), VecDeque<(u64, String, bool)>>;
 
 const MEMO_DIR: &str = "llm-memo";
 
-/// Memo sidecar record: the response and exact failed-attempt usage settled
-/// while reaching it. Current records always carry the charge, including zero;
+/// Memo sidecar record: the response and exact failed-route/retry usage settled
+/// while reaching it. Current records always carry the usage, including zero;
 /// older sidecars without it are not replayable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MemoRecord {
@@ -149,7 +149,7 @@ impl LlmGateway<'_> {
     }
 
     /// Persists a response beside the journal and records its digest.
-    /// The exact settled failed-attempt usage, including zero for a
+    /// The exact settled failed-route/retry usage, including zero for a
     /// failure-free segment, is stored beside the response for replay.
     pub(crate) fn record_response(
         &self,
