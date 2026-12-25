@@ -18,6 +18,7 @@ pub(crate) struct LlmReservations {
     pub(super) pending: PendingReservation,
     pub(super) unresolved_cost_writes: u64,
     pub(super) unresolved_cost_poisoned: bool,
+    pub(super) reservation_overflowed: bool,
     /// Test probe: records whether the transient unresolved-cost gate was
     /// active immediately before the first durable write of an
     /// unrepresentable failed charge.
@@ -33,7 +34,9 @@ pub(super) struct PendingReservation {
 
 impl LlmReservations {
     pub(super) fn unresolved_gate(&self) -> bool {
-        self.unresolved_cost_writes > 0 || self.unresolved_cost_poisoned
+        self.unresolved_cost_writes > 0
+            || self.unresolved_cost_poisoned
+            || self.reservation_overflowed
     }
 
     pub(super) fn begin_unresolved_cost_write(&mut self) -> bool {
@@ -215,11 +218,17 @@ impl<'a> LlmGateway<'a> {
         }))
     }
 
-    pub(super) fn try_reserve(
+    fn check_pending_budget(
         &self,
-        reservation: Option<PendingReservation>,
+        reservations: &LlmReservations,
+        pending: PendingReservation,
     ) -> Result<(), StepError> {
-        let mut reservations = lock_reservations(self.journal);
+        if reservations.reservation_overflowed {
+            return Err(StepError::failed(
+                "budget",
+                "run has overflowed LLM reservation accounting; refusing further spend",
+            ));
+        }
         if reservations.unresolved_gate() {
             return Err(StepError::failed(
                 "budget",
@@ -248,34 +257,101 @@ impl<'a> LlmGateway<'a> {
                 "run has unresolved hosted search cost; refusing blind spend",
             ));
         }
-        let Some(reservation) = reservation else {
-            return Ok(());
-        };
         let spent_tokens = checked_budget_add(
             "settled token usage",
             state.budget.tokens_input,
             state.budget.tokens_output,
         )?;
-        let spent_cost = state.budget.cost_microusd;
-        let next_tokens = checked_budget_add(
-            "pending token reservations",
-            reservations.pending.tokens,
-            reservation.tokens,
-        )?;
-        let next_cost = checked_budget_add(
-            "pending cost reservations",
-            reservations.pending.cost_microusd,
-            reservation.cost_microusd,
-        )?;
         let projected_tokens =
-            checked_budget_add("projected token usage", spent_tokens, next_tokens)?;
-        let projected_cost = checked_budget_add("projected cost usage", spent_cost, next_cost)?;
-        self.check_budget_values(projected_tokens, projected_cost)?;
-        reservations.pending = PendingReservation {
-            tokens: next_tokens,
-            cost_microusd: next_cost,
+            checked_budget_add("projected token usage", spent_tokens, pending.tokens)?;
+        let projected_cost = checked_budget_add(
+            "projected cost usage",
+            state.budget.cost_microusd,
+            pending.cost_microusd,
+        )?;
+        self.check_budget_values(projected_tokens, projected_cost)
+    }
+
+    pub(super) fn try_reserve(
+        &self,
+        reservation: Option<PendingReservation>,
+    ) -> Result<(), StepError> {
+        let mut reservations = lock_reservations(self.journal);
+        let next = if let Some(reservation) = reservation {
+            PendingReservation {
+                tokens: checked_budget_add(
+                    "pending token reservations",
+                    reservations.pending.tokens,
+                    reservation.tokens,
+                )?,
+                cost_microusd: checked_budget_add(
+                    "pending cost reservations",
+                    reservations.pending.cost_microusd,
+                    reservation.cost_microusd,
+                )?,
+            }
+        } else {
+            reservations.pending
         };
+        self.check_pending_budget(&reservations, next)?;
+        reservations.pending = next;
         Ok(())
+    }
+
+    /// Add a known failed attempt to this call's held reservation before the
+    /// router can dispatch its next same-route attempt. The existing estimate
+    /// then covers that next attempt; the known charge remains held until the
+    /// gateway journals it and releases the call reservation.
+    pub(super) fn add_retry_usage_reservation(
+        &self,
+        held: &mut Option<PendingReservation>,
+        observed: PendingReservation,
+    ) -> Result<(), StepError> {
+        let mut reservations = lock_reservations(self.journal);
+        let previous = held.unwrap_or_default();
+        let others = PendingReservation {
+            tokens: reservations.pending.tokens.saturating_sub(previous.tokens),
+            cost_microusd: reservations
+                .pending
+                .cost_microusd
+                .saturating_sub(previous.cost_microusd),
+        };
+        // Exact per-call subtraction is impossible after aggregate overflow.
+        // Poison admission and detach this hold so release cannot reopen it.
+        let mut overflow = || {
+            reservations.reservation_overflowed = true;
+            reservations.pending = PendingReservation {
+                tokens: u64::MAX,
+                cost_microusd: u64::MAX,
+            };
+            *held = None;
+            StepError::failed(
+                "budget",
+                "retry usage reservation overflowed; refusing further spend",
+            )
+        };
+        let Some(tokens) = previous.tokens.checked_add(observed.tokens) else {
+            return Err(overflow());
+        };
+        let Some(cost_microusd) = previous.cost_microusd.checked_add(observed.cost_microusd) else {
+            return Err(overflow());
+        };
+        let combined = PendingReservation {
+            tokens,
+            cost_microusd,
+        };
+        let Some(pending_tokens) = others.tokens.checked_add(combined.tokens) else {
+            return Err(overflow());
+        };
+        let Some(pending_cost) = others.cost_microusd.checked_add(combined.cost_microusd) else {
+            return Err(overflow());
+        };
+        reservations.pending = PendingReservation {
+            tokens: pending_tokens,
+            cost_microusd: pending_cost,
+        };
+        *held = Some(combined);
+        self.check_pending_budget(&reservations, reservations.pending)
     }
 
     /// Fallback admission with transfer semantics: the segment-held estimate
@@ -290,102 +366,40 @@ impl<'a> LlmGateway<'a> {
         next: Option<PendingReservation>,
     ) -> Result<(), StepError> {
         let mut reservations = lock_reservations(self.journal);
-        if reservations.unresolved_gate() {
-            return Err(StepError::failed(
-                "budget",
-                "run has unresolved LLM cost liability; refusing further spend",
-            ));
-        }
-        // Read the fold while holding the reservation lock: a marker can be
-        // durably appended and its transient poison cleared between an
-        // earlier state read and admission otherwise.
-        let state = self.journal.state();
-        if state.terminal.is_some() {
-            return Err(StepError::failed(
-                "budget",
-                "run is terminal; refusing further LLM spend",
-            ));
-        }
-        if state.budget.unresolved_llm_cost {
-            return Err(StepError::failed(
-                "budget",
-                "run has unresolved LLM cost liability; refusing further spend",
-            ));
-        }
-        if self.budget.require_pricing && state.budget.unresolved_search_cost {
-            return Err(StepError::failed(
-                "budget",
-                "run has unresolved hosted search cost; refusing blind spend",
-            ));
-        }
         let current = reservations.pending;
-        let (held_snapshot, next_snapshot) = (*held, next);
-        match (held_snapshot, next_snapshot) {
-            (None, None) => Ok(()),
-            (None, Some(next_reservation)) => {
-                let spent_tokens = checked_budget_add(
-                    "settled token usage",
-                    state.budget.tokens_input,
-                    state.budget.tokens_output,
-                )?;
-                let spent_cost = state.budget.cost_microusd;
-                let next_tokens = checked_budget_add(
+        let next_pending = match (*held, next) {
+            (None, None) | (Some(_), None) => {
+                return self.check_pending_budget(&reservations, current);
+            }
+            (None, Some(next)) => PendingReservation {
+                tokens: checked_budget_add(
                     "pending token reservations",
                     current.tokens,
-                    next_reservation.tokens,
-                )?;
-                let next_cost = checked_budget_add(
+                    next.tokens,
+                )?,
+                cost_microusd: checked_budget_add(
                     "pending cost reservations",
                     current.cost_microusd,
-                    next_reservation.cost_microusd,
-                )?;
-                let projected_tokens =
-                    checked_budget_add("projected token usage", spent_tokens, next_tokens)?;
-                let projected_cost =
-                    checked_budget_add("projected cost usage", spent_cost, next_cost)?;
-                self.check_budget_values(projected_tokens, projected_cost)?;
-                reservations.pending = PendingReservation {
-                    tokens: next_tokens,
-                    cost_microusd: next_cost,
-                };
-                *held = next;
-                Ok(())
-            }
-            (Some(_), None) => Ok(()),
-            (Some(held_reservation), Some(next_reservation)) => {
-                let other_tokens = current.tokens.saturating_sub(held_reservation.tokens);
-                let other_cost = current
-                    .cost_microusd
-                    .saturating_sub(held_reservation.cost_microusd);
-                let new_tokens = checked_budget_add(
+                    next.cost_microusd,
+                )?,
+            },
+            (Some(previous), Some(next)) => PendingReservation {
+                tokens: checked_budget_add(
                     "pending token reservations",
-                    other_tokens,
-                    next_reservation.tokens,
-                )?;
-                let new_cost = checked_budget_add(
+                    current.tokens.saturating_sub(previous.tokens),
+                    next.tokens,
+                )?,
+                cost_microusd: checked_budget_add(
                     "pending cost reservations",
-                    other_cost,
-                    next_reservation.cost_microusd,
-                )?;
-                let spent_tokens = checked_budget_add(
-                    "settled token usage",
-                    state.budget.tokens_input,
-                    state.budget.tokens_output,
-                )?;
-                let spent_cost = state.budget.cost_microusd;
-                let projected_tokens =
-                    checked_budget_add("projected token usage", spent_tokens, new_tokens)?;
-                let projected_cost =
-                    checked_budget_add("projected cost usage", spent_cost, new_cost)?;
-                self.check_budget_values(projected_tokens, projected_cost)?;
-                reservations.pending = PendingReservation {
-                    tokens: new_tokens,
-                    cost_microusd: new_cost,
-                };
-                *held = next;
-                Ok(())
-            }
-        }
+                    current.cost_microusd.saturating_sub(previous.cost_microusd),
+                    next.cost_microusd,
+                )?,
+            },
+        };
+        self.check_pending_budget(&reservations, next_pending)?;
+        reservations.pending = next_pending;
+        *held = next;
+        Ok(())
     }
 
     pub(super) fn release_reservation(&self, reservation: Option<PendingReservation>) {

@@ -20,6 +20,8 @@ provider cannot honor declared transport or request controls. Cost reports
 include failed attempts and conservatively handle usage that cannot be priced.
 Known usage from failed streaming retries is charged once at each attempt's
 pricing tier, included in run budgets and cost reports, and preserved on replay.
+Before a same-route streaming retry, known usage is included in budget admission;
+the retry is refused when it would exceed the configured cap.
 `runs compare` verifies recorded generator packages before reporting. OTLP
 traces go to the configured endpoint without following redirects.
 

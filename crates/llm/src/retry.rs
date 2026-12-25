@@ -5,8 +5,10 @@ pub use model::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// One policy decision per failure, with validated usage when reported by a failed stream.
-pub type RetryObserver = Arc<dyn Fn(&RetryDecision, Option<&crate::TokenUsage>) + Send + Sync>;
+/// One policy decision per failure. Returning `false` refuses a requested
+/// same-route retry before another provider attempt is dispatched.
+pub type RetryAdmission<'a> =
+    Arc<dyn Fn(&RetryDecision, Option<&crate::TokenUsage>) -> bool + Send + Sync + 'a>;
 
 /// Longest provider `error.code` retained for policy matching. Raw bodies
 /// are never stored; longer or malformed codes are dropped.

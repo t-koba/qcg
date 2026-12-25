@@ -1,4 +1,5 @@
-use llm::{LlmError, LlmProvider, RetryAction, RetryDecision, RetryObserver, TokenUsage};
+use crate::StepError;
+use llm::{LlmError, LlmProvider, RetryAction, RetryAdmission, RetryDecision, TokenUsage};
 use std::sync::{Arc, Mutex};
 
 /// Per-call, bounded by the provider attempt limits; never stores messages,
@@ -10,6 +11,7 @@ struct Observations {
     decisions: Vec<RetryDecision>,
     failed_retry_tokens: Result<Option<TokenUsage>, ()>,
     attempt_usages: Vec<TokenUsage>,
+    admission_error: Option<StepError>,
 }
 
 impl Default for Observations {
@@ -18,36 +20,69 @@ impl Default for Observations {
             decisions: Vec::new(),
             failed_retry_tokens: Ok(None),
             attempt_usages: Vec::new(),
+            admission_error: None,
         }
     }
 }
 
 impl RetryTrace {
-    pub fn observer(&self) -> RetryObserver {
+    pub fn observer(&self) -> RetryAdmission<'static> {
+        self.observer_with_admission(|_, _| Ok(()))
+    }
+
+    /// Record each failed attempt and synchronously admit a same-route stream
+    /// retry after its validated usage has been added to the run reservation.
+    pub fn observer_with_admission<'a>(
+        &self,
+        admit: impl Fn(&RetryDecision, Option<&TokenUsage>) -> Result<(), StepError> + Send + Sync + 'a,
+    ) -> RetryAdmission<'a> {
         let trace = Arc::clone(&self.0);
         Arc::new(move |decision, usage| {
-            let mut trace = trace
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            trace.decisions.push(decision.clone());
-            // Per-attempt usage for failed-route pricing: every observed
-            // attempt (including the terminal one) prices at its own tier,
-            // while the aggregate stays journaled as `tokens`.
-            if let Some(usage) = usage {
-                trace.attempt_usages.push(usage.clone());
-            }
-            // A terminal failure can leave a buffered completion for the gateway
-            // to settle. Only attempts that the router retried precede that completion.
-            if decision.action == RetryAction::Retry
-                && let Some(usage) = usage
-                && let Ok(total) = &mut trace.failed_retry_tokens
             {
-                trace.failed_retry_tokens = match total {
-                    None => Ok(Some(usage.clone())),
-                    Some(total) => total.checked_add(usage).map(Some).map_err(|_| ()),
-                };
+                let mut trace = trace
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                trace.decisions.push(decision.clone());
+                // Per-attempt usage for failed-route pricing: every observed
+                // attempt (including the terminal one) prices at its own tier,
+                // while the aggregate stays journaled as `tokens`.
+                if let Some(usage) = usage {
+                    trace.attempt_usages.push(usage.clone());
+                }
+                // A terminal failure can leave a buffered completion for the gateway
+                // to settle. Only attempts that the router retried precede that completion.
+                if decision.action == RetryAction::Retry
+                    && let Some(usage) = usage
+                    && let Ok(total) = &mut trace.failed_retry_tokens
+                {
+                    trace.failed_retry_tokens = match total {
+                        None => Ok(Some(usage.clone())),
+                        Some(total) => total.checked_add(usage).map(Some).map_err(|_| ()),
+                    };
+                }
+            }
+            if decision.action != RetryAction::Retry || !decision.stream {
+                return true;
+            }
+            match admit(decision, usage) {
+                Ok(()) => true,
+                Err(error) => {
+                    trace
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .admission_error = Some(error);
+                    false
+                }
             }
         })
+    }
+
+    pub fn take_admission_error(&self) -> Option<StepError> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admission_error
+            .take()
     }
 
     pub fn decisions(&self) -> Vec<RetryDecision> {
@@ -98,8 +133,14 @@ impl RetryTrace {
         stream: bool,
     ) -> LlmError {
         let decisions = self.decisions();
-        if !decisions.is_empty() {
+        if error.decisions.is_empty() && !decisions.is_empty() {
             error.decisions = decisions;
+        }
+        if stream
+            && error.stream_usage.is_none()
+            && let Ok(Some(usage)) = self.failed_retry_tokens()
+        {
+            error.stream_usage = Some(Box::new(usage));
         }
         // Direct/custom providers need a terminal decision too. Cancellation
         // or the gateway's partial-stream guard may replace a router error.

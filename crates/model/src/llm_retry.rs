@@ -92,4 +92,5 @@ pub enum RetryGuard {
     StreamEmitted,
     TerminalError,
     CircuitOpen,
+    AdmissionRejected,
 }

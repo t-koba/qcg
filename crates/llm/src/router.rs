@@ -17,7 +17,7 @@ use crate::search::SearchRuntime;
 use crate::types::{
     Capabilities, ChatRequest, ChatResponse, ChatStreamEvent, LlmError, LlmErrorKind,
 };
-use crate::{RetryAction, RetryObserver};
+use crate::{RetryAction, RetryAdmission};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
@@ -347,13 +347,13 @@ impl LlmProvider for LlmRouter {
         &self,
         req: crate::DecisionRequest,
     ) -> Result<crate::DecisionResponse, LlmError> {
-        self.decide_observed(req, Arc::new(|_, _| {})).await
+        self.decide_observed(req, Arc::new(|_, _| true)).await
     }
 
     async fn decide_observed(
         &self,
         req: crate::DecisionRequest,
-        observer: RetryObserver,
+        observer: RetryAdmission<'_>,
     ) -> Result<crate::DecisionResponse, LlmError> {
         req.validate()?;
         let provider = self
@@ -379,13 +379,13 @@ impl LlmProvider for LlmRouter {
     }
 
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError> {
-        self.complete_observed(req, Arc::new(|_, _| {})).await
+        self.complete_observed(req, Arc::new(|_, _| true)).await
     }
 
     async fn complete_observed(
         &self,
         req: ChatRequest,
-        observer: RetryObserver,
+        observer: RetryAdmission<'_>,
     ) -> Result<ChatResponse, LlmError> {
         let provider = self.providers.get(&req.provider).ok_or_else(|| {
             LlmError::new(format!("LLM provider `{}` is not registered", req.provider))
@@ -398,14 +398,15 @@ impl LlmProvider for LlmRouter {
         req: ChatRequest,
         events: mpsc::Sender<ChatStreamEvent>,
     ) -> Result<(), LlmError> {
-        self.stream_observed(req, events, Arc::new(|_, _| {})).await
+        self.stream_observed(req, events, Arc::new(|_, _| true))
+            .await
     }
 
     async fn stream_observed(
         &self,
         req: ChatRequest,
         events: mpsc::Sender<ChatStreamEvent>,
-        observer: RetryObserver,
+        observer: RetryAdmission<'_>,
     ) -> Result<(), LlmError> {
         let provider = self.providers.get(&req.provider).ok_or_else(|| {
             LlmError::new(format!("LLM provider `{}` is not registered", req.provider))
@@ -541,7 +542,7 @@ fn candidate_paths(include_env: bool) -> Vec<Utf8PathBuf> {
 async fn complete_with_retry_observed(
     provider: &dyn LlmProvider,
     req: ChatRequest,
-    observer: RetryObserver,
+    observer: RetryAdmission<'_>,
 ) -> Result<ChatResponse, LlmError> {
     let timeout_seconds = provider.timeout_seconds();
     let guarded =
@@ -589,7 +590,7 @@ async fn timed_request<T>(
 // still forwards and joins its proxy before presenting a failure here.
 struct RetryState<'a> {
     provider: &'a dyn LlmProvider,
-    observer: RetryObserver,
+    observer: RetryAdmission<'a>,
     max_attempts: usize,
     stream: bool,
     decisions: Vec<model::RetryDecision>,
@@ -601,7 +602,7 @@ struct RetryState<'a> {
 impl<'a> RetryState<'a> {
     fn new(
         provider: &'a dyn LlmProvider,
-        observer: RetryObserver,
+        observer: RetryAdmission<'a>,
         max_attempts: usize,
         stream: bool,
     ) -> Self {
@@ -622,7 +623,7 @@ impl<'a> RetryState<'a> {
         emitted: bool,
         use_rate_limit_floor: bool,
     ) -> Result<(), LlmError> {
-        let decision = self.provider.retry_policy().decide(
+        let mut decision = self.provider.retry_policy().decide(
             &error,
             attempt,
             if self.stream {
@@ -633,10 +634,6 @@ impl<'a> RetryState<'a> {
             self.stream,
             emitted,
         );
-        let action = decision.action;
-        let applied_after = decision
-            .retry_after_secs
-            .filter(|_| decision.retry_after_applied);
         let usage = if self.stream {
             error
                 .stream_usage
@@ -645,7 +642,16 @@ impl<'a> RetryState<'a> {
         } else {
             None
         };
-        (self.observer)(&decision, usage.as_deref());
+        let admitted = (self.observer)(&decision, usage.as_deref());
+        if decision.action == RetryAction::Retry && !admitted {
+            decision.action = RetryAction::FailFast;
+            decision.guard = Some(model::RetryGuard::AdmissionRejected);
+            decision.retry_after_applied = false;
+        }
+        let action = decision.action;
+        let applied_after = decision
+            .retry_after_secs
+            .filter(|_| decision.retry_after_applied);
         self.decisions.append(&mut error.decisions);
         self.decisions.push(decision);
         if let Some(usage) = usage

@@ -1125,8 +1125,10 @@ when a matching rule opts in, an observation exists, and the effective action
 remains `retry`; it means the candidate is used as a backoff floor, not that it
 adds wait (a zero candidate or larger ordinary backoff may add none). Decisions
 also carry any mechanism guard (`attempt_limit`, `circuit_open`, `terminal_error`,
-`stream_emitted`). A gateway cancellation uses
-a null attempt because cancellation during backoff versus an active attempt
+`stream_emitted`, `admission_rejected`). The gateway uses `admission_rejected`
+when run-level spend admission refuses a same-route retry, including when known
+failed-stream usage leaves insufficient budget. A gateway cancellation uses a
+null attempt because cancellation during backoff versus an active attempt
 cannot be distinguished there; it never invents an additional dispatched attempt.
 These observation events
 follow the configured audit policy. They contain no request body, endpoint,
@@ -1147,10 +1149,13 @@ estimated preflight admission (prompt bytes/4 plus the requested max output,
 priced on the initial route) plus post-hoc accounting from reported usage:
 local admission and accounting cannot guarantee that the provider never
 exceeds the ceiling: token-dense input, a pricier fallback route, or retry
-attempts without reported usage can exceed the estimate. Reported retry usage
-joins settled totals before later work is admitted, but this is not a live
-upstream cap and does not prevent an in-flight provider retry. Do not treat the
-local ceiling as an upstream spending guarantee.
+attempts without reported usage can exceed the estimate. Validated usage from a
+failed streaming attempt is added to the run reservation before a same-route
+retry is dispatched; known usage that leaves no room for the next attempt
+refuses that retry. Reported usage is also settled before admitting a fallback
+or later work. This is not a live upstream cap and cannot prevent an in-flight
+provider attempt from exceeding the estimate. Do not treat the local ceiling as
+an upstream spending guarantee.
 
 Policy guidance for authors:
 

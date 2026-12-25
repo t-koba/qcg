@@ -400,7 +400,7 @@ fn setup(
     LlmRouter,
     Arc<PolicyProvider>,
     Arc<Mutex<Vec<RetryDecision>>>,
-    RetryObserver,
+    RetryAdmission<'static>,
 ) {
     let provider = Arc::new(PolicyProvider {
         policy,
@@ -413,8 +413,10 @@ fn setup(
     router.register(provider.clone());
     let decisions = Arc::new(Mutex::new(Vec::new()));
     let capture = Arc::clone(&decisions);
-    let observer: RetryObserver =
-        Arc::new(move |decision, _| capture.lock().unwrap().push(decision.clone()));
+    let observer: RetryAdmission<'static> = Arc::new(move |decision, _| {
+        capture.lock().unwrap().push(decision.clone());
+        true
+    });
     (router, provider, decisions, observer)
 }
 

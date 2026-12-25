@@ -6,7 +6,7 @@ use llm::{
 };
 use policy::LlmCostBudget;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -555,6 +555,27 @@ impl<'a> LlmGateway<'a> {
                 self.estimate_reservation(node, &routed_request, routes)?;
             }
             let trace = RetryTrace::default();
+            let held_for_retry = Arc::new(Mutex::new(*held));
+            let admission_request = routed_request.clone();
+            let admission = trace.observer_with_admission({
+                let held_for_retry = Arc::clone(&held_for_retry);
+                move |decision, usage| {
+                    if decision.action != llm::RetryAction::Retry || !decision.stream {
+                        return Ok(());
+                    }
+                    let observed = usage
+                        .map(|usage| {
+                            self.retry_usage_reservation(node, routes, &admission_request, usage)
+                        })
+                        .transpose()?
+                        .flatten()
+                        .unwrap_or_default();
+                    let mut held = held_for_retry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.add_retry_usage_reservation(&mut held, observed)
+                }
+            });
             let validation = if attempt == 0 {
                 Ok(())
             } else {
@@ -565,12 +586,15 @@ impl<'a> LlmGateway<'a> {
                 Ok(()) => {
                     timed_route(
                         LlmInferenceOperation::Chat,
-                        self.complete_route(node, routed_request, trace.observer(), &mut acc),
+                        self.complete_route(node, routed_request, admission, &mut acc),
                     )
                     .await
                 }
                 Err(error) => (Err(error), None),
             };
+            *held = *held_for_retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match result {
                 Ok(completed) => {
                     response = Some((
@@ -605,6 +629,18 @@ impl<'a> LlmGateway<'a> {
                     let mut error = acc.rejection.unwrap_or(error);
                     error.stream_usage = usage;
                     let error = trace.finish_error(self.provider.as_ref(), error, request.stream);
+                    *received |= error
+                        .stream_usage
+                        .as_deref()
+                        .is_some_and(|usage| usage.input > 0);
+                    let admission_error = trace.take_admission_error();
+                    if trace.failed_retry_tokens().is_err() {
+                        self.record_unrepresentable_retry_usage(node, provider, model)?;
+                        return Err(StepError::failed(
+                            &node.id,
+                            "failed retry token usage cannot be represented in the run budget",
+                        ));
+                    }
                     let attempt_usages = trace.attempt_usages();
                     self.record_route_failure(
                         node,
@@ -620,6 +656,9 @@ impl<'a> LlmGateway<'a> {
                         failed_usage = failed_usage.checked_add(usage).map_err(|_| {
                             StepError::failed(&node.id, "LLM token accounting overflowed")
                         })?;
+                    }
+                    if let Some(error) = admission_error {
+                        return Err(error);
                     }
                     if canceled {
                         return Err(StepError::Cancelled);
@@ -865,6 +904,46 @@ impl<'a> LlmGateway<'a> {
         Ok((response, total_failed_usage))
     }
 
+    fn retry_usage_reservation(
+        &self,
+        node: &NodeDef,
+        routes: &[ModelRef],
+        request: &ChatRequest,
+        usage: &TokenUsage,
+    ) -> Result<Option<PendingReservation>, StepError> {
+        if self.budget.max_tokens.is_none() && self.budget.max_cost_microusd.is_none() {
+            return Ok(None);
+        }
+        let tokens = if self.budget.max_tokens.is_some() {
+            checked_budget_add("retry token usage", usage.input, usage.output)?
+        } else {
+            0
+        };
+        let cost_microusd = if self.budget.max_cost_microusd.is_some() {
+            match self.cost_microusd(
+                node,
+                routes,
+                &request.provider,
+                &request.model,
+                usage,
+                request.cache_retention,
+                None,
+            ) {
+                Ok(settled) => settled.microusd,
+                Err(
+                    super::cost::CostError::Invalid(error)
+                    | super::cost::CostError::Unrepresentable(error),
+                ) => return Err(error),
+            }
+        } else {
+            0
+        };
+        Ok(Some(PendingReservation {
+            tokens,
+            cost_microusd,
+        }))
+    }
+
     fn check_budget(&self) -> Result<(), StepError> {
         let state = self.journal.state();
         let used = checked_budget_add(
@@ -1074,7 +1153,7 @@ impl<'a> LlmGateway<'a> {
         &self,
         node: &NodeDef,
         request: ChatRequest,
-        observer: llm::RetryObserver,
+        observer: llm::RetryAdmission<'_>,
         acc: &mut StreamAccumulator,
     ) -> Result<ChatResponse, LlmError> {
         let unresolved_hosted_search = request.provider_web_search.is_some()

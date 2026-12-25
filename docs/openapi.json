@@ -3280,7 +3280,8 @@
           "attempt_limit",
           "stream_emitted",
           "terminal_error",
-          "circuit_open"
+          "circuit_open",
+          "admission_rejected"
         ],
         "type": "string"
       },

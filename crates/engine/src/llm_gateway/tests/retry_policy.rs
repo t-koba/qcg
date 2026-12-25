@@ -305,6 +305,70 @@ async fn gateway_revalidates_fallback_model_without_stripping_seed_or_effort() {
 }
 
 #[tokio::test]
+async fn known_stream_retry_usage_is_admitted_before_same_route_dispatch() {
+    for (resource, max_tokens, max_cost_microusd, require_pricing, priced, expected_cost) in [
+        ("tokens", Some(1_000), None, false, false, 0),
+        ("cost_microusd", None, Some(1_000), true, true, 2_000),
+    ] {
+        let mut primary_provider = TransportProvider::new("primary", 1, "retry");
+        primary_provider.policy = retry_sent("retry");
+        primary_provider.stream_usage = vec![Some(TokenUsage {
+            input: 2_000,
+            ..Default::default()
+        })];
+        let primary = Arc::new(primary_provider);
+        let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+        let dir = test_dir("same-route-retry-budget");
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let journal = test_journal(&dir, &run_id);
+        let secrets = SecretStore::default();
+        let mut routes = test_routes(&[("primary", "test")]);
+        if priced {
+            routes[0].input_cost_per_million_usd = Some(1.0);
+            routes[0].output_cost_per_million_usd = Some(1.0);
+        }
+        let gateway = LlmGateway::new(
+            router(primary.clone(), fallback),
+            &secrets,
+            &journal,
+            CancellationToken::new(),
+            LlmCostBudget {
+                max_tokens,
+                max_cost_microusd,
+                require_pricing,
+            },
+            routes.clone(),
+        );
+        let error = gateway
+            .complete(&test_node(), request_for("primary", true), &routes, |_| {
+                json!({})
+            })
+            .await
+            .expect_err("known failed-attempt usage must reserve budget before retry");
+        assert!(matches!(
+            error,
+            StepError::BudgetExceeded { resource: actual, .. } if actual == resource
+        ));
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+        let failed = events(&dir)
+            .into_iter()
+            .find(|event| event["t"] == "llm_route_failed")
+            .expect("the refused retry's known usage must be durable");
+        assert_eq!(failed["retry_decisions"][0]["action"], "fail_fast");
+        assert_eq!(failed["retry_decisions"][0]["guard"], "admission_rejected");
+        api::RunEvent::from_flat(&failed).expect("the refusal must remain a typed public event");
+        assert_eq!(journal.state().budget.tokens_input, 2_000);
+        assert_eq!(journal.state().budget.cost_microusd, expected_cost);
+        drop(gateway);
+        drop(journal);
+        let replay = JournalWriter::create(&dir.join("journal.jsonl"), &run_id, false, None)
+            .expect("the durable retry refusal must replay");
+        assert_eq!(replay.state().budget.tokens_input, 2_000);
+        assert_eq!(replay.state().budget.cost_microusd, expected_cost);
+    }
+}
+
+#[tokio::test]
 async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
     let usage = |input| {
         Some(TokenUsage {
@@ -374,8 +438,8 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
             &journal,
             CancellationToken::new(),
             LlmCostBudget {
-                max_tokens: Some(128),
-                max_cost_microusd: Some(1200),
+                max_tokens: Some(132),
+                max_cost_microusd: Some(1298),
                 require_pricing: true,
             },
             routes.clone(),
@@ -489,8 +553,8 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
                 &replay_journal,
                 CancellationToken::new(),
                 LlmCostBudget {
-                    max_tokens: Some(128),
-                    max_cost_microusd: Some(1200),
+                    max_tokens: Some(132),
+                    max_cost_microusd: Some(1298),
                     require_pricing: true,
                 },
                 routes.clone(),
@@ -624,23 +688,19 @@ async fn failed_stream_route_settles_known_usage_exactly_once() {
 
         let failures = route_failure_events(&dir);
         assert_eq!(primary.calls.load(Ordering::SeqCst), 3);
-        assert_eq!(failures.len(), 2);
-        assert_eq!(failures[0]["retry_decisions"].as_array().unwrap().len(), 3);
-        let event = api::RunEvent::from_flat(&failures[0]).unwrap();
-        let api::RunEventData::LlmRouteFailed(data) = event.data else {
-            panic!("route failure expected")
-        };
-        assert!(data.inference.is_some());
-        assert_eq!(
-            data.tokens.map(|t| (t.input, t.output, t.cached_input)),
-            expected.map(|n| (n, 0, 5))
-        );
-        assert!(failures[1].get("tokens").is_none());
-        // Failed usage settles into the budget exactly once: known tokens
-        // join the run totals with their journaled charge (zero here, since
-        // the fixture carries no pricing and stays unpriced, never free).
-        // Overflowed aggregates stay absent and settle nothing.
         if expected.is_some() {
+            assert_eq!(failures.len(), 2);
+            assert_eq!(failures[0]["retry_decisions"].as_array().unwrap().len(), 3);
+            let event = api::RunEvent::from_flat(&failures[0]).unwrap();
+            let api::RunEventData::LlmRouteFailed(data) = event.data else {
+                panic!("route failure expected")
+            };
+            assert!(data.inference.is_some());
+            assert_eq!(
+                data.tokens.map(|t| (t.input, t.output, t.cached_input)),
+                expected.map(|n| (n, 0, 5))
+            );
+            assert!(failures[1].get("tokens").is_none());
             assert_eq!(failures[0]["cost_microusd"], 0);
             assert_eq!(journal.state().budget.tokens_input, 20);
             assert_eq!(journal.state().budget.tokens_output, 0);
@@ -648,8 +708,14 @@ async fn failed_stream_route_settles_known_usage_exactly_once() {
             assert_eq!(journal.state().budget.cost_microusd, 0);
             assert_eq!(journal.state().budget.llm_calls, 1);
         } else {
-            assert!(failures[0].get("tokens").is_none());
-            assert!(failures[0].get("cost_microusd").is_none());
+            assert!(failures.is_empty());
+            assert!(
+                events(&dir)
+                    .iter()
+                    .any(|event| event["t"] == "llm_cost_unresolved"
+                        && event["liability"] == "retry_usage_unrepresentable")
+            );
+            assert!(journal.state().budget.unresolved_llm_cost);
             assert_eq!(journal.state().budget.tokens_input, 0);
             assert_eq!(journal.state().budget.tokens_output, 0);
             assert_eq!(journal.state().budget.cost_microusd, 0);
@@ -783,7 +849,12 @@ async fn emitted_stream_never_falls_back_even_when_policy_requests_it() {
 #[tokio::test]
 async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace() {
     let mut first = TransportProvider::new("primary", 10, "retry");
+    first.policy = retry_sent("retry");
     first.backoff = Duration::from_secs(60);
+    first.stream_usage = vec![Some(TokenUsage {
+        input: 13,
+        ..Default::default()
+    })];
     let primary = Arc::new(first);
     let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
     let dir = test_dir("retry-cancel");
@@ -806,13 +877,14 @@ async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace(
         let primary = primary.clone();
         async move {
             primary.failed.notified().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
             token.cancel();
         }
     });
-    let request = request_for("primary", false);
+    let request = request_for("primary", true);
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        gateway.complete(
+        gateway.complete_with_reuse_and_exposure(
             &test_node(),
             request,
             &test_routes(&[("primary", "test"), ("fallback", "safe")]),
@@ -821,7 +893,9 @@ async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace(
     )
     .await
     .unwrap();
-    assert!(matches!(result, Err(StepError::Cancelled)));
+    let failure = result.expect_err("canceling retry backoff should stop the route");
+    assert!(matches!(failure.error, StepError::Cancelled), "{failure:?}");
+    assert!(failure.fresh_segment_received);
     canceler.await.unwrap();
     assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
     assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
@@ -831,6 +905,8 @@ async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace(
     assert!(failures[0]["retry_decisions"][1]["attempt"].is_null());
     assert_eq!(failures[0]["retry_decisions"][1]["source"], "gateway");
     assert_eq!(failures[0]["fallback_taken"], false);
+    assert_eq!(failures[0]["tokens"]["input"], 13);
+    assert_eq!(journal.state().budget.tokens_input, 13);
 }
 
 #[tokio::test]

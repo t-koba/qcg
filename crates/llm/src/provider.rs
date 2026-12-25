@@ -93,11 +93,11 @@ pub trait LlmProvider: Send + Sync {
 
     /// Like `complete`, but reports failed-attempt decisions even if a later
     /// retry succeeds. Leaf providers need not override this; the router owns
-    /// retry loops and invokes the observer synchronously before each action.
+    /// retry loops and invokes the admission hook synchronously before each action.
     async fn complete_observed(
         &self,
         req: ChatRequest,
-        _observer: crate::RetryObserver,
+        _admission: crate::RetryAdmission<'_>,
     ) -> Result<ChatResponse, LlmError> {
         self.complete(req).await
     }
@@ -105,7 +105,7 @@ pub trait LlmProvider: Send + Sync {
     async fn decide_observed(
         &self,
         req: crate::DecisionRequest,
-        _observer: crate::RetryObserver,
+        _admission: crate::RetryAdmission<'_>,
     ) -> Result<crate::DecisionResponse, LlmError> {
         self.decide(req).await
     }
@@ -114,7 +114,7 @@ pub trait LlmProvider: Send + Sync {
         &self,
         req: ChatRequest,
         events: mpsc::Sender<ChatStreamEvent>,
-        _observer: crate::RetryObserver,
+        _admission: crate::RetryAdmission<'_>,
     ) -> Result<(), LlmError> {
         self.stream(req, events).await
     }
