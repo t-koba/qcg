@@ -1140,7 +1140,7 @@ type QcgModel108 = {
     stream: boolean;
 };
 
-type QcgModel109 = 'attempt_limit' | 'stream_emitted' | 'terminal_error' | 'circuit_open';
+type QcgModel109 = 'attempt_limit' | 'stream_emitted' | 'terminal_error' | 'circuit_open' | 'admission_rejected';
 
 type QcgModel110 = 'success' | 'failed';
 
