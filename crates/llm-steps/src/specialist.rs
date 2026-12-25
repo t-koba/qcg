@@ -12,7 +12,9 @@ use crate::agent_runtime::{
     finish_rejected_external_operation, validate_agent_tool_call_args,
 };
 use crate::agent_tools::load_agent_output_schema;
-use crate::completion::{complete_llm_with_policy, local_exhaustion};
+use crate::completion::{
+    complete_llm_with_policy, local_exhaustion, require_tokens_before_next_call,
+};
 use crate::context::{enforce_agent_transcript_limit, record_llm_validation_failure};
 use crate::guardrail::apply_guardrails;
 use crate::mcp_tools::{AgentToolOutcome, McpAgentTools};
@@ -112,6 +114,7 @@ pub(crate) async fn execute_specialist_agent(
     // cannot complete a new question with an old answer.
     let mut used_calls = BTreeMap::<String, String>::new();
     let mut last_validation_error = None;
+    let token_budget_message = format!("specialist `{agent_name}` token budget exceeded");
     ctx.journal
         .event(
             "agent_delegated",
@@ -128,6 +131,12 @@ pub(crate) async fn execute_specialist_agent(
         )
         .step_err(&node.id)?;
     for turn in 0..max_iterations {
+        require_tokens_before_next_call(
+            node,
+            tokens_total,
+            max_tokens_total,
+            &token_budget_message,
+        )?;
         enforce_agent_transcript_limit(ctx, node, &mut messages, Some(specialist_request))?;
         mcp.refresh(node).await?;
         let (tool_specs, offered_mcp) = tool_specs.snapshot(mcp);

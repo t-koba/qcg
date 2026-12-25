@@ -718,6 +718,39 @@ fn chat_response(content: llm::ChatContent, stop: llm::StopReason) -> llm::ChatR
     }
 }
 
+struct BudgetBoundaryProvider {
+    calls: Arc<AtomicUsize>,
+    response: &'static str,
+}
+
+#[async_trait::async_trait]
+impl llm::LlmProvider for BudgetBoundaryProvider {
+    fn id(&self) -> &str {
+        "fake"
+    }
+
+    fn capabilities(&self) -> llm::Capabilities {
+        llm::Capabilities {
+            json_schema: true,
+            ..Default::default()
+        }
+    }
+
+    async fn complete(&self, _: llm::ChatRequest) -> Result<llm::ChatResponse, llm::LlmError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(llm::ChatResponse {
+            content: vec![llm::ChatContent::Text(self.response.into())],
+            usage: llm::TokenUsage {
+                input: 5,
+                ..Default::default()
+            },
+            stop: llm::StopReason::EndTurn,
+            provider_state: None,
+            web_search: None,
+        })
+    }
+}
+
 /// The identity every fake provider in this file reports.
 macro_rules! fake_provider {
     () => {
@@ -1834,6 +1867,138 @@ async fn iteration_exhaustion_reports_validation_and_spent_checkpoint_facts() {
         })
     );
     api::RunEvent::from_flat(event).expect("top-level event decodes");
+}
+
+#[tokio::test]
+async fn agent_token_cap_blocks_another_turn_but_accepts_a_final_reply_at_equality() {
+    for (name, response, succeeds) in [
+        ("invalid", "{}", false),
+        ("valid", "{\"answer\":\"ok\"}", true),
+    ] {
+        let harness = ApprovalHarness::setup(&format!("agent-token-boundary-{name}"));
+        let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
+        std::fs::write(
+            harness.root.join("prompt.md"),
+            "Use the configured token allowance.",
+        )
+        .unwrap();
+        std::fs::write(
+            harness.root.join("response.schema.json"),
+            r#"{"type":"object","required":["answer"]}"#,
+        )
+        .unwrap();
+        let mut node = ApprovalHarness::node();
+        node.params = serde_json::from_value(json!({
+            "prompt": "prompt.md", "schema": "response.schema.json",
+            "model": {"provider": "fake", "model": "test"},
+            "max_iterations": 3, "max_tokens_total": 5,
+        }))
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runtime = test_runtime();
+        runtime.provider = Arc::new(BudgetBoundaryProvider {
+            calls: Arc::clone(&calls),
+            response,
+        });
+        let runtime = Arc::new(runtime);
+        let mut ctx = context(&run, &journal, &mut vars, &runtime);
+        let result = agent_step(&runtime).execute(&mut ctx, &node).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(journal.state().budget.llm_calls, 1);
+        if succeeds {
+            assert!(
+                matches!(result, Ok(StepOutcome::Success { .. })),
+                "{result:?}"
+            );
+        } else {
+            let error = result.expect_err("a second call cannot follow exhausted allowance");
+            assert!(matches!(
+                error,
+                StepError::LocalResourceExhausted {
+                    resource: "tokens_total",
+                    used: 5,
+                    allowed: 5,
+                    ..
+                }
+            ));
+            let failures = audit_events(&harness)
+                .into_iter()
+                .filter(|event| event["t"] == "agent_failed")
+                .collect::<Vec<_>>();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(
+                failures[0]["resource_exhaustion"],
+                json!({ "resource": "tokens_total", "used": 5, "allowed": 5 })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn specialist_does_not_dispatch_after_spending_its_token_allowance() {
+    let harness = ApprovalHarness::setup("specialist-token-next-turn");
+    let (run, journal, mut vars) = agent_inputs(&harness, BTreeMap::new());
+    let args = json!({ "question": "Spend exactly the local allowance." });
+    let parent_prompt = format!(
+        "FAKE_TOOL: {}\n",
+        json!({ "name": "researcher", "args": args.clone() })
+    );
+    let specialist_prompt = format!(
+        "Delegated arguments:\n{}",
+        serde_json::to_string(&args).unwrap()
+    );
+    std::fs::write(harness.root.join("prompt.md"), &parent_prompt).unwrap();
+    std::fs::write(
+        harness.root.join("specialist.schema.json"),
+        r#"{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"default":{}}"#,
+    )
+    .unwrap();
+    let mut node = ApprovalHarness::node();
+    node.params = serde_json::from_value(json!({
+        "prompt": "prompt.md", "max_iterations": 1, "max_tokens_total": 10000,
+        "model": {"provider": "fake", "model": "test"},
+        "tools": [{
+            "kind": "agent", "name": "researcher", "instructions": "Research the question.",
+            "tools": [], "max_calls": 1, "max_iterations": 2,
+            "max_tokens_total": specialist_prompt.len(), "max_tool_calls_total": 1,
+            "output_schema": "specialist.schema.json", "on_failure": {"default": "fail"}
+        }]
+    }))
+    .unwrap();
+    let runtime = Arc::new(test_runtime());
+    let mut ctx = context(&run, &journal, &mut vars, &runtime);
+    let error = agent_step(&runtime)
+        .execute(&mut ctx, &node)
+        .await
+        .expect_err("specialist cannot ask for another model turn after using its cap");
+    assert!(matches!(
+        error,
+        StepError::LocalResourceExhausted {
+            resource: "tokens_total",
+            used,
+            allowed,
+            ..
+        } if used == specialist_prompt.len() as u64 && allowed == specialist_prompt.len() as u64
+    ));
+    assert_eq!(
+        journal.state().budget.llm_calls,
+        2,
+        "parent call plus one specialist call"
+    );
+    let failures = audit_events(&harness)
+        .into_iter()
+        .filter(|event| event["t"] == "agent_failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["agent"], "researcher");
+    assert_eq!(
+        failures[0]["resource_exhaustion"],
+        json!({
+            "resource": "tokens_total",
+            "used": specialist_prompt.len(),
+            "allowed": specialist_prompt.len()
+        })
+    );
 }
 
 #[tokio::test]

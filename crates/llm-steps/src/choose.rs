@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::completion::{
     checked_usage_total, complete_llm, complete_text_with_prompt, local_exhaustion,
-    validate_retry_budget,
+    require_tokens_before_next_call, validate_retry_budget,
 };
 use crate::context::{record_llm_validation_failure, retry_prompt};
 use crate::output::write_output_file;
@@ -72,6 +72,12 @@ impl StepExecutor for LlmChooseStep {
         let mut tokens_total = 0_u64;
         let mut last_error = None;
         for attempt in 0..max_attempts {
+            require_tokens_before_next_call(
+                node,
+                tokens_total,
+                max_tokens_total,
+                "llm.choose token budget exceeded",
+            )?;
             let prompt = if attempt == 0 {
                 base_text.clone()
             } else {

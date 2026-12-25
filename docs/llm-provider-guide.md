@@ -1599,8 +1599,10 @@ Agent-as-tool failures are policy-controlled. `on_failure.default` and
 the whole node. Invalid child arguments and child input guardrail rejection follow the
 same policy-controlled path. `max_calls` independently bounds parent-driven retries; every
 invocation receives a fresh per-invocation iteration, token, and tool-call budget.
-`retryable` is true only while all relevant parent and specialist bounds permit another
-invocation.
+Within an invocation, a valid final response at `max_tokens_total` equality is
+accepted, but no further model turn is dispatched once prior turns have spent
+the allowance. `retryable` is true only while all relevant parent and specialist
+bounds permit another invocation.
 Codes distinguish `token_budget_exceeded`, `tool_call_budget_exceeded`,
 `iteration_budget_exceeded`, `validation_failed`, `provider_failed`,
 `guardrail_rejected`, and `tool_failed`. Run-wide budget exhaustion and

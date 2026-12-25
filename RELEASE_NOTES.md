@@ -22,6 +22,9 @@ Known usage from failed streaming retries is charged once at each attempt's
 pricing tier, included in run budgets and cost reports, and preserved on replay.
 Before a same-route streaming retry, known usage is included in budget admission;
 the retry is refused when it would exceed the configured cap.
+Local `max_tokens_total` caps stop another model turn after the allowance is
+spent, while valid replies at equality remain accepted; explicit flow retries
+start fresh step-attempt allowances.
 `runs compare` verifies recorded generator packages before reporting. OTLP
 traces go to the configured endpoint without following redirects.
 

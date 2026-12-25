@@ -82,7 +82,7 @@ impl LlmProvider for SchemaRetryProvider {
 #[tokio::test]
 async fn fill_local_resource_exhaustion_retains_exact_terminal_facts() {
     for (cap, retries, expected_calls, max_iterations) in
-        [(5, 1, 2, 3), (5, 2, 4, 3), (10, 1, 2, 3), (100, 1, 1, 1)]
+        [(5, 1, 1, 3), (5, 2, 2, 3), (10, 1, 2, 3), (100, 1, 1, 1)]
     {
         let fixture = TempRoot::new("qcg-fill-exhaustion");
         let root = &fixture.0;
@@ -146,7 +146,7 @@ output_file = "out.json"
         assert_eq!(state.budget.llm_calls, expected_calls as u64);
         assert_eq!(state.budget.tokens_input, 3 * expected_calls as u64);
         assert_eq!(state.budget.tokens_output, 2 * expected_calls as u64);
-        if cap == 10 {
+        if cap == 10 || (cap == 5 && retries == 2) {
             assert!(matches!(progress, Progress::Done(_)), "{progress:?}");
             assert_eq!(
                 std::fs::read_to_string(root.join("workspace/out.json")).unwrap(),
@@ -167,9 +167,9 @@ output_file = "out.json"
         } else {
             (
                 "tokens_total",
-                10,
                 cap,
-                format!("step `fill` failed: llm.fill token budget exceeded: 10 > {cap}"),
+                cap,
+                "step `fill` failed: llm.fill token budget exceeded".into(),
             )
         };
         assert_eq!(failure.code, FailureCode::ExecutionFailed);

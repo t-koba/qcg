@@ -93,6 +93,21 @@ pub(crate) fn local_exhaustion(node: &str, prefix: &str, facts: ResourceFacts) -
         },
     }
 }
+pub(crate) fn require_tokens_before_next_call(
+    node: &NodeDef,
+    used: u64,
+    allowed: u64,
+    prefix: &str,
+) -> Result<(), StepError> {
+    if used >= allowed {
+        return Err(local_exhaustion(
+            &node.id,
+            prefix,
+            ("tokens_total", used, allowed),
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn checked_usage_total(
     node: &NodeDef,
     current: u64,

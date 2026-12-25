@@ -24,7 +24,7 @@ use crate::agent_runtime::{
     recover_agent_tool_call_failure, validate_agent_tool_call_args,
 };
 use crate::agent_tools::{validate_agent_delegations, validate_agent_tool};
-use crate::completion::{complete_llm, local_exhaustion};
+use crate::completion::{complete_llm, local_exhaustion, require_tokens_before_next_call};
 use crate::context::{enforce_agent_transcript_limit, record_llm_validation_failure};
 use crate::guardrail::{apply_guardrails, validate_guardrails};
 use crate::mcp_tools::{AgentToolOutcome, McpAgentTools, McpToolOffer};
@@ -265,6 +265,27 @@ impl StepExecutor for LlmAgentStep {
                 },
             )?;
             let resumed_call_this_turn = turn_start.resumed_call.is_some();
+            // A resumed tool call is replayed from checkpoint, not dispatched
+            // to the provider; the next fresh model turn is still budget-gated.
+            if !resumed_call_this_turn
+                && let Err(error) = require_tokens_before_next_call(
+                    node,
+                    state.tokens_total,
+                    max_tokens_total,
+                    "llm.agent token budget exceeded",
+                )
+            {
+                record_agent_failure_event(
+                    ctx,
+                    node,
+                    &node.id,
+                    None,
+                    agent_failure_code(&error),
+                    AgentFailureAction::Fail,
+                    &error,
+                )?;
+                return Err(error);
+            }
             let AgentModelReply {
                 text_parts,
                 tool_calls,

@@ -1038,9 +1038,11 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
   retry up to `max_iterations` attempts. `max_tokens_total` caps cumulative
   input and output tokens across these attempts, including failed-attempt
   usage the gateway already settled into the run budget (a superseded
-  fallback route's streamed tokens); equality is allowed. Exceeding it fails
-  before accepting a value or writing output, with canonical `tokens_total`
-  exhaustion details and code `execution_failed`. A replayed legacy memo whose
+  fallback route's streamed tokens). A valid value at equality is accepted, but
+  an invalid response at equality cannot trigger another provider call. Each
+  explicit `flow.retry` starts a new node attempt with a fresh local allowance.
+  Exceeding it fails before accepting a value or writing output, with canonical
+  `tokens_total` exhaustion details and code `execution_failed`. A replayed legacy memo whose
   failed-attempt usage is absent refuses instead with code `refused` and no
   numeric exhaustion: the usage is unknown and unprovable, so further provider
   dispatch is refused rather than inventing a `used` amount. Close object schemas with
@@ -1050,11 +1052,14 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
 
 `llm.choose`
 : Choose from the closed `options` list. Out-of-set responses retry up to
-  `max_iterations` attempts. `max_tokens_total` caps cumulative input and output
-  tokens across these attempts, including failed-attempt usage the gateway
-  already settled into the run budget (a superseded fallback route's streamed
-  tokens); equality is allowed. Exceeding it fails before
-  accepting a choice or writing output; canonical failure details retain exact
+  `max_iterations` attempts. `max_tokens_total` caps cumulative input and
+  output tokens across these attempts, including failed-attempt usage the
+  gateway already settled into the run budget (a superseded fallback route's
+  streamed tokens). A valid choice at equality is accepted, but an invalid
+  response at equality cannot trigger another provider call. Each explicit
+  `flow.retry` starts a new node attempt with a fresh local allowance.
+  Exceeding it fails before accepting a choice or writing output; canonical
+  failure details retain exact
   `exhaustion: {resource: "tokens_total", used, allowed}` with code
   `execution_failed`, not the distinct run-wide `budget_exceeded` token limit.
   A replayed legacy memo whose failed-attempt usage is absent refuses instead
@@ -1081,7 +1086,10 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
 
 `llm.agent`
 : Run a bounded tool loop. Requires `max_iterations`,
-  `max_tokens_total`, and declared `tools`. Optional `schema` validates final
+  `max_tokens_total`, and declared `tools`. The token allowance spans model
+  turns in one node attempt: a valid final response at equality may finish, but
+  another model turn is refused before dispatch. An explicit `flow.retry`
+  starts a fresh node attempt and allowance. Optional `schema` validates final
   JSON responses; when `output_file` is set, the successful result is written
   as compact JSON and reported as an output file.
 
@@ -4726,8 +4734,12 @@ against the current file contents.
 - `agent`: a bounded specialist with `instructions`, an allowlist of sibling
   `tools`, invocation bound `max_calls`, `max_iterations`, `max_tokens_total`, required
   `max_tool_calls_total`, optional `input_schema` and package-relative
-  `output_schema`, an optional `model`, typed `on_failure`, and an optional `handoff`. Specialist
-  agents cannot delegate other agent tools. The optional specialist
+  `output_schema`, an optional `model`, typed `on_failure`, and an optional
+  `handoff`. Its token allowance spans model turns in one invocation; equality
+  can finish the current valid response but cannot fund another turn. Each
+  specialist invocation receives its own allowance; its spent total also
+  blocks another model turn before dispatch. Specialist agents cannot delegate
+  other agent tools. The optional specialist
   `request.system` is followed by `instructions` as system text, and delegated
   arguments are sent as user content. When `output_schema` is set, provider-native
   structured output is used when supported and the result is always validated

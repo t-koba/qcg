@@ -42,13 +42,13 @@ impl LlmProvider for ChoiceProvider {
 
 #[tokio::test]
 async fn choose_local_resource_exhaustion_retains_exact_terminal_facts() {
-    // First response costs 5 and is invalid. At cap=5 equality permits the
-    // second attempt, whose valid choice must not be accepted at cumulative 10.
-    // At cap=10 that same choice succeeds; node retries keep their old policy.
+    // An invalid response at the cap blocks another dispatch. Explicit flow
+    // retries start a fresh node-attempt allowance; at cap=10 the valid second
+    // response is accepted at equality.
     for (cap, retries, expected_calls, max_iterations) in [
         (4, 1, 1, 3),
-        (5, 1, 2, 3),
-        (5, 2, 4, 3),
+        (5, 1, 1, 3),
+        (5, 2, 2, 3),
         (10, 1, 2, 3),
         (100, 1, 1, 1),
     ] {
@@ -114,7 +114,7 @@ output_file = "out.txt"
         assert_eq!(state.budget.llm_calls, expected_calls as u64);
         assert_eq!(state.budget.tokens_input, 3 * expected_calls as u64);
         assert_eq!(state.budget.tokens_output, 2 * expected_calls as u64);
-        if cap == 10 {
+        if cap == 10 || (cap == 5 && retries == 2) {
             assert!(matches!(progress, Progress::Done(_)), "{progress:?}");
             assert_eq!(
                 std::fs::read_to_string(root.join("workspace/out.txt")).unwrap(),
@@ -133,12 +133,18 @@ output_file = "out.txt"
                 "step `choice` failed: LLM did not choose one of declared options after 1 attempt(s)".to_string(),
             )
         } else {
-            let used = if cap == 4 { 5 } else { 10 };
+            let used = if cap == 4 { 5 } else { cap };
             (
                 "tokens_total",
                 used,
                 cap,
-                format!("step `choice` failed: llm.choose token budget exceeded: {used} > {cap}"),
+                if used == cap {
+                    "step `choice` failed: llm.choose token budget exceeded".into()
+                } else {
+                    format!(
+                        "step `choice` failed: llm.choose token budget exceeded: {used} > {cap}"
+                    )
+                },
             )
         };
         assert_eq!(failure.code, FailureCode::ExecutionFailed);

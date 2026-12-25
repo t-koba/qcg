@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use crate::choose::complete_text;
 use crate::completion::{
-    checked_usage_total, complete_text_with_prompt, local_exhaustion, validate_retry_budget,
+    checked_usage_total, complete_text_with_prompt, local_exhaustion,
+    require_tokens_before_next_call, validate_retry_budget,
 };
 use crate::context::{record_llm_validation_failure, retry_prompt};
 use crate::out_of_contract::{OutOfContractDecision, enforce_out_of_contract_policy};
@@ -125,6 +126,12 @@ impl StepExecutor for LlmFillStep {
         let mut tokens_total = 0_u64;
         let mut last_error = None;
         for attempt in 0..max_attempts {
+            require_tokens_before_next_call(
+                node,
+                tokens_total,
+                max_tokens_total,
+                "llm.fill token budget exceeded",
+            )?;
             let prompt = retry_prompt(ctx, node, &base_text, attempt, last_error.as_deref())?;
             // The first attempt carries the pending reads into
             // `complete_text_with_prompt`; later retries carry an empty vec
