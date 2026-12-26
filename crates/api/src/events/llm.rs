@@ -60,7 +60,7 @@ pub struct LlmCallEventData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     pub tokens: TokenUsageEventData,
-    /// Known token usage from failed streaming retries on this route, separate
+    /// Known token usage from failed chat retries on this route, separate
     /// from the successful response's `tokens` and included in run budgets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_retry_tokens: Option<TokenUsageEventData>,
@@ -253,7 +253,7 @@ pub struct LlmRouteFailedEventData {
     /// Absent on historical records and when dispatch was not established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<LlmInferenceEventData>,
-    /// Known provider token usage from failed streaming attempts on this route.
+    /// Known provider token usage from failed chat attempts on this route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<TokenUsageEventData>,
     /// Settled charge for the failed attempt's known usage, priced with the

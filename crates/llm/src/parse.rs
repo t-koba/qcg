@@ -28,7 +28,7 @@ fn push_nonempty_text(content: &mut Vec<ChatContent>, text: Option<&str>) {
     }
 }
 
-pub(crate) fn parse_chat_completions_response(value: Value) -> Result<ChatResponse, LlmError> {
+pub(crate) fn parse_chat_completions_response(value: &Value) -> Result<ChatResponse, LlmError> {
     let choice = value
         .get("choices")
         .and_then(Value::as_array)
@@ -103,7 +103,7 @@ fn parse_openai_tool_call(call: &Value) -> Result<ChatContent, LlmError> {
 }
 
 pub(crate) fn parse_responses_response(
-    value: Value,
+    value: &Value,
     provider_web_search: bool,
     billing: WebSearchBilling,
 ) -> Result<ChatResponse, LlmError> {
@@ -224,7 +224,7 @@ pub(crate) fn parse_responses_response(
     let provider_state = (matches!(stop, StopReason::ToolUse) || hosted_call)
         .then(|| value.get("output").cloned())
         .flatten();
-    let web_search = provider_web_search_outcome(&value, provider_web_search, billing)?;
+    let web_search = provider_web_search_outcome(value, provider_web_search, billing)?;
     Ok(ChatResponse {
         content,
         usage,

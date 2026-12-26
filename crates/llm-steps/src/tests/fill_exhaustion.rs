@@ -353,7 +353,7 @@ impl LlmProvider for FallbackStreamProvider {
             return Err(LlmError {
                 kind: LlmErrorKind::TimedOut,
                 message: "primary route timed out after 95 billed input tokens".into(),
-                stream_usage: Some(Box::new(TokenUsage {
+                failed_usage: Some(Box::new(TokenUsage {
                     input: 95,
                     output: 0,
                     ..Default::default()

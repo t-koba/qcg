@@ -1034,7 +1034,7 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
 
 For `llm.fill`, `llm.choose`, agents and specialists, `max_tokens_total`
 counts known input and output usage within a node attempt or specialist
-invocation. Once spent, it also blocks a streaming retry, fallback or paused
+invocation. Once spent, it also blocks a chat retry, fallback or paused
 turn continuation inside the same completion. It does not predict the next
 response's usage; a call admitted below the limit can still exceed it.
 

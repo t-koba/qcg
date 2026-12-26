@@ -303,7 +303,6 @@ impl ResponsesAccumulator {
                     .is_some_and(Value::is_array);
                 let response = value
                     .get("response")
-                    .cloned()
                     .ok_or_else(|| {
                         LlmError::invalid_response(format!("{kind} did not include response"))
                     })

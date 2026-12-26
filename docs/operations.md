@@ -1454,7 +1454,7 @@ modality breakdown; the reasoning counter has no modality dimension in the
 current convention.
 Metrics use the same operation, configured provider ID and request model as
 the inference spans, with `error.type` on failed-route durations. Both use
-known, validated token counts from failed streaming attempts. For a failed
+known, validated token counts from failed chat attempts. For a failed
 route these are in `tokens`; for a successful route the exporters add
 `failed_retry_tokens` to the successful attempt's `tokens` and omit route token
 usage if that sum overflows. Unknown usage is not estimated from text or read

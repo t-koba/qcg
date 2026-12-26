@@ -62,7 +62,7 @@ impl LlmProvider for OmittedFailedStreamProvider {
                 phase: TransportPhase::Response,
                 dispatch: RequestDispatch::Sent,
             },
-            stream_usage: Some(Box::new(self.usage.clone())),
+            failed_usage: Some(Box::new(self.usage.clone())),
             ..Default::default()
         })
     }

@@ -283,7 +283,7 @@ guards never wait for this delay. Each decision also carries a
 nullable `guard` (`attempt_limit`, `circuit_open`, `terminal_error`,
 `stream_emitted`, `admission_rejected`). Rule indexes are zero-based in the provider registry row.
 The gateway uses `admission_rejected` when run-level spend admission refuses a
-same-route retry, including when known failed-stream usage leaves insufficient
+same-route retry, including when known failed-attempt usage leaves insufficient
 budget; that attempt is not dispatched. A gateway cancellation uses a null
 `attempt`: it cannot distinguish backoff from an active
 next attempt, and must not invent a dispatch count. A gateway
@@ -296,7 +296,7 @@ known input and output tokens through this segment of the step attempt or
 specialist invocation, including prior turns, paused segments, failed routes
 and retries. This cumulative value is not an additional run charge.
 
-On a successful streaming route, `llm_call.failed_retry_tokens` reports the sum
+On a successful chat route, `llm_call.failed_retry_tokens` reports the sum
 of known, validated usage from failed attempts retried on that route. Missing
 or invalid usage is skipped; explicit zeros are retained. The field is absent
 if no usage is known. Each known retry is priced at its own provider/model

@@ -903,7 +903,7 @@ mod tests {
                     .unwrap();
             }
             let mut error = LlmError::new("stream disconnected");
-            error.stream_usage = self.usage.clone().map(Box::new);
+            error.failed_usage = self.usage.clone().map(Box::new);
             Err(error)
         }
     }

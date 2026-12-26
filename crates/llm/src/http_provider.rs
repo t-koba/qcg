@@ -599,25 +599,32 @@ impl HttpProvider {
     }
 
     async fn send(&self, payload: Value, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
-        let value = self.send_json(payload, &req.model).await?;
-        let provider_web_search = req.provider_web_search.is_some();
+        let mut value = self.send_json(payload, &req.model).await?;
+        let search = req.provider_web_search.is_some();
+        let billing = self.spec.web_search_billing.unwrap_or_default();
         match self.spec.api {
-            ApiFlavor::ChatCompletions => parse_chat_completions_response(value),
-            ApiFlavor::Responses => parse_responses_response(
-                value,
-                provider_web_search,
-                self.spec.web_search_billing.unwrap_or_default(),
-            ),
-            ApiFlavor::AnthropicMessages => crate::anthropic::seal_response(
-                req,
-                crate::anthropic::parse_response(
-                    value,
-                    provider_web_search,
-                    self.spec.web_search_billing.unwrap_or_default(),
-                )?,
-            ),
-            ApiFlavor::SystemOne => Err(LlmError::new("system_one requires typed decisions")),
+            ApiFlavor::ChatCompletions => parse_chat_completions_response(&value),
+            ApiFlavor::Responses => parse_responses_response(&value, search, billing),
+            ApiFlavor::AnthropicMessages => {
+                crate::anthropic::parse_response(&mut value, search, billing)
+                    .and_then(|response| crate::anthropic::seal_response(req, response))
+            }
+            ApiFlavor::SystemOne => {
+                return Err(LlmError::new("system_one requires typed decisions"));
+            }
         }
+        .map_err(|mut error| {
+            // Only screened successful HTTP bodies reach here. Validate the
+            // counters independently when output parsing or sealing failed.
+            let usage = &value["usage"];
+            error.failed_usage = match self.spec.api {
+                ApiFlavor::AnthropicMessages => crate::anthropic::response_usage(usage),
+                _ => crate::usage::openai_usage(usage, self.spec.api == ApiFlavor::ChatCompletions),
+            }
+            .ok()
+            .map(Box::new);
+            error
+        })
     }
 
     fn message(&self, detail: impl std::fmt::Display) -> String {
@@ -895,7 +902,7 @@ impl HttpProvider {
         }
         .await
         .map_err(|mut error| {
-            error.stream_usage = usage.map(Box::new);
+            error.failed_usage = usage.map(Box::new);
             error
         })
     }
@@ -1352,7 +1359,7 @@ mod loopback_stream_tests {
                 "{case}"
             );
             assert_eq!(
-                error.stream_usage.map(|usage| (usage.input, usage.output)),
+                error.failed_usage.map(|usage| (usage.input, usage.output)),
                 expected,
                 "{case}"
             );
@@ -1379,7 +1386,7 @@ mod loopback_stream_tests {
             assert_eq!(
                 result
                     .unwrap_err()
-                    .stream_usage
+                    .failed_usage
                     .map(|u| (u.input, u.output)),
                 expected,
                 "{frame}"

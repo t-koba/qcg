@@ -579,7 +579,7 @@ type QcgModel64 = {
      */
     failed_retry_cost_microusd?: number | null;
     /**
-     * Known token usage from failed streaming retries on this route, separate
+     * Known token usage from failed chat retries on this route, separate
      * from the successful response's `tokens` and included in run budgets.
      */
     failed_retry_tokens?: QcgModel150 | null;
@@ -854,7 +854,7 @@ type QcgModel78 = {
      */
     routes_total: number;
     /**
-     * Known provider token usage from failed streaming attempts on this route.
+     * Known provider token usage from failed chat attempts on this route.
      */
     tokens?: QcgModel150 | null;
     /**

@@ -1720,7 +1720,7 @@
                 "type": "null"
               }
             ],
-            "description": "Known token usage from failed streaming retries on this route, separate\nfrom the successful response's `tokens` and included in run budgets."
+            "description": "Known token usage from failed chat retries on this route, separate\nfrom the successful response's `tokens` and included in run budgets."
           },
           "inference": {
             "anyOf": [
@@ -2491,7 +2491,7 @@
                 "type": "null"
               }
             ],
-            "description": "Known provider token usage from failed streaming attempts on this route."
+            "description": "Known provider token usage from failed chat attempts on this route."
           },
           "web_search": {
             "anyOf": [

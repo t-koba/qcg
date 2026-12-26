@@ -11,7 +11,7 @@ struct TransportProvider {
     policy: RetryPolicy,
     capabilities: Capabilities,
     emit: bool,
-    stream_usage: Vec<Option<TokenUsage>>,
+    failed_usage: Vec<Option<TokenUsage>>,
     /// When true, a failed stream also reports unmetered hosted search, so
     /// the failure carries both the unrepresentable-usage and the
     /// unknown-search liabilities at once (seq916 combined failure).
@@ -27,7 +27,7 @@ impl TransportProvider {
             failures,
             calls: AtomicUsize::new(0),
             emit: false,
-            stream_usage: Vec::new(),
+            failed_usage: Vec::new(),
             unresolved_search: false,
             capabilities: Capabilities {
                 seed: true,
@@ -44,9 +44,10 @@ impl TransportProvider {
         }
     }
     fn fail(&self) -> Result<(), LlmError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) < self.failures {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        if attempt < self.failures {
             self.failed.notify_one();
-            Err(LlmError {
+            let mut error = LlmError {
                 message: "transport unavailable".into(),
                 kind: LlmErrorKind::Network,
                 facts: TransportFacts {
@@ -54,7 +55,16 @@ impl TransportProvider {
                     dispatch: RequestDispatch::NotSent,
                 },
                 ..Default::default()
-            })
+            };
+            if let Some(usage) = self.failed_usage.get(attempt) {
+                error.facts = TransportFacts {
+                    phase: TransportPhase::Response,
+                    dispatch: RequestDispatch::Sent,
+                };
+                error.failed_usage = usage.clone().map(Box::new);
+            }
+            error.unresolved_hosted_search = self.unresolved_search;
+            Err(error)
         } else {
             Ok(())
         }
@@ -110,18 +120,7 @@ impl LlmProvider for TransportProvider {
             .await
             .unwrap();
         }
-        let attempt = self.calls.load(Ordering::SeqCst);
-        self.fail().map_err(|mut error| {
-            if let Some(usage) = self.stream_usage.get(attempt) {
-                error.facts = TransportFacts {
-                    phase: TransportPhase::Response,
-                    dispatch: RequestDispatch::Sent,
-                };
-                error.stream_usage = usage.clone().map(Box::new);
-            }
-            error.unresolved_hosted_search |= self.unresolved_search;
-            error
-        })?;
+        self.fail()?;
         tx.send(llm::ChatStreamEvent::Completed {
             response: Self::response(),
         })
@@ -303,15 +302,16 @@ async fn gateway_revalidates_fallback_model_without_stripping_seed_or_effort() {
 }
 
 #[tokio::test]
-async fn known_stream_retry_usage_is_admitted_before_same_route_dispatch() {
-    for (resource, max_tokens, max_cost_microusd, require_pricing, priced, expected_cost) in [
-        ("tokens_total", None, None, false, false, 0),
-        ("tokens", Some(1_000), None, false, false, 0),
-        ("cost_microusd", None, Some(1_000), true, true, 2_000),
+async fn known_retry_usage_is_admitted_before_same_route_dispatch() {
+    for (stream, resource, max_tokens, max_cost_microusd, require_pricing, priced, expected_cost) in [
+        (false, "tokens_total", None, None, false, false, 0),
+        (true, "tokens_total", None, None, false, false, 0),
+        (true, "tokens", Some(1_000), None, false, false, 0),
+        (true, "cost_microusd", None, Some(1_000), true, true, 2_000),
     ] {
         let mut primary_provider = TransportProvider::new("primary", 1, "retry");
         primary_provider.policy = retry_sent("retry");
-        primary_provider.stream_usage = vec![Some(TokenUsage {
+        primary_provider.failed_usage = vec![Some(TokenUsage {
             input: 2_000,
             ..Default::default()
         })];
@@ -346,7 +346,7 @@ async fn known_stream_retry_usage_is_admitted_before_same_route_dispatch() {
         let error = gateway
             .complete_with_reuse_and_exposure(
                 &test_node(),
-                request_for("primary", true),
+                request_for("primary", stream),
                 &routes,
                 local,
                 None,
@@ -433,7 +433,7 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
         let attempts_count = attempts.len();
         let mut primary = TransportProvider::new("primary", attempts_count, "retry");
         primary.policy = retry_sent("retry");
-        primary.stream_usage = attempts;
+        primary.failed_usage = attempts;
         let primary = Arc::new(primary);
         let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
         let dir = test_dir("successful-stream-retry-usage");
@@ -647,7 +647,7 @@ async fn successful_retry_usage_overflow_is_durable_and_blocks_budgeted_work() {
     for attempts in [vec![u64::MAX, 1], vec![u64::MAX]] {
         let mut primary = TransportProvider::new("primary", attempts.len(), "retry");
         primary.policy = retry_sent("retry");
-        primary.stream_usage = attempts
+        primary.failed_usage = attempts
             .iter()
             .map(|input| {
                 Some(TokenUsage {
@@ -688,18 +688,18 @@ async fn failed_stream_route_settles_known_usage_exactly_once() {
     for (input, expected) in [(13, Some(20)), (u64::MAX, None)] {
         let mut primary = TransportProvider::new("primary", 3, "retry");
         primary.policy = retry_sent("retry");
-        primary.stream_usage = vec![
+        primary.failed_usage = vec![
             Some(TokenUsage {
                 input,
                 cached_input: 2,
                 ..Default::default()
             }),
+            None,
             Some(TokenUsage {
                 input: 7,
                 cached_input: 3,
                 ..Default::default()
             }),
-            None,
         ];
         let primary = Arc::new(primary);
         let fallback = Arc::new(TransportProvider::new("fallback", 1, "fail_fast"));
@@ -764,7 +764,7 @@ async fn failed_route_then_success_settles_both_charges_exactly_once() {
     // double-count against the success charge or `failed_retry_tokens`.
     let mut primary = TransportProvider::new("primary", 3, "retry");
     primary.policy = retry_sent("retry");
-    primary.stream_usage = vec![
+    primary.failed_usage = vec![
         Some(TokenUsage {
             input: 13,
             cached_input: 2,
@@ -845,7 +845,7 @@ async fn failed_route_then_success_settles_both_charges_exactly_once() {
 async fn emitted_stream_never_falls_back_even_when_policy_requests_it() {
     let mut first = TransportProvider::new("primary", 10, "next_route");
     first.emit = true;
-    first.stream_usage = vec![Some(TokenUsage {
+    first.failed_usage = vec![Some(TokenUsage {
         input: 17,
         ..Default::default()
     })];
@@ -883,7 +883,7 @@ async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace(
     let mut first = TransportProvider::new("primary", 10, "retry");
     first.policy = retry_sent("retry");
     first.backoff = Duration::from_secs(60);
-    first.stream_usage = vec![Some(TokenUsage {
+    first.failed_usage = vec![Some(TokenUsage {
         input: 13,
         ..Default::default()
     })];
@@ -985,7 +985,7 @@ async fn failed_stream_retries_price_each_attempt_at_its_own_tier() {
     };
     let mut primary = TransportProvider::new("primary", 3, "retry");
     primary.policy = retry_sent("retry");
-    primary.stream_usage = vec![usage_60(60), usage_60(60), None];
+    primary.failed_usage = vec![usage_60(60), usage_60(60), None];
     let primary = Arc::new(primary);
     let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
     let dir = test_dir("failed-tier-per-attempt");
@@ -1047,7 +1047,7 @@ async fn failed_usage_blocks_fallback_once_budget_is_exhausted() {
     // stays settled exactly once.
     let mut first = TransportProvider::new("primary", 10, "next_route");
     first.policy = retry_sent("next_route");
-    first.stream_usage = vec![Some(TokenUsage {
+    first.failed_usage = vec![Some(TokenUsage {
         input: 100,
         ..Default::default()
     })];
@@ -1069,7 +1069,7 @@ async fn failed_usage_blocks_fallback_once_budget_is_exhausted() {
         },
         routes.clone(),
     );
-    let mut request = request_for("primary", true);
+    let mut request = request_for("primary", false);
     // Admission estimates prompt bytes/4 plus max output: keep the estimate
     // at the 100-token limit so the primary dispatches but any further
     // spend exceeds it.
@@ -1106,7 +1106,7 @@ async fn affordable_fallback_reuses_segment_reservation_without_double_count() {
     // the old settled + held + fallback (20 + 100 + 100) would reject.
     let mut first = TransportProvider::new("primary", 10, "next_route");
     first.policy = retry_sent("next_route");
-    first.stream_usage = vec![Some(TokenUsage {
+    first.failed_usage = vec![Some(TokenUsage {
         input: 20,
         ..Default::default()
     })];
@@ -1204,7 +1204,7 @@ async fn run_unrepresentable_failed_charge_with_search(
 ) -> UnrepresentableFailedFixture {
     let mut first = TransportProvider::new("primary", 10, "next_route");
     first.policy = retry_sent("next_route");
-    first.stream_usage = vec![Some(TokenUsage {
+    first.failed_usage = vec![Some(TokenUsage {
         input: 3_000_000_000,
         ..Default::default()
     })];

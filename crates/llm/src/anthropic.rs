@@ -221,17 +221,22 @@ fn remaining(search: &ProviderWebSearch, attempted: usize) -> u32 {
 }
 
 #[cfg(test)]
-pub(crate) fn parse_anthropic_response(value: Value) -> Result<ChatResponse, LlmError> {
-    parse_response(value, false, WebSearchBilling::Unknown)
+pub(crate) fn parse_anthropic_response(mut value: Value) -> Result<ChatResponse, LlmError> {
+    parse_response(&mut value, false, WebSearchBilling::Unknown)
+}
+
+pub(crate) fn response_usage(value: &Value) -> Result<TokenUsage, LlmError> {
+    let mut usage = crate::usage::anthropic_input(value)?;
+    usage.output = crate::usage::count(value, "output_tokens")?;
+    Ok(usage)
 }
 
 pub(crate) fn parse_response(
-    mut value: Value,
+    value: &mut Value,
     opted_in: bool,
     billing: WebSearchBilling,
 ) -> Result<ChatResponse, LlmError> {
-    let mut usage = crate::usage::anthropic_input(&value["usage"])?;
-    usage.output = crate::usage::count(&value["usage"], "output_tokens")?;
+    let usage = response_usage(&value["usage"])?;
     let blocks = value
         .as_object_mut()
         .and_then(|message| message.remove("content"))

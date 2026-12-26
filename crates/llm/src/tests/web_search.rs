@@ -78,7 +78,7 @@ fn hosted_search_is_off_by_default() {
         "no call bound without the opt-in: {payload}"
     );
     let response = parse_responses_response(
-        searched_response(),
+        &searched_response(),
         false,
         WebSearchBilling::OpenaiSearchActions,
     )
@@ -121,7 +121,7 @@ fn hosted_search_keeps_the_function_tools_and_the_call_bound() {
 #[test]
 fn parses_hosted_search_calls_and_citations() {
     let response = parse_responses_response(
-        searched_response(),
+        &searched_response(),
         true,
         WebSearchBilling::OpenaiSearchActions,
     )
@@ -176,7 +176,7 @@ fn hosted_search_count_distinguishes_zero_from_unknown() {
         ),
     ] {
         let response =
-            parse_responses_response(terminal, true, WebSearchBilling::OpenaiSearchActions)
+            parse_responses_response(&terminal, true, WebSearchBilling::OpenaiSearchActions)
                 .expect("the response should parse");
         assert_eq!(
             response
@@ -192,7 +192,7 @@ fn hosted_search_count_distinguishes_zero_from_unknown() {
 #[test]
 fn hosted_search_carries_provider_state_for_the_replay() {
     let response = parse_responses_response(
-        searched_response(),
+        &searched_response(),
         true,
         WebSearchBilling::OpenaiSearchActions,
     )
@@ -203,7 +203,7 @@ fn hosted_search_carries_provider_state_for_the_replay() {
     assert_eq!(state[0]["type"], json!("web_search_call"));
 
     let plain = parse_responses_response(
-        json!({
+        &json!({
             "status": "completed",
             "output": [{
                 "type": "message",
@@ -265,7 +265,7 @@ async fn hosted_search_is_refused_before_the_request() {
 #[test]
 fn a_malformed_hosted_call_is_an_error_not_a_panic() {
     let error = parse_responses_response(
-        json!({
+        &json!({
             "status": "completed",
             "output": [
                 {
@@ -322,7 +322,7 @@ async fn stream_search_response(
 #[tokio::test]
 async fn hosted_search_billing_modes_preserve_events_and_citations() {
     use WebSearchBilling::*;
-    let expected = parse_responses_response(searched_response(), true, OpenaiSearchActions)
+    let expected = parse_responses_response(&searched_response(), true, OpenaiSearchActions)
         .unwrap()
         .web_search
         .unwrap();
@@ -379,7 +379,7 @@ async fn hosted_search_billing_modes_preserve_events_and_citations() {
         let mut terminal = searched_response();
         terminal["tool_usage"] = usage;
         let items = terminal["output"].as_array().unwrap().clone();
-        let direct = parse_responses_response(terminal.clone(), true, billing).unwrap();
+        let direct = parse_responses_response(&terminal, true, billing).unwrap();
         let outcome = direct.web_search.as_ref().unwrap();
         assert_eq!(outcome.calls, calls, "{billing:?}: {terminal}");
         assert_eq!(outcome.events, expected.events);
@@ -391,7 +391,7 @@ async fn hosted_search_billing_modes_preserve_events_and_citations() {
         // survive independently of whether a billable count could be determined.
         terminal.as_object_mut().unwrap().remove("output");
         terminal["output_text"] = json!("answer");
-        let direct = parse_responses_response(terminal.clone(), true, billing).unwrap();
+        let direct = parse_responses_response(&terminal, true, billing).unwrap();
         assert_eq!(
             direct.web_search.unwrap().calls,
             if billing == OpenaiSearchActions {
@@ -416,7 +416,7 @@ async fn hosted_search_terminal_output_controls_stream_fallback() {
     let mut terminal = fixture.clone();
     terminal["output"] = json!([items.last().unwrap()]); // No search action.
     for billing in [OpenaiSearchActions, AzureNumRequests, Unknown] {
-        let direct = parse_responses_response(terminal.clone(), true, billing).unwrap();
+        let direct = parse_responses_response(&terminal, true, billing).unwrap();
         let streamed = stream_search_response(terminal.clone(), billing, items.clone()).await;
         assert_eq!(streamed.web_search, direct.web_search);
         assert!(streamed.web_search.unwrap().events.is_empty());
@@ -548,14 +548,10 @@ async fn openai_search_count_uses_normalized_actions() {
     let mut terminal = searched_response();
     terminal["output"][0]["action"] = json!("search");
     terminal["output"][0]["query"] = json!("qcg");
-    let direct = parse_responses_response(
-        terminal.clone(),
-        true,
-        WebSearchBilling::OpenaiSearchActions,
-    )
-    .unwrap()
-    .web_search
-    .unwrap();
+    let direct = parse_responses_response(&terminal, true, WebSearchBilling::OpenaiSearchActions)
+        .unwrap()
+        .web_search
+        .unwrap();
     assert_eq!(direct.calls, Some(1));
     assert_eq!(direct.events[0].queries, vec!["qcg"]);
     let items = terminal["output"].as_array().unwrap().clone();
@@ -574,7 +570,7 @@ fn anthropic_request() -> ChatRequest {
 
 fn anthropic_reply(content: Value, stop: &str) -> ChatResponse {
     crate::anthropic::parse_response(
-        json!({
+        &mut json!({
             "content": content,
             "stop_reason": stop,
             "usage": {"input_tokens": 10, "output_tokens": 8}
@@ -662,7 +658,7 @@ async fn anthropic_web_search_stream_retains_assistant_blocks_errors_and_citatio
         seal_response(
             &request,
             parse_response(
-                json!({"content":blocks,"stop_reason":"pause_turn","usage":usage}),
+                &mut json!({"content":blocks,"stop_reason":"pause_turn","usage":usage}),
                 true,
                 billing,
             )
@@ -755,7 +751,7 @@ fn anthropic_search_error_codes_are_bounded_and_safe() {
 
     let request = search_request();
     let response = parse_response(
-        json!({
+        &mut json!({
             "content": [
                 {"type":"server_tool_use","id":"search_1","name":"web_search","input":{"query":"rust"}},
                 {"type":"web_search_tool_result","tool_use_id":"search_1","content":{"type":"web_search_tool_result_error","error_code":"not safe"}}
@@ -782,7 +778,7 @@ fn anthropic_search_budget_survives_tool_result_continuations_but_resets_after_u
     let mut request = anthropic_request();
     request.provider_web_search.as_mut().unwrap().max_calls = 2;
     let malformed = parse_response(
-        json!({
+        &mut json!({
             "content": [{"type":"server_tool_use", "id":"search_1", "name":"web_search", "input":{"query":"rust"}}],
             "stop_reason":"tool_use",
             "usage":{"input_tokens":10, "output_tokens":8}

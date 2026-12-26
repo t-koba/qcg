@@ -596,7 +596,7 @@ struct RetryState<'a> {
     decisions: Vec<model::RetryDecision>,
     // Constant space, independent of the retry allowance. Overflow leaves
     // the aggregate unknown; later attempts cannot make it representable.
-    stream_usage: Result<Option<Box<crate::TokenUsage>>, ()>,
+    failed_usage: Result<Option<Box<crate::TokenUsage>>, ()>,
 }
 
 impl<'a> RetryState<'a> {
@@ -612,7 +612,7 @@ impl<'a> RetryState<'a> {
             max_attempts,
             stream,
             decisions: Vec::new(),
-            stream_usage: Ok(None),
+            failed_usage: Ok(None),
         }
     }
 
@@ -634,14 +634,10 @@ impl<'a> RetryState<'a> {
             self.stream,
             emitted,
         );
-        let usage = if self.stream {
-            error
-                .stream_usage
-                .take()
-                .filter(|usage| usage.ordinary_input().is_ok())
-        } else {
-            None
-        };
+        let usage = error
+            .failed_usage
+            .take()
+            .filter(|usage| usage.ordinary_input().is_ok());
         let admitted = (self.observer)(&decision, usage.as_deref());
         if decision.action == RetryAction::Retry && !admitted {
             decision.action = RetryAction::FailFast;
@@ -655,23 +651,21 @@ impl<'a> RetryState<'a> {
         self.decisions.append(&mut error.decisions);
         self.decisions.push(decision);
         if let Some(usage) = usage
-            && let Ok(total) = &mut self.stream_usage
+            && let Ok(total) = &mut self.failed_usage
         {
             match total {
                 None => *total = Some(usage),
                 Some(total) => match total.checked_add(&usage) {
                     Ok(sum) => **total = sum,
-                    Err(_) => self.stream_usage = Err(()),
+                    Err(_) => self.failed_usage = Err(()),
                 },
             }
         }
         if action != RetryAction::Retry {
             error.decisions = std::mem::take(&mut self.decisions);
-            if self.stream {
-                error.stream_usage = std::mem::replace(&mut self.stream_usage, Ok(None))
-                    .ok()
-                    .flatten();
-            }
+            error.failed_usage = std::mem::replace(&mut self.failed_usage, Ok(None))
+                .ok()
+                .flatten();
             return Err(error);
         }
         let delay = retry_delay(

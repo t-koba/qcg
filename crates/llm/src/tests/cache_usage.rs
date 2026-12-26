@@ -92,7 +92,7 @@ async fn inclusive_and_split_cache_usage_stream_parity() {
             usage["prompt_tokens_details"] = details.clone();
         }
         assert_usage(
-            &parse_chat_completions_response(chat(usage.clone()))
+            &parse_chat_completions_response(&chat(usage.clone()))
                 .unwrap()
                 .usage,
             100,
@@ -114,7 +114,7 @@ async fn inclusive_and_split_cache_usage_stream_parity() {
             usage["input_tokens_details"] = details;
         }
         assert_usage(
-            &parse_responses_response(responses(usage.clone()), false, WebSearchBilling::Unknown)
+            &parse_responses_response(&responses(usage.clone()), false, WebSearchBilling::Unknown)
                 .unwrap()
                 .usage,
             100,
@@ -194,7 +194,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
                 "prompt_tokens_details":details
             });
             assert!(
-                parse_chat_completions_response(chat(usage.clone())).is_err(),
+                parse_chat_completions_response(&chat(usage.clone())).is_err(),
                 "{usage}"
             );
             assert!(stream_chat(usage).await.is_err());
@@ -207,7 +207,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
             });
             assert!(
                 parse_responses_response(
-                    responses(usage.clone()),
+                    &responses(usage.clone()),
                     false,
                     WebSearchBilling::Unknown
                 )
@@ -223,7 +223,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
             "completion_tokens":10,
             "prompt_tokens_details":{"cached_tokens":read,"cache_write_tokens":creation}
         });
-        assert!(parse_chat_completions_response(chat(usage.clone())).is_err());
+        assert!(parse_chat_completions_response(&chat(usage.clone())).is_err());
         assert!(stream_chat(usage).await.is_err());
         let usage = json!({
             "input_tokens":100,
@@ -231,7 +231,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
             "input_tokens_details":{"cached_tokens":read,"cache_write_tokens":creation}
         });
         assert!(
-            parse_responses_response(responses(usage.clone()), false, WebSearchBilling::Unknown)
+            parse_responses_response(&responses(usage.clone()), false, WebSearchBilling::Unknown)
                 .is_err()
         );
         assert!(stream_responses(usage).await.is_err());
@@ -273,7 +273,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
         if details.is_null() {
             let mut usage = usage;
             usage["completion_tokens_details"] = Value::Null;
-            let parsed = parse_chat_completions_response(chat(usage.clone())).unwrap();
+            let parsed = parse_chat_completions_response(&chat(usage.clone())).unwrap();
             assert_usage(&parsed.usage, 100, 0, 0, true, true);
             assert_usage(
                 &stream_chat(usage).await.unwrap().usage,
@@ -284,12 +284,12 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
                 true,
             );
         } else {
-            assert!(parse_chat_completions_response(chat(usage.clone())).is_err());
+            assert!(parse_chat_completions_response(&chat(usage.clone())).is_err());
             assert!(stream_chat(usage).await.is_err());
         }
         let usage = json!({"input_tokens":100,"output_tokens":10,"input_tokens_details":details});
         assert!(
-            parse_responses_response(responses(usage.clone()), false, WebSearchBilling::Unknown)
+            parse_responses_response(&responses(usage.clone()), false, WebSearchBilling::Unknown)
                 .is_err()
         );
         assert!(stream_responses(usage).await.is_err());
@@ -380,7 +380,7 @@ async fn partial_and_mixed_omission_stays_distinguishable_from_explicit_zero() {
         "completion_tokens": 10,
         "prompt_tokens_details": {"cached_tokens": 30}
     });
-    let parsed = parse_chat_completions_response(chat(usage.clone()))
+    let parsed = parse_chat_completions_response(&chat(usage.clone()))
         .unwrap()
         .usage;
     assert_usage(&parsed, 100, 30, 0, false, true);
@@ -392,7 +392,7 @@ async fn partial_and_mixed_omission_stays_distinguishable_from_explicit_zero() {
         "output_tokens": 10,
         "input_tokens_details": {"cache_write_tokens": 0}
     });
-    let parsed = parse_responses_response(responses(usage), false, WebSearchBilling::Unknown)
+    let parsed = parse_responses_response(&responses(usage), false, WebSearchBilling::Unknown)
         .unwrap()
         .usage;
     assert_usage(&parsed, 100, 0, 0, true, false);

@@ -23,14 +23,12 @@ unreported cache usage as zero.
 Cost reports include failed attempts and flag missing token prices even when
 other parts of the same call have a positive charge. A free call no longer
 masks a later estimate for the same model.
-Known usage from failed streaming retries is charged once at each attempt's
+Known usage from failed chat retries is charged once at each attempt's
 pricing tier, included in run budgets and cost reports, and preserved on replay.
-Responses streams retain reported token charges even when the terminal
-reply fails or cannot be used.
-Before a same-route streaming retry, known usage is included in budget admission;
-the retry is refused when it would exceed the configured cap.
+This includes valid usage on rejected non-streaming replies and failed
+Responses stream terminals. A retry is refused if it would exceed the budget.
 Once known usage reaches `max_tokens_total`, qcg stops further model turns,
-streaming retries, fallbacks and paused-turn continuations. Valid replies at
+chat retries, fallbacks and paused-turn continuations. Valid replies at
 equality remain accepted; explicit flow retries start fresh step allowances.
 `llm_call` reports cumulative step usage (`tokens_total`) including known
 failed attempts alongside the configured limit (`max_tokens_total`).

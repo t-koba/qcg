@@ -652,12 +652,30 @@ impl<'a> LlmGateway<'a> {
                     *received |= acc.provider_event_seen;
                     let canceled = error.kind == LlmErrorKind::Canceled;
                     let usage = error
-                        .stream_usage
+                        .failed_usage
                         .take()
-                        .filter(|usage| request.stream && usage.ordinary_input().is_ok());
-                    // Validated usage the failed stream attached is itself
-                    // fresh provider evidence: the provider accounted for
-                    // this request's input even though no delta arrived.
+                        .filter(|usage| usage.ordinary_input().is_ok());
+                    // Cancellation can discard the router result. A missing
+                    // aggregate can also mean the terminal attempt overflowed
+                    // the total. Recover all observations, not just retries.
+                    let attempt_usages = trace.attempt_usages();
+                    let usage = if usage.is_none()
+                        && let Some((first, rest)) = attempt_usages.split_first()
+                    {
+                        let Ok(total) = rest
+                            .iter()
+                            .try_fold(first.clone(), |sum, u| sum.checked_add(u))
+                        else {
+                            self.record_unrepresentable_retry_usage(node, provider, model)?;
+                            return Err(StepError::failed(
+                                &node.id,
+                                "failed retry token usage cannot be represented in the run budget",
+                            ));
+                        };
+                        Some(Box::new(total))
+                    } else {
+                        usage
+                    };
                     *received |= usage.as_ref().is_some_and(|usage| usage.input > 0);
                     let unknown_search = error.unresolved_hosted_search
                         || (acc.rejection.is_some() && request.provider_web_search.is_some());
@@ -665,21 +683,9 @@ impl<'a> LlmGateway<'a> {
                         acc.provider_event_seen || usage.is_some() || trace.proves_dispatch(&error)
                     });
                     let mut error = acc.rejection.unwrap_or(error);
-                    error.stream_usage = usage;
+                    error.failed_usage = usage;
                     let error = trace.finish_error(self.provider.as_ref(), error, request.stream);
-                    *received |= error
-                        .stream_usage
-                        .as_deref()
-                        .is_some_and(|usage| usage.input > 0);
                     let admission_error = trace.take_admission_error();
-                    if trace.failed_retry_tokens().is_err() {
-                        self.record_unrepresentable_retry_usage(node, provider, model)?;
-                        return Err(StepError::failed(
-                            &node.id,
-                            "failed retry token usage cannot be represented in the run budget",
-                        ));
-                    }
-                    let attempt_usages = trace.attempt_usages();
                     self.record_route_failure(
                         node,
                         routes,
@@ -690,7 +696,7 @@ impl<'a> LlmGateway<'a> {
                         request.cache_retention,
                         &attempt_usages,
                     )?;
-                    if let Some(usage) = error.stream_usage.as_deref() {
+                    if let Some(usage) = error.failed_usage.as_deref() {
                         failed_usage = failed_usage.checked_add(usage).map_err(|_| {
                             StepError::failed(&node.id, "LLM token accounting overflowed")
                         })?;
@@ -713,7 +719,7 @@ impl<'a> LlmGateway<'a> {
                     // surfaces the budget error instead of dispatching further.
                     // An unresolved cost liability also blocks here via the
                     // same gate that blocks fresh spend.
-                    if error.stream_usage.is_some() {
+                    if error.failed_usage.is_some() {
                         if let Some(limit) = local {
                             limit.after(&failed_usage).admit(node)?;
                         }
@@ -1066,7 +1072,7 @@ impl<'a> LlmGateway<'a> {
         // Honestly-unpriceable usage (no pricing and no required pricing) still
         // prices to zero via `cost_microusd` and journals that zero charge.
         let mut unrepresentable_tokens: Option<TokenUsage> = None;
-        if let Some(tokens) = &error.stream_usage {
+        if let Some(tokens) = &error.failed_usage {
             let aggregate: TokenUsage = (**tokens).clone();
             let mut estimated = false;
             let priced: Option<u64> = if attempt_usages.is_empty() {
@@ -1273,7 +1279,7 @@ impl<'a> LlmGateway<'a> {
                                 ),
                                 kind: LlmErrorKind::PartialStream,
                                 facts: error.facts,
-                                stream_usage: error.stream_usage,
+                                failed_usage: error.failed_usage,
                                 unresolved_hosted_search: error.unresolved_hosted_search,
                                 ..Default::default()
                             });

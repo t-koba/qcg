@@ -293,7 +293,7 @@ fn http_provider(id: &str, base_url: &str) -> HttpProvider {
 
 #[test]
 fn provider_responses_parse_tool_calls_and_usage() {
-    let chat = parse_chat_completions_response(json!({
+    let chat = parse_chat_completions_response(&json!({
         "choices": [{
             "message": {
                 "content": null,
@@ -312,7 +312,7 @@ fn provider_responses_parse_tool_calls_and_usage() {
     }))
     .expect("chat response should parse");
     let responses = parse_responses_response(
-        json!({
+        &json!({
             "status": "completed",
             "output": [{
                 "type": "function_call",
@@ -359,7 +359,7 @@ fn provider_responses_parse_tool_calls_and_usage() {
         }
     }
 
-    let chat = parse_chat_completions_response(json!({
+    let chat = parse_chat_completions_response(&json!({
         "choices": [{ "message": { "content": "ok" }, "finish_reason": "stop" }],
         "usage": {
             "prompt_tokens": 100,
@@ -370,7 +370,7 @@ fn provider_responses_parse_tool_calls_and_usage() {
     }))
     .expect("chat response should parse");
     let responses = parse_responses_response(
-        json!({
+        &json!({
             "status": "completed",
             "output": [{
                 "type": "message",
@@ -898,7 +898,7 @@ async fn chat_stream_accumulates_text_and_validates_usage() {
 
     // Refusal text with finish_reason="stop" must not become EndTurn: the
     // direct parser gives nonempty refusal precedence as Refusal.
-    let direct = parse_chat_completions_response(json!({
+    let direct = parse_chat_completions_response(&json!({
         "choices": [{
             "message": { "content": null, "refusal": "Cannot comply" },
             "finish_reason": "stop"
@@ -935,7 +935,7 @@ async fn chat_stream_accumulates_text_and_validates_usage() {
         json!({"prompt_tokens": -1, "completion_tokens": "bad"}),
         json!({"prompt_tokens": 10}),
     ] {
-        let error = parse_chat_completions_response(json!({
+        let error = parse_chat_completions_response(&json!({
             "choices": [{
                 "message": { "content": "hello" },
                 "finish_reason": "stop"
@@ -956,7 +956,7 @@ async fn chat_stream_accumulates_text_and_validates_usage() {
     // Valid counts, explicit zeros included, stay accepted on both paths:
     // required means present integers, not nonzero. A plain stop stays
     // EndTurn, so the refusal flag never leaks.
-    let direct = parse_chat_completions_response(json!({
+    let direct = parse_chat_completions_response(&json!({
         "choices": [{
             "message": { "content": "hello" },
             "finish_reason": "stop"
@@ -1103,7 +1103,7 @@ async fn responses_terminals_match_direct_parsing() {
         (reasoning_terminal, StopReason::MaxTokens, (10, 5, 5), true),
         (empty_terminal, StopReason::MaxTokens, (10, 5, 5), true),
     ] {
-        let direct = parse_responses_response(terminal.clone(), false, WebSearchBilling::Unknown)
+        let direct = parse_responses_response(&terminal, false, WebSearchBilling::Unknown)
             .expect("direct incomplete should parse");
         assert_eq!(direct.stop, expected);
         assert_eq!(direct.content.is_empty(), content_empty);
@@ -1139,7 +1139,7 @@ async fn responses_terminals_match_direct_parsing() {
         incomplete("max_messages", json!([])),
     ] {
         assert!(
-            parse_responses_response(terminal, false, WebSearchBilling::Unknown).is_err(),
+            parse_responses_response(&terminal, false, WebSearchBilling::Unknown).is_err(),
             "contentless responses outside max_output_tokens exhaustion must fail"
         );
     }
@@ -1218,7 +1218,7 @@ async fn responses_terminals_match_direct_parsing() {
             "status": "completed", "output": output, "output_text": draft,
             "usage": { "input_tokens": 7, "output_tokens": 2 }
         });
-        let direct = parse_responses_response(terminal.clone(), false, WebSearchBilling::Unknown);
+        let direct = parse_responses_response(&terminal, false, WebSearchBilling::Unknown);
         let streamed = responses_terminal("response.completed", terminal)
             .await
             .map(Option::unwrap);
@@ -1457,6 +1457,39 @@ fn credentialed_http_requires_https_except_for_loopback() {
     );
     // SAFETY: see above; restore the unique test variable.
     unsafe { std::env::remove_var("LLM_HTTP_LOOPBACK_KEY_XYZ") };
+}
+
+#[tokio::test]
+async fn rejected_chat_replies_retain_only_valid_usage_from_successful_http_bodies() {
+    use ApiFlavor::*;
+    let chat = json!({"prompt_tokens":17,"completion_tokens":5});
+    let usage = json!({"input_tokens":17,"output_tokens":5});
+    for (api, status, counters, expected) in [
+        (ChatCompletions, 503, chat.clone(), None),
+        (ChatCompletions, 200, chat, Some((17, 5))),
+        (Responses, 200, usage.clone(), Some((17, 5))),
+        (AnthropicMessages, 200, usage, Some((17, 5))),
+        (AnthropicMessages, 200, json!({"input_tokens":17}), None),
+    ] {
+        let body = json!({"usage": counters}).to_string();
+        let (url, server) = spawn_http_response(status, body, String::new());
+        let mut spec = spec_with_base_url("openai", &url);
+        spec.api = api;
+        if api == AnthropicMessages {
+            spec.api_version = Some("2023-06-01".into());
+        }
+        let error = http_from_spec(spec)
+            .complete(transport_request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.facts.dispatch, model::RequestDispatch::Sent);
+        server.join().unwrap();
+        assert_eq!(
+            error.failed_usage.map(|u| (u.input, u.output)),
+            expected,
+            "{api:?} HTTP {status}"
+        );
+    }
 }
 
 #[tokio::test]
