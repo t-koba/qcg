@@ -12,33 +12,21 @@ use serde_json::Value;
 
 use crate::{LlmError, TokenUsage};
 
-pub(crate) fn count(value: &Value, field: &str, required: bool) -> Result<u64, LlmError> {
-    match value.get(field) {
-        None if !required => Ok(0),
-        Some(value) if value.as_u64().is_some() => Ok(value.as_u64().unwrap()),
-        _ => Err(LlmError::invalid_response(format!(
+pub(crate) fn count(value: &Value, field: &str) -> Result<u64, LlmError> {
+    value.get(field).and_then(Value::as_u64).ok_or_else(|| {
+        LlmError::invalid_response(format!(
             "provider usage requires unsigned integer `{field}`"
-        ))),
-    }
+        ))
+    })
 }
 
-/// Read one cache split inside an OpenAI details object, tracking whether
-/// the provider attributed it. A missing details object leaves both splits
-/// omitted; a present object with a missing counter leaves only that split
-/// omitted. Present counters — including explicit zeros — are reported.
-fn detail(value: &Value, field: &str, counter: &str) -> Result<(u64, bool), LlmError> {
-    let Some(details) = value.get(field) else {
-        return Ok((0, true));
-    };
-    if !details.is_object() {
-        return Err(LlmError::invalid_response(format!(
-            "provider usage requires object `{field}`"
-        )));
-    }
-    if details.get(counter).is_none() {
+/// Track omitted counters separately from reported zero. A present counter
+/// must be an unsigned integer, even in an optional breakdown.
+fn optional_counter(value: &Value, field: &str) -> Result<(u64, bool), LlmError> {
+    if value.get(field).is_none() {
         return Ok((0, true));
     }
-    count(details, counter, false).map(|count| (count, false))
+    count(value, field).map(|count| (count, false))
 }
 
 pub(crate) fn openai_usage(value: &Value, chat: bool) -> Result<TokenUsage, LlmError> {
@@ -57,13 +45,23 @@ pub(crate) fn openai_usage(value: &Value, chat: bool) -> Result<TokenUsage, LlmE
             "output_tokens_details",
         )
     };
-    let (cached_input, cached_input_omitted) = detail(value, input_details, "cached_tokens")?;
+    // Some Chat servers serialize unavailable optional breakdowns as null.
+    // Responses allows omission here but still rejects an explicit null.
+    let details = |field: &str| match value.get(field) {
+        None => Ok(&Value::Null),
+        Some(v) if v.is_object() || (chat && v.is_null()) => Ok(v),
+        _ => Err(LlmError::invalid_response(format!(
+            "provider usage requires object `{field}`"
+        ))),
+    };
+    let prompt = details(input_details)?;
+    let (cached_input, cached_input_omitted) = optional_counter(prompt, "cached_tokens")?;
     let (cache_creation_input, cache_creation_input_omitted) =
-        detail(value, input_details, "cache_write_tokens")?;
+        optional_counter(prompt, "cache_write_tokens")?;
     let usage = TokenUsage {
-        input: count(value, input, true)?,
-        output: count(value, output, true)?,
-        reasoning: detail(value, output_details, "reasoning_tokens")?.0,
+        input: count(value, input)?,
+        output: count(value, output)?,
+        reasoning: optional_counter(details(output_details)?, "reasoning_tokens")?.0,
         cached_input,
         cache_creation_input,
         cached_input_omitted,
@@ -73,21 +71,11 @@ pub(crate) fn openai_usage(value: &Value, chat: bool) -> Result<TokenUsage, LlmE
     Ok(usage)
 }
 
-/// Read one Anthropic cache split, tracking whether the provider attributed
-/// it. Anthropic omits zero counters and unchanged streaming categories, so
-/// only a present counter — including an explicit zero — is reported.
-fn anthropic_counter(value: &Value, field: &str) -> Result<(u64, bool), LlmError> {
-    if value.get(field).is_none() {
-        return Ok((0, true));
-    }
-    count(value, field, true).map(|count| (count, false))
-}
-
 pub(crate) fn anthropic_input(value: &Value) -> Result<TokenUsage, LlmError> {
-    let ordinary = count(value, "input_tokens", true)?;
-    let (cached_input, cached_input_omitted) = anthropic_counter(value, "cache_read_input_tokens")?;
+    let ordinary = count(value, "input_tokens")?;
+    let (cached_input, cached_input_omitted) = optional_counter(value, "cache_read_input_tokens")?;
     let (cache_creation_input, cache_creation_input_omitted) =
-        anthropic_counter(value, "cache_creation_input_tokens")?;
+        optional_counter(value, "cache_creation_input_tokens")?;
     let input = ordinary
         .checked_add(cached_input)
         .and_then(|total| total.checked_add(cache_creation_input))
@@ -123,7 +111,7 @@ pub(crate) fn anthropic_update(
         "cache_creation_input_tokens",
     ] {
         if value.get(field).is_some() {
-            counters[field] = count(value, field, true)?.into();
+            counters[field] = count(value, field)?.into();
         }
     }
     let mut usage = anthropic_input(&counters)?;

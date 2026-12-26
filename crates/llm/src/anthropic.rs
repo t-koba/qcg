@@ -231,7 +231,7 @@ pub(crate) fn parse_response(
     billing: WebSearchBilling,
 ) -> Result<ChatResponse, LlmError> {
     let mut usage = crate::usage::anthropic_input(&value["usage"])?;
-    usage.output = crate::usage::count(&value["usage"], "output_tokens", true)?;
+    usage.output = crate::usage::count(&value["usage"], "output_tokens")?;
     let blocks = value
         .as_object_mut()
         .and_then(|message| message.remove("content"))

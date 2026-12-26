@@ -1769,7 +1769,12 @@ and prices must be rechecked when changing the configuration.
 reports total Chat `prompt_tokens` or Responses `input_tokens`, with
 `cached_tokens` and (when supplied) `cache_write_tokens` as disjoint subsets.
 qcg preserves the inclusive total and records reads as `cached_input` and
-writes as `cache_creation_input`. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+writes as `cache_creation_input`. Chat Completions servers can send `null` for
+an unavailable `prompt_tokens_details` or `completion_tokens_details` object.
+This counts as omission, not an explicit zero cache share. Individual counters
+must still be unsigned integers when present.
+
+[Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 reports disjoint `input_tokens`, `cache_read_input_tokens`, and
 `cache_creation_input_tokens`. qcg sums them as total `input` and retains both
 cache buckets. Anthropic can also report TTL-specific 5m/1h write subcounters;

@@ -270,8 +270,23 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
     for details in [json!(null), json!(false), json!("4"), json!([])] {
         let usage =
             json!({"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":details});
-        assert!(parse_chat_completions_response(chat(usage.clone())).is_err());
-        assert!(stream_chat(usage).await.is_err());
+        if details.is_null() {
+            let mut usage = usage;
+            usage["completion_tokens_details"] = Value::Null;
+            let parsed = parse_chat_completions_response(chat(usage.clone())).unwrap();
+            assert_usage(&parsed.usage, 100, 0, 0, true, true);
+            assert_usage(
+                &stream_chat(usage).await.unwrap().usage,
+                100,
+                0,
+                0,
+                true,
+                true,
+            );
+        } else {
+            assert!(parse_chat_completions_response(chat(usage.clone())).is_err());
+            assert!(stream_chat(usage).await.is_err());
+        }
         let usage = json!({"input_tokens":100,"output_tokens":10,"input_tokens_details":details});
         assert!(
             parse_responses_response(responses(usage.clone()), false, WebSearchBilling::Unknown)

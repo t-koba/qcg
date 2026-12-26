@@ -16,7 +16,9 @@ The provider registry owns per-model capabilities and pricing, Anthropic API
 versions, prompt-cache settings and subscription-auth policy. Deployments can
 override shipped authentication settings while issuer-anchored HTTPS discovery
 and request validation remain enforced. Requests fail closed when a selected
-provider cannot honor declared transport or request controls. Cost reports
+provider cannot honor declared transport or request controls. Chat Completions
+now accepts null usage breakdowns from servers such as vLLM without treating
+unreported cache usage as zero. Cost reports
 include failed attempts and flag missing token prices even when other
 parts of the same call have a positive charge.
 Known usage from failed streaming retries is charged once at each attempt's

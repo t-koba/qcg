@@ -536,7 +536,7 @@ impl AnthropicAccumulator {
     }
 
     fn update_output(&mut self, usage: &Value) {
-        match crate::usage::count(usage, "output_tokens", true) {
+        match crate::usage::count(usage, "output_tokens") {
             Ok(output) => self.output_tokens = Some(output),
             Err(_) => self.usage_invalid = true,
         }
