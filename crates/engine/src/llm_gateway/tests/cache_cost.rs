@@ -770,52 +770,58 @@ async fn required_cache_pricing_preflights_even_unused_categories_without_a_cost
 }
 
 #[tokio::test]
-async fn required_cache_pricing_preflights_fallback_before_dispatch() {
-    for require_pricing in [true, false] {
-        for cap in [None, Some(10_000_000)] {
-            let (dir, journal, secrets) = cache_fixture("unpriced-fallback-cache");
-            let provider = counting(TokenUsage {
-                input: 100,
-                output: 10,
-                cached_input: 40,
-                cache_creation_input: 20,
-                reasoning: 0,
-                ..Default::default()
-            });
-            let gateway = cache_gateway(
-                provider.clone(),
-                &secrets,
-                &journal,
-                cost_budget(cap, require_pricing),
-                vec![],
-            );
-            let mut primary = cache_pricing(None, None);
-            primary.model = "unavailable".into();
-            let mut request = cache_request();
-            request.model = primary.model.clone();
-            let result = gateway
-                .complete(
-                    &test_node(),
-                    request,
-                    &[primary, tier_without_base_input_pricing()],
-                )
-                .await;
-            if require_pricing {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("lacks cache input pricing")
-                );
-            } else {
-                result.expect("optional pricing still dispatches the fallback");
-            }
-            assert_eq!(provider.calls(), if require_pricing { 1 } else { 2 });
-            assert_eq!(
-                journal.state().budget.llm_calls,
-                u64::from(!require_pricing)
-            );
-            let _ = std::fs::remove_dir_all(dir);
+async fn fallback_preflights_its_own_rates_even_after_failure_without_usage() {
+    let mut costly = cache_pricing(None, None);
+    costly.output_cost_per_million_usd = Some(10_000.0);
+    let cap = Some(10_000);
+    for (fallback, limit, required, refusal) in [
+        (
+            tier_without_base_input_pricing(),
+            None,
+            true,
+            Some("lacks cache input pricing"),
+        ),
+        (
+            tier_without_base_input_pricing(),
+            cap,
+            false,
+            Some("lacks pricing"),
+        ),
+        (tier_without_base_input_pricing(), None, false, None),
+        (costly, cap, false, Some("cost_microusd")),
+        (cache_pricing(None, None), cap, false, None),
+    ] {
+        let (dir, journal, secrets) = cache_fixture("fallback-pricing");
+        let provider = counting(TokenUsage {
+            input: 100,
+            output: 10,
+            ..Default::default()
+        });
+        let gateway = cache_gateway(
+            provider.clone(),
+            &secrets,
+            &journal,
+            cost_budget(limit, required),
+            vec![],
+        );
+        let mut primary = cache_pricing(None, None);
+        primary.model = "unavailable".into();
+        let mut request = cache_request();
+        request.model = primary.model.clone();
+        let result = gateway
+            .complete(&test_node(), request, &[primary, fallback])
+            .await;
+        if let Some(reason) = refusal {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        } else {
+            result.expect("fallback should be admitted");
         }
+        assert_eq!(provider.calls(), if refusal.is_some() { 1 } else { 2 });
+        assert_eq!(
+            journal.state().budget.llm_calls,
+            u64::from(refusal.is_none())
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -113,8 +113,7 @@ impl<'a> LlmGateway<'a> {
     /// Estimated admission for one call: prompt bytes/4 input tokens plus
     /// the full requested max output. The selected row's highest input-category
     /// rate prices the estimate; input bytes/4 is not a worst-case bound:
-    /// token-dense input can exceed it, a pricier fallback route can exceed
-    /// the initial-route price, and retries can incur unreported usage.
+    /// token-dense input can exceed it and failures can incur unreported usage.
     /// Required row pricing is checked before dispatch; unknown pricing
     /// with a cost cap also fails closed. Reservations cannot guarantee
     /// upstream spend; caps remain post-hoc.
@@ -185,9 +184,7 @@ impl<'a> LlmGateway<'a> {
                 // pre-dispatch, so any row may price the request, and a tier
                 // maximum cannot supply a price missing from another row.
                 // Explicit zeroes stay configured.
-                if (self.budget.require_pricing || self.budget.max_cost_microusd.is_some())
-                    && (row.input.is_none() || row.output.is_none())
-                {
+                if row.input.is_none() || row.output.is_none() {
                     return Err(unpriced("lacks pricing in a base or tier row"));
                 }
             }
@@ -276,26 +273,7 @@ impl<'a> LlmGateway<'a> {
         &self,
         reservation: Option<PendingReservation>,
     ) -> Result<(), StepError> {
-        let mut reservations = lock_reservations(self.journal);
-        let next = if let Some(reservation) = reservation {
-            PendingReservation {
-                tokens: checked_budget_add(
-                    "pending token reservations",
-                    reservations.pending.tokens,
-                    reservation.tokens,
-                )?,
-                cost_microusd: checked_budget_add(
-                    "pending cost reservations",
-                    reservations.pending.cost_microusd,
-                    reservation.cost_microusd,
-                )?,
-            }
-        } else {
-            reservations.pending
-        };
-        self.check_pending_budget(&reservations, next)?;
-        reservations.pending = next;
-        Ok(())
+        self.transfer_reservation(&mut None, reservation)
     }
 
     /// Add a known failed attempt to this call's held reservation before the
@@ -367,34 +345,19 @@ impl<'a> LlmGateway<'a> {
     ) -> Result<(), StepError> {
         let mut reservations = lock_reservations(self.journal);
         let current = reservations.pending;
-        let next_pending = match (*held, next) {
-            (None, None) | (Some(_), None) => {
-                return self.check_pending_budget(&reservations, current);
-            }
-            (None, Some(next)) => PendingReservation {
-                tokens: checked_budget_add(
-                    "pending token reservations",
-                    current.tokens,
-                    next.tokens,
-                )?,
-                cost_microusd: checked_budget_add(
-                    "pending cost reservations",
-                    current.cost_microusd,
-                    next.cost_microusd,
-                )?,
-            },
-            (Some(previous), Some(next)) => PendingReservation {
-                tokens: checked_budget_add(
-                    "pending token reservations",
-                    current.tokens.saturating_sub(previous.tokens),
-                    next.tokens,
-                )?,
-                cost_microusd: checked_budget_add(
-                    "pending cost reservations",
-                    current.cost_microusd.saturating_sub(previous.cost_microusd),
-                    next.cost_microusd,
-                )?,
-            },
+        let previous = held.unwrap_or_default();
+        let estimate = next.unwrap_or_default();
+        let next_pending = PendingReservation {
+            tokens: checked_budget_add(
+                "pending token reservations",
+                current.tokens.saturating_sub(previous.tokens),
+                estimate.tokens,
+            )?,
+            cost_microusd: checked_budget_add(
+                "pending cost reservations",
+                current.cost_microusd.saturating_sub(previous.cost_microusd),
+                estimate.cost_microusd,
+            )?,
         };
         self.check_pending_budget(&reservations, next_pending)?;
         reservations.pending = next_pending;

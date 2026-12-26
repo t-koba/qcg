@@ -493,16 +493,7 @@ impl<'a> LlmGateway<'a> {
         {
             return Ok((response, true, failed_usage));
         }
-        if let Some(limit) = local {
-            limit.admit(node)?;
-        }
-        // Estimated preflight admission before spending: hold estimated
-        // tokens and cost so parallel calls are less likely to jointly
-        // exceed the budget. Post-hoc enforcement alone lets N parallel
-        // calls each pass and overspend N-fold; the estimate itself is not
-        // a bound on real spend.
-        let mut reservation = self.estimate_reservation(node, request, routes)?;
-        self.try_reserve(reservation)?;
+        let mut reservation = None;
         let complete_result = self
             .complete_inner(
                 node,
@@ -561,11 +552,9 @@ impl<'a> LlmGateway<'a> {
         received: &mut bool,
         held: &mut Option<PendingReservation>,
     ) -> Result<(ChatResponse, TokenUsage), StepError> {
-        let provider_id = request.provider.clone();
-        let model_id = request.model.clone();
         if routes
             .first()
-            .is_none_or(|route| route.provider != provider_id || route.model != model_id)
+            .is_none_or(|route| route.provider != request.provider || route.model != request.model)
         {
             return Err(StepError::failed(
                 &node.id,
@@ -576,15 +565,22 @@ impl<'a> LlmGateway<'a> {
         let mut failed_usage = TokenUsage::default();
         for (attempt, route) in routes.iter().enumerate() {
             let route_limit = local.map(|limit| limit.after(&failed_usage));
+            if let Some(limit) = route_limit {
+                limit.admit(node)?;
+            }
             let provider = &route.provider;
             let model = &route.model;
             let mut routed_request = request.clone();
-            routed_request.provider.clone_from(provider);
-            routed_request.model.clone_from(model);
-            self.scan_request(node, &routed_request)?;
-            if attempt > 0 && self.budget.require_pricing {
-                self.estimate_reservation(node, &routed_request, routes)?;
+            if attempt > 0 {
+                routed_request.provider.clone_from(provider);
+                routed_request.model.clone_from(model);
+                self.scan_request(node, &routed_request)?;
             }
+            // Replace the segment estimate at each route's own rates, even
+            // when the previous attempt reported no usage. Any known charges
+            // from that route have already settled into the journal.
+            let estimate = self.estimate_reservation(node, &routed_request, routes)?;
+            self.transfer_reservation(held, estimate)?;
             let trace = RetryTrace::default();
             let held_for_retry = Mutex::new(*held);
             let validation = if attempt == 0 {
@@ -707,30 +703,8 @@ impl<'a> LlmGateway<'a> {
                     if canceled {
                         return Err(StepError::Cancelled);
                     }
-                    let Some(next) = fallback else {
+                    if !fallback {
                         return Err(error).step_err(&node.id);
-                    };
-                    // Settled failed usage joins the run budget; a fallback must
-                    // not dispatch past an exhausted budget. Admit the next
-                    // route with transfer semantics: the segment-held estimate
-                    // covers the fallback instead of adding to it, so the
-                    // projection is settled + next, not settled + held + next.
-                    // The failed charge stays settled exactly once; a shortfall
-                    // surfaces the budget error instead of dispatching further.
-                    // An unresolved cost liability also blocks here via the
-                    // same gate that blocks fresh spend.
-                    if error.failed_usage.is_some() {
-                        if let Some(limit) = local {
-                            limit.after(&failed_usage).admit(node)?;
-                        }
-                        self.check_budget()?;
-                        let mut next_request = request.clone();
-                        next_request.provider.clone_from(&next.provider);
-                        next_request.model.clone_from(&next.model);
-                        self.scan_request(node, &next_request)?;
-                        let next_reservation =
-                            self.estimate_reservation(node, &next_request, routes)?;
-                        self.transfer_reservation(held, next_reservation)?;
                     }
                 }
             }
@@ -1034,22 +1008,22 @@ impl<'a> LlmGateway<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn settle_route_failure<'r>(
+    fn settle_route_failure(
         &self,
         node: &NodeDef,
-        routes: &'r [ModelRef],
+        routes: &[ModelRef],
         index: usize,
         error: &LlmError,
         unknown_search: bool,
         inference: Option<LlmInferenceEventData>,
         retention: Option<llm::CacheRetention>,
         attempt_usages: &[llm::TokenUsage],
-    ) -> Result<Option<&'r ModelRef>, StepError> {
+    ) -> Result<bool, StepError> {
         let route = &routes[index];
         let attempt = index + 1;
         // Journal the same selection that goes to admission. Its dispatch
         // cannot be known until after this attempt's charges settle.
-        let fallback = routes.get(attempt).filter(|_| error.allows_next_route());
+        let fallback = attempt < routes.len() && error.allows_next_route();
         let mut event = json!({
             "node": node.id,
             "provider": route.provider,
@@ -1059,7 +1033,7 @@ impl<'a> LlmGateway<'a> {
             "routes_total": routes.len(),
             "kind": error.kind,
             "retry_decisions": error.decisions,
-            "fallback_taken": fallback.is_some(),
+            "fallback_taken": fallback,
         });
         if let Some(inference) = inference {
             event["inference"] = json!(inference);

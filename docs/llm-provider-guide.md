@@ -1144,13 +1144,16 @@ Mechanism enforces, policy chooses. qcg enforces run-wide `[budget]`
 ordered `fallback_models` (at most 8, only when provider policy selects
 `next_route`), and the
 streaming rule that route fallback is refused once the first delta is emitted
-(partial billing is then unavoidable). Unpriced routes account as zero and are
-flagged, since totals may understate spend. Chat token and cost ceilings use
-estimated preflight admission (prompt bytes/4 plus the requested max output,
-priced on the initial route) plus post-hoc accounting from reported usage:
-local admission and accounting cannot guarantee that the provider never
-exceeds the ceiling: token-dense input, a pricier fallback route, or retry
-attempts without reported usage can exceed the estimate. Validated usage from a
+(partial billing is then unavoidable). Chat token and cost
+ceilings use estimated preflight admission (prompt bytes/4 plus the requested
+max output) and settlement from reported usage. Each fallback replaces the
+previous reservation with its own estimate, even if the previous route
+reported no usage. A cost cap requires ordinary input and output prices for
+every selectable tier, including the base row. Without a cost cap or required
+pricing, missing rates can understate reported spend.
+
+Token-dense input and attempts without reported usage can exceed the
+estimate. Validated usage from a
 failed chat attempt is added to the run reservation before a same-route
 retry is dispatched; known usage that leaves no room for the next attempt
 refuses that retry. This includes valid counts on failed Responses stream

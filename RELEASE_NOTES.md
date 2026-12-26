@@ -32,8 +32,9 @@ chat retries, fallbacks and paused-turn continuations. Valid replies at
 equality remain accepted; explicit flow retries start fresh step allowances.
 `llm_call` reports cumulative step usage (`tokens_total`) including known
 failed attempts alongside the configured limit (`max_tokens_total`).
-Route failures report the same fallback selection used for admission;
-`fallback_taken` does not mean the next request was sent.
+Each fallback must fit the budget at its own rates, even when the previous
+route reported no usage. `fallback_taken` means the next route was selected,
+not that a request was sent.
 Step annotations can no longer overwrite provider or usage fields.
 `qcg docs run-events` now lists optional fields and distinguishes the two
 `context_compacted` payloads. Frontend API checks use the live Rust schema
