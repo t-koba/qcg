@@ -1108,7 +1108,10 @@ same-route retried. Application/configuration errors (`other`) and partial-strea
 failures cannot be made recoverable by a rule. No policy can retry or fall back
 after a provider sends an event into the gateway's bounded stream, even when
 secret filtering has withheld the delta from the journal. Providers borrow
-`ChatStream` for one attempt; returning or timing out ends their access. A declared fallback receives the unchanged request:
+`ChatStream` for one attempt; returning or timing out ends their access.
+HTTP providers check each frame's visible text together, withholding enough
+text across frames to catch a split credential. Delta boundaries need not
+match provider field boundaries. A declared fallback receives the unchanged request:
 qcg rechecks the actual model's capabilities (including seed, effort, tools,
 structured output, streaming and media) and the provider's API-specific checks;
 it never silently removes an unsupported parameter.

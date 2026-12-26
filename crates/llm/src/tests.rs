@@ -42,41 +42,36 @@ fn stream_accumulator(api: ApiFlavor) -> HttpStreamAccumulator {
 
 /// Feeds a text delta and one terminal Responses event through the stream
 /// accumulator, returning its outcome.
-async fn responses_terminal(
-    event_type: &str,
-    terminal: Value,
-) -> Result<Option<ChatResponse>, LlmError> {
-    let (events, _receiver) = mpsc::channel(4);
+fn responses_terminal(event_type: &str, terminal: Value) -> Result<Option<ChatResponse>, LlmError> {
+    let mut emitted = String::new();
     let mut stream = stream_accumulator(ApiFlavor::Responses);
     stream
         .ingest(
             json!({"type":"response.output_text.delta", "delta":"partial"}),
-            &events,
+            &mut emitted,
         )
-        .await
         .expect("text delta should ingest");
-    stream
-        .ingest(json!({ "type": event_type, "response": terminal }), &events)
-        .await
+    stream.ingest(
+        json!({ "type": event_type, "response": terminal }),
+        &mut emitted,
+    )
 }
 
 /// The parsed response for one `response.incomplete` terminal.
-async fn incomplete_terminal(terminal: Value) -> ChatResponse {
+fn incomplete_terminal(terminal: Value) -> ChatResponse {
     responses_terminal("response.incomplete", terminal)
-        .await
         .expect("incomplete should ingest")
         .expect("incomplete is a terminal response")
 }
 
 /// Feeds `events` through a fresh Chat Completions accumulator and returns
 /// the finished response.
-async fn chat_stream(events: &[Value]) -> Result<ChatResponse, LlmError> {
-    let (sender, _receiver) = mpsc::channel(events.len() + 1);
+fn chat_stream(events: &[Value]) -> Result<ChatResponse, LlmError> {
+    let mut emitted = String::new();
     let mut accumulator = ChatCompletionAccumulator::default();
     for event in events {
         accumulator
-            .ingest(event, &sender)
-            .await
+            .ingest(event, &mut emitted)
             .expect("stream event should ingest");
     }
     accumulator.finish()
@@ -84,20 +79,19 @@ async fn chat_stream(events: &[Value]) -> Result<ChatResponse, LlmError> {
 
 /// Drives one complete Anthropic SSE turn for `content` through a fresh
 /// HTTP stream accumulator and returns the finished response.
-async fn anthropic_stream_turn(
+fn anthropic_stream_turn(
     content: Value,
     stop_reason: &str,
     usage: Value,
     output_tokens: u64,
 ) -> Result<ChatResponse, LlmError> {
-    let (events, _receiver) = mpsc::channel(16);
+    let mut emitted = String::new();
     let mut accumulator = stream_accumulator(ApiFlavor::AnthropicMessages);
     accumulator
         .ingest(
             json!({ "type": "message_start", "message": { "usage": usage } }),
-            &events,
+            &mut emitted,
         )
-        .await
         .expect("message start should ingest");
     for (index, block) in content
         .as_array()
@@ -114,9 +108,8 @@ async fn anthropic_stream_turn(
         accumulator
             .ingest(
                 json!({ "type": "content_block_start", "index": index, "content_block": start }),
-                &events,
+                &mut emitted,
             )
-            .await
             .expect("block start should ingest");
         let delta = match block["type"].as_str() {
             Some("text") => Some(json!({
@@ -131,16 +124,14 @@ async fn anthropic_stream_turn(
         };
         if let Some(delta) = delta {
             accumulator
-                .ingest(delta, &events)
-                .await
+                .ingest(delta, &mut emitted)
                 .expect("block delta should ingest");
         }
         accumulator
             .ingest(
                 json!({ "type": "content_block_stop", "index": index }),
-                &events,
+                &mut emitted,
             )
-            .await
             .expect("block stop should ingest");
     }
     accumulator
@@ -150,13 +141,11 @@ async fn anthropic_stream_turn(
                 "delta": { "stop_reason": stop_reason },
                 "usage": { "output_tokens": output_tokens }
             }),
-            &events,
+            &mut emitted,
         )
-        .await
         .expect("message delta should ingest");
     accumulator
-        .ingest(json!({ "type": "message_stop" }), &events)
-        .await
+        .ingest(json!({ "type": "message_stop" }), &mut emitted)
         .expect("message stop should ingest");
     accumulator.finish()
 }
@@ -866,35 +855,31 @@ fn provider_boundary_validates_schemas_and_rejects_invalid_ones() {
     }
 }
 
-#[tokio::test]
-async fn chat_stream_accumulates_text_and_validates_usage() {
+#[test]
+fn chat_stream_accumulates_text_and_validates_usage() {
     // Text deltas accumulate and are published in order.
-    let (events, mut receiver) = mpsc::channel(4);
+    let mut emitted = String::new();
     let mut accumulator = ChatCompletionAccumulator::default();
     accumulator
         .ingest(
             &json!({"choices":[{"delta":{"content":"hel"},"finish_reason":null}]}),
-            &events,
+            &mut emitted,
         )
-        .await
         .unwrap();
+    assert_eq!(emitted, "hel");
     accumulator
         .ingest(
             &json!({
                 "choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":2,"completion_tokens":1}
             }),
-            &events,
+            &mut emitted,
         )
-        .await
         .unwrap();
     let response = accumulator.finish().unwrap();
     assert!(matches!(&response.content[0], ChatContent::Text(text) if text == "hello"));
     assert_eq!(response.usage.input, 2);
-    assert!(
-        matches!(receiver.try_recv(), Ok(ChatStreamEvent::TextDelta { text }) if text == "hel")
-    );
-    assert!(matches!(receiver.try_recv(), Ok(ChatStreamEvent::TextDelta { text }) if text == "lo"));
+    assert_eq!(emitted, "hello");
 
     // Refusal text with finish_reason="stop" must not become EndTurn: the
     // direct parser gives nonempty refusal precedence as Refusal.
@@ -920,7 +905,6 @@ async fn chat_stream_accumulates_text_and_validates_usage() {
             "usage": {"prompt_tokens": 10, "completion_tokens": 3}
         }),
     ])
-    .await
     .expect("refusal stream should finish");
     assert_eq!(streamed.stop, StopReason::Refusal);
     assert_eq!(streamed.stop, direct.stop);
@@ -948,7 +932,6 @@ async fn chat_stream_accumulates_text_and_validates_usage() {
             "choices": [{"delta": {"content": "hello"}, "finish_reason": "stop"}],
             "usage": usage
         })])
-        .await
         .expect_err("stream must reject malformed usage");
         assert!(error.to_string().contains("usage"), "{error}");
     }
@@ -969,15 +952,14 @@ async fn chat_stream_accumulates_text_and_validates_usage() {
         "choices": [{"delta": {"content": "hello"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0}
     })])
-    .await
     .expect("stream must accept explicit zeros");
     assert_eq!(streamed.stop, StopReason::EndTurn);
     assert_eq!(streamed.usage.input, 0);
     assert_eq!(streamed.usage.output, 0);
 }
 
-#[tokio::test]
-async fn anthropic_stream_requires_input_usage_with_direct_parity() {
+#[test]
+fn anthropic_stream_requires_input_usage_with_direct_parity() {
     // No message_start: input usage is missing and must fail like the
     // direct parser instead of journaling zero.
     let direct = parse_anthropic_response(json!({
@@ -989,7 +971,7 @@ async fn anthropic_stream_requires_input_usage_with_direct_parity() {
         direct.is_err(),
         "direct parser must reject missing input usage"
     );
-    let (events, _receiver) = mpsc::channel(4);
+    let mut emitted = String::new();
     let mut accumulator = AnthropicAccumulator::default();
     // Text plus stop so only the missing input usage can fail finish.
     accumulator
@@ -999,9 +981,8 @@ async fn anthropic_stream_requires_input_usage_with_direct_parity() {
                 "index": 0,
                 "delta": { "type": "text_delta", "text": "hello" }
             }),
-            &events,
+            &mut emitted,
         )
-        .await
         .unwrap();
     accumulator
         .ingest(
@@ -1010,9 +991,8 @@ async fn anthropic_stream_requires_input_usage_with_direct_parity() {
                 "delta": { "stop_reason": "end_turn" },
                 "usage": { "output_tokens": 2 }
             }),
-            &events,
+            &mut emitted,
         )
-        .await
         .unwrap();
     let error = accumulator
         .finish()
@@ -1020,8 +1000,8 @@ async fn anthropic_stream_requires_input_usage_with_direct_parity() {
     assert!(error.to_string().contains("input usage"), "{error}");
 }
 
-#[tokio::test]
-async fn anthropic_response_schema_tool_is_forced_and_text_on_both_paths() {
+#[test]
+fn anthropic_response_schema_tool_is_forced_and_text_on_both_paths() {
     let mut request = sample_request();
     request.response_schema = Some(json!({ "type": "object" }));
 
@@ -1054,7 +1034,6 @@ async fn anthropic_response_schema_tool_is_forced_and_text_on_both_paths() {
     assert_eq!(direct.stop, StopReason::EndTurn);
 
     let streamed = anthropic_stream_turn(content, "tool_use", json!({ "input_tokens": 8 }), 3)
-        .await
         .expect("stream should finish");
     assert_eq!(streamed.stop, StopReason::EndTurn);
     assert!(
@@ -1062,8 +1041,8 @@ async fn anthropic_response_schema_tool_is_forced_and_text_on_both_paths() {
     );
 }
 
-#[tokio::test]
-async fn responses_terminals_match_direct_parsing() {
+#[test]
+fn responses_terminals_match_direct_parsing() {
     let text_output = json!([{
         "type": "message",
         "content": [{ "type": "output_text", "text": "partial" }]
@@ -1115,7 +1094,7 @@ async fn responses_terminals_match_direct_parsing() {
             ),
             usage
         );
-        let streamed = incomplete_terminal(terminal).await;
+        let streamed = incomplete_terminal(terminal);
         assert_eq!(streamed.stop, direct.stop);
         assert_eq!(
             (
@@ -1152,24 +1131,22 @@ async fn responses_terminals_match_direct_parsing() {
             "usage": { "input_tokens": 1, "output_tokens": 1 }
         })
     };
-    let (events, _receiver) = mpsc::channel(4);
+    let mut emitted = String::new();
     // Unknown incomplete reasons stay rejected, even on the stream path.
     let mut accumulator = stream_accumulator(ApiFlavor::Responses);
     assert!(
         accumulator
             .ingest(
                 json!({ "type": "response.incomplete", "response": terminal("max_messages") }),
-                &events,
+                &mut emitted,
             )
-            .await
             .is_err(),
         "unknown incomplete reason must fail"
     );
     // A terminal event without its response payload stays rejected.
     let mut accumulator = stream_accumulator(ApiFlavor::Responses);
     let error = accumulator
-        .ingest(json!({ "type": "response.incomplete" }), &events)
-        .await
+        .ingest(json!({ "type": "response.incomplete" }), &mut emitted)
         .expect_err("missing response payload must fail");
     assert!(
         error.to_string().contains("did not include response"),
@@ -1182,9 +1159,8 @@ async fn responses_terminals_match_direct_parsing() {
         accumulator
             .ingest(
                 json!({ "type": "response.failed", "response": terminal("max_output_tokens") }),
-                &events
+                &mut emitted
             )
-            .await
             .expect("failed must not error at ingest")
             .is_none(),
         "failed must not complete"
@@ -1219,9 +1195,7 @@ async fn responses_terminals_match_direct_parsing() {
             "usage": { "input_tokens": 7, "output_tokens": 2 }
         });
         let direct = parse_responses_response(&terminal, false, WebSearchBilling::Unknown);
-        let streamed = responses_terminal("response.completed", terminal)
-            .await
-            .map(Option::unwrap);
+        let streamed = responses_terminal("response.completed", terminal).map(Option::unwrap);
         for result in [direct, streamed] {
             if !accepted {
                 assert!(result.is_err());
@@ -2634,8 +2608,8 @@ mod cache_usage;
 #[path = "tests/web_search.rs"]
 mod web_search;
 
-#[tokio::test]
-async fn anthropic_context_exhaustion_retains_partial_facts_and_rejects_unknown_stops() {
+#[test]
+fn anthropic_context_exhaustion_retains_partial_facts_and_rejects_unknown_stops() {
     // Both documented transports include cache usage in total input. Empty,
     // text, external tools and the structured-output shim are all incomplete.
     for content in [
@@ -2650,9 +2624,8 @@ async fn anthropic_context_exhaustion_retains_partial_facts_and_rejects_unknown_
             "content":content.clone(), "stop_reason":"model_context_window_exceeded", "usage":usage.clone()
         }))
         .unwrap();
-        let streamed = anthropic_stream_turn(content, "model_context_window_exceeded", usage, 3)
-            .await
-            .unwrap();
+        let streamed =
+            anthropic_stream_turn(content, "model_context_window_exceeded", usage, 3).unwrap();
         assert_eq!(direct.stop, StopReason::ModelContextWindowExceeded);
         assert_eq!(direct.stop, streamed.stop);
         assert_eq!(direct.content.len(), streamed.content.len());
@@ -2704,15 +2677,15 @@ async fn anthropic_context_exhaustion_retains_partial_facts_and_rejects_unknown_
         "refusal",
     ] {
         let mut accumulator = stream_accumulator(ApiFlavor::AnthropicMessages);
-        let (events, _receiver) = mpsc::channel(8);
+        let mut emitted = String::new();
         for event in [
             json!({"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"write_file","input":{}}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
         ] {
-            accumulator.ingest(event, &events).await.unwrap();
+            accumulator.ingest(event, &mut emitted).unwrap();
         }
-        let delta = accumulator.ingest(json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":3}}), &events).await;
+        let delta = accumulator.ingest(json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":3}}), &mut emitted);
         if reason == "future_unknown" {
             assert!(delta.is_err());
             assert!(
@@ -2725,8 +2698,7 @@ async fn anthropic_context_exhaustion_retains_partial_facts_and_rejects_unknown_
         } else {
             delta.unwrap();
             accumulator
-                .ingest(json!({"type":"message_stop"}), &events)
-                .await
+                .ingest(json!({"type":"message_stop"}), &mut emitted)
                 .unwrap();
             let result = accumulator.finish();
             if reason == "model_context_window_exceeded" {

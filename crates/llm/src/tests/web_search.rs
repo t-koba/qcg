@@ -286,12 +286,12 @@ fn a_malformed_hosted_call_is_an_error_not_a_panic() {
     assert!(error.message.contains("unknown action"), "{error}");
 }
 
-async fn stream_search_response(
+fn stream_search_response(
     terminal: Value,
     billing: WebSearchBilling,
     items: Vec<Value>,
 ) -> ChatResponse {
-    let (events, _receiver) = mpsc::channel(8);
+    let mut emitted = String::new();
     let mut accumulator = HttpStreamAccumulator::new(ApiFlavor::Responses, true, billing).unwrap();
     for item in items {
         assert!(
@@ -300,9 +300,8 @@ async fn stream_search_response(
                     json!({
                         "type": "response.output_item.done", "item": item
                     }),
-                    &events
+                    &mut emitted
                 )
-                .await
                 .unwrap()
                 .is_none()
         );
@@ -312,15 +311,14 @@ async fn stream_search_response(
             json!({
                 "type": "response.completed", "response": terminal
             }),
-            &events,
+            &mut emitted,
         )
-        .await
         .unwrap()
         .unwrap()
 }
 
-#[tokio::test]
-async fn hosted_search_billing_modes_preserve_events_and_citations() {
+#[test]
+fn hosted_search_billing_modes_preserve_events_and_citations() {
     use WebSearchBilling::*;
     let expected = parse_responses_response(&searched_response(), true, OpenaiSearchActions)
         .unwrap()
@@ -385,7 +383,7 @@ async fn hosted_search_billing_modes_preserve_events_and_citations() {
         assert_eq!(outcome.events, expected.events);
         assert_eq!(outcome.citations, expected.citations);
         // The full terminal output is authoritative, not added to streamed items.
-        let streamed = stream_search_response(terminal.clone(), billing, items.clone()).await;
+        let streamed = stream_search_response(terminal.clone(), billing, items.clone());
         assert_eq!(streamed.web_search, direct.web_search);
         // Usage remains authoritative even without terminal output. Actions/citations
         // survive independently of whether a billable count could be determined.
@@ -400,7 +398,7 @@ async fn hosted_search_billing_modes_preserve_events_and_citations() {
                 calls
             }
         );
-        let streamed = stream_search_response(terminal, billing, items).await;
+        let streamed = stream_search_response(terminal, billing, items);
         let outcome = streamed.web_search.unwrap();
         assert_eq!(outcome.calls, calls, "{billing:?}");
         assert_eq!(outcome.events, expected.events);
@@ -408,8 +406,8 @@ async fn hosted_search_billing_modes_preserve_events_and_citations() {
     }
 }
 
-#[tokio::test]
-async fn hosted_search_terminal_output_controls_stream_fallback() {
+#[test]
+fn hosted_search_terminal_output_controls_stream_fallback() {
     use WebSearchBilling::*;
     let fixture = searched_response();
     let items = fixture["output"].as_array().unwrap().clone();
@@ -417,7 +415,7 @@ async fn hosted_search_terminal_output_controls_stream_fallback() {
     terminal["output"] = json!([items.last().unwrap()]); // No search action.
     for billing in [OpenaiSearchActions, AzureNumRequests, Unknown] {
         let direct = parse_responses_response(&terminal, true, billing).unwrap();
-        let streamed = stream_search_response(terminal.clone(), billing, items.clone()).await;
+        let streamed = stream_search_response(terminal.clone(), billing, items.clone());
         assert_eq!(streamed.web_search, direct.web_search);
         assert!(streamed.web_search.unwrap().events.is_empty());
     }
@@ -429,7 +427,6 @@ async fn hosted_search_terminal_output_controls_stream_fallback() {
         for items in [vec![items.last().unwrap().clone()], vec![]] {
             let expected_citations = usize::from(!items.is_empty());
             let outcome = stream_search_response(terminal.clone(), billing, items)
-                .await
                 .web_search
                 .unwrap();
             assert_eq!(outcome.calls, None);
@@ -451,7 +448,6 @@ async fn hosted_search_terminal_output_controls_stream_fallback() {
             "action": { "type": "search", "query": "qcg" }
         })],
     )
-    .await
     .web_search
     .expect("the hosted search outcome should be reported");
     assert_eq!(outcome.calls, Some(1));
@@ -543,8 +539,8 @@ fn bundled_responses_profiles_declare_their_search_billing_units() {
     }
 }
 
-#[tokio::test]
-async fn openai_search_count_uses_normalized_actions() {
+#[test]
+fn openai_search_count_uses_normalized_actions() {
     let mut terminal = searched_response();
     terminal["output"][0]["action"] = json!("search");
     terminal["output"][0]["query"] = json!("qcg");
@@ -557,8 +553,7 @@ async fn openai_search_count_uses_normalized_actions() {
     let items = terminal["output"].as_array().unwrap().clone();
     terminal.as_object_mut().unwrap().remove("output");
     terminal["output_text"] = json!("answer");
-    let streamed =
-        stream_search_response(terminal, WebSearchBilling::OpenaiSearchActions, items).await;
+    let streamed = stream_search_response(terminal, WebSearchBilling::OpenaiSearchActions, items);
     assert_eq!(streamed.web_search.unwrap(), direct);
 }
 
@@ -640,8 +635,8 @@ async fn anthropic_web_search_requires_registry_capability_and_rejects_options()
     );
 }
 
-#[tokio::test]
-async fn anthropic_web_search_stream_retains_assistant_blocks_errors_and_citations() {
+#[test]
+fn anthropic_web_search_stream_retains_assistant_blocks_errors_and_citations() {
     use crate::anthropic::{parse_response, seal_response};
     let request = anthropic_request();
     let citation = json!({"type":"web_search_result_location", "url":"https://example.com/a", "title":"A", "cited_text":"quote", "encrypted_index":"opaque-index"});
@@ -678,16 +673,15 @@ async fn anthropic_web_search_stream_retains_assistant_blocks_errors_and_citatio
     }
     let mut accumulator =
         HttpStreamAccumulator::new(ApiFlavor::AnthropicMessages, true, billing).unwrap();
-    let (tx, mut rx) = mpsc::channel(4);
+    let mut emitted = String::new();
     let mut malformed =
         HttpStreamAccumulator::new(ApiFlavor::AnthropicMessages, true, billing).unwrap();
     assert!(
         malformed
             .ingest(
                 json!({"type":"content_block_start","content_block":{"type":"text","text":""}}),
-                &tx,
+                &mut emitted,
             )
-            .await
             .unwrap_err()
             .message
             .contains("omitted a valid index")
@@ -729,11 +723,9 @@ async fn anthropic_web_search_stream_retains_assistant_blocks_errors_and_citatio
     events.push(json!({"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":usage}));
     events.push(json!({"type":"message_stop"}));
     for event in events {
-        accumulator.ingest(event, &tx).await.unwrap();
+        accumulator.ingest(event, &mut emitted).unwrap();
     }
-    assert!(
-        matches!(rx.try_recv().unwrap(), ChatStreamEvent::TextDelta { text } if text == "answer")
-    );
+    assert_eq!(emitted, "answer");
     let streamed = seal_response(&request, accumulator.finish().unwrap()).unwrap();
     assert_eq!(json!(streamed), json!(direct));
     let outcome = direct.web_search.unwrap();

@@ -9,48 +9,39 @@ fn responses(usage: Value) -> Value {
 fn anthropic(usage: Value) -> Value {
     json!({"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":usage})
 }
-async fn stream_chat(usage: Value) -> Result<ChatResponse, LlmError> {
-    let (events, _receiver) = mpsc::channel(4);
+fn stream_chat(usage: Value) -> Result<ChatResponse, LlmError> {
+    let mut emitted = String::new();
     let mut stream = ChatCompletionAccumulator::default();
-    stream
-        .ingest(
-            &json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":usage}),
-            &events,
-        )
-        .await?;
+    stream.ingest(
+        &json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":usage}),
+        &mut emitted,
+    )?;
     stream.finish()
 }
-async fn stream_responses(usage: Value) -> Result<ChatResponse, LlmError> {
-    let (events, _receiver) = mpsc::channel(4);
+fn stream_responses(usage: Value) -> Result<ChatResponse, LlmError> {
+    let mut emitted = String::new();
     HttpStreamAccumulator::new(ApiFlavor::Responses, false, WebSearchBilling::Unknown)?
         .ingest(
             json!({"type":"response.completed","response":responses(usage)}),
-            &events,
-        )
-        .await?
+            &mut emitted,
+        )?
         .ok_or_else(|| LlmError::new("missing response"))
 }
-async fn stream_anthropic(usage: Value, delta: Value) -> Result<ChatResponse, LlmError> {
-    let (events, _receiver) = mpsc::channel(4);
+fn stream_anthropic(usage: Value, delta: Value) -> Result<ChatResponse, LlmError> {
+    let mut emitted = String::new();
     let mut stream = crate::stream::AnthropicAccumulator::default();
-    stream
-        .ingest(
-            &json!({"type":"message_start","message":{"usage":usage}}),
-            &events,
-        )
-        .await?;
-    stream
-        .ingest(
-            &json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}),
-            &events,
-        )
-        .await?;
-    stream
-        .ingest(
-            &json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":delta}),
-            &events,
-        )
-        .await?;
+    stream.ingest(
+        &json!({"type":"message_start","message":{"usage":usage}}),
+        &mut emitted,
+    )?;
+    stream.ingest(
+        &json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}),
+        &mut emitted,
+    )?;
+    stream.ingest(
+        &json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":delta}),
+        &mut emitted,
+    )?;
     stream.finish()
 }
 fn assert_usage(
@@ -70,8 +61,8 @@ fn assert_usage(
     assert_eq!(usage.output, 10);
 }
 
-#[tokio::test]
-async fn inclusive_and_split_cache_usage_stream_parity() {
+#[test]
+fn inclusive_and_split_cache_usage_stream_parity() {
     for (read, creation) in [
         (None, None),
         (Some(0), Some(0)),
@@ -102,7 +93,7 @@ async fn inclusive_and_split_cache_usage_stream_parity() {
             creation.is_none(),
         );
         assert_usage(
-            &stream_chat(usage).await.unwrap().usage,
+            &stream_chat(usage).unwrap().usage,
             100,
             read_count,
             creation_count,
@@ -124,7 +115,7 @@ async fn inclusive_and_split_cache_usage_stream_parity() {
             creation.is_none(),
         );
         assert_usage(
-            &stream_responses(usage).await.unwrap().usage,
+            &stream_responses(usage).unwrap().usage,
             100,
             read_count,
             creation_count,
@@ -153,7 +144,6 @@ async fn inclusive_and_split_cache_usage_stream_parity() {
         );
         assert_usage(
             &stream_anthropic(usage.clone(), json!({"output_tokens":10}))
-                .await
                 .unwrap()
                 .usage,
             total,
@@ -164,7 +154,7 @@ async fn inclusive_and_split_cache_usage_stream_parity() {
         );
         // Final cumulative counts replace, not add to, message-start counts.
         assert_usage(
-            &stream_anthropic(usage.clone(), usage).await.unwrap().usage,
+            &stream_anthropic(usage.clone(), usage).unwrap().usage,
             total,
             read.unwrap_or(0),
             creation.unwrap_or(0),
@@ -174,8 +164,8 @@ async fn inclusive_and_split_cache_usage_stream_parity() {
     }
 }
 
-#[tokio::test]
-async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
+#[test]
+fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
     for field in ["cached_tokens", "cache_write_tokens"] {
         for bad in [
             json!(null),
@@ -197,7 +187,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
                 parse_chat_completions_response(&chat(usage.clone())).is_err(),
                 "{usage}"
             );
-            assert!(stream_chat(usage).await.is_err());
+            assert!(stream_chat(usage).is_err());
             let mut details = json!({});
             details[field] = bad;
             let usage = json!({
@@ -214,7 +204,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
                 .is_err(),
                 "{usage}"
             );
-            assert!(stream_responses(usage).await.is_err());
+            assert!(stream_responses(usage).is_err());
         }
     }
     for (read, creation) in [(70, 31), (u64::MAX, 0), (0, u64::MAX)] {
@@ -224,7 +214,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
             "prompt_tokens_details":{"cached_tokens":read,"cache_write_tokens":creation}
         });
         assert!(parse_chat_completions_response(&chat(usage.clone())).is_err());
-        assert!(stream_chat(usage).await.is_err());
+        assert!(stream_chat(usage).is_err());
         let usage = json!({
             "input_tokens":100,
             "output_tokens":10,
@@ -234,7 +224,7 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
             parse_responses_response(&responses(usage.clone()), false, WebSearchBilling::Unknown)
                 .is_err()
         );
-        assert!(stream_responses(usage).await.is_err());
+        assert!(stream_responses(usage).is_err());
     }
     for field in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
         for bad in [
@@ -251,18 +241,10 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
                 parse_anthropic_response(anthropic(usage.clone())).is_err(),
                 "{usage}"
             );
-            assert!(
-                stream_anthropic(usage, json!({"output_tokens":10}))
-                    .await
-                    .is_err()
-            );
+            assert!(stream_anthropic(usage, json!({"output_tokens":10})).is_err());
             let mut delta = json!({"output_tokens":10});
             delta[field] = bad;
-            assert!(
-                stream_anthropic(json!({"input_tokens":100}), delta)
-                    .await
-                    .is_err()
-            );
+            assert!(stream_anthropic(json!({"input_tokens":100}), delta).is_err());
         }
     }
     // Details of the wrong shape fail like malformed counts; a message-start
@@ -275,31 +257,23 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
             usage["completion_tokens_details"] = Value::Null;
             let parsed = parse_chat_completions_response(&chat(usage.clone())).unwrap();
             assert_usage(&parsed.usage, 100, 0, 0, true, true);
-            assert_usage(
-                &stream_chat(usage).await.unwrap().usage,
-                100,
-                0,
-                0,
-                true,
-                true,
-            );
+            assert_usage(&stream_chat(usage).unwrap().usage, 100, 0, 0, true, true);
         } else {
             assert!(parse_chat_completions_response(&chat(usage.clone())).is_err());
-            assert!(stream_chat(usage).await.is_err());
+            assert!(stream_chat(usage).is_err());
         }
         let usage = json!({"input_tokens":100,"output_tokens":10,"input_tokens_details":details});
         assert!(
             parse_responses_response(&responses(usage.clone()), false, WebSearchBilling::Unknown)
                 .is_err()
         );
-        assert!(stream_responses(usage).await.is_err());
+        assert!(stream_responses(usage).is_err());
     }
     assert!(
         stream_anthropic(
             json!({"input_tokens":100,"output_tokens":-1}),
             json!({"output_tokens":10})
         )
-        .await
         .is_err()
     );
 
@@ -329,7 +303,6 @@ async fn malformed_or_inconsistent_cache_counts_fail_closed_in_all_parsers() {
     );
     assert_usage(
         &stream_anthropic(max, json!({"output_tokens":10}))
-            .await
             .unwrap()
             .usage,
         u64::MAX,
@@ -372,8 +345,8 @@ fn cache_rates_validate_and_preserve_explicit_zero_in_model_config() {
     assert_eq!(pricing.cache_creation_input_cost_per_million_usd, Some(4.0));
 }
 
-#[tokio::test]
-async fn partial_and_mixed_omission_stays_distinguishable_from_explicit_zero() {
+#[test]
+fn partial_and_mixed_omission_stays_distinguishable_from_explicit_zero() {
     // One split reported, the other absent: only the absent split is omitted.
     let usage = json!({
         "prompt_tokens": 100,
@@ -384,7 +357,7 @@ async fn partial_and_mixed_omission_stays_distinguishable_from_explicit_zero() {
         .unwrap()
         .usage;
     assert_usage(&parsed, 100, 30, 0, false, true);
-    let streamed = stream_chat(usage).await.unwrap().usage;
+    let streamed = stream_chat(usage).unwrap().usage;
     assert_usage(&streamed, 100, 30, 0, false, true);
 
     let usage = json!({
@@ -431,14 +404,13 @@ async fn partial_and_mixed_omission_stays_distinguishable_from_explicit_zero() {
     assert!(sum.cache_creation_input_omitted);
 }
 
-#[tokio::test]
-async fn anthropic_delta_omission_follows_the_delta_not_the_carried_value() {
+#[test]
+fn anthropic_delta_omission_follows_the_delta_not_the_carried_value() {
     // The start omits creation; the delta reports it: the result is reported.
     let finished = stream_anthropic(
         json!({"input_tokens": 100, "cache_read_input_tokens": 20}),
         json!({"output_tokens": 10, "cache_creation_input_tokens": 5}),
     )
-    .await
     .unwrap()
     .usage;
     assert_usage(&finished, 125, 20, 5, false, false);
@@ -449,14 +421,12 @@ async fn anthropic_delta_omission_follows_the_delta_not_the_carried_value() {
         json!({"input_tokens": 100, "cache_creation_input_tokens": 5}),
         json!({"output_tokens": 10}),
     )
-    .await
     .unwrap()
     .usage;
     assert_usage(&finished, 105, 0, 5, true, false);
 
     // The start omits creation; the delta omits it too: still omitted.
     let finished = stream_anthropic(json!({"input_tokens": 100}), json!({"output_tokens": 10}))
-        .await
         .unwrap()
         .usage;
     assert_usage(&finished, 100, 0, 0, true, true);

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
+#[cfg(test)]
 use tokio::sync::mpsc;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{Duration, sleep};
@@ -809,12 +810,9 @@ impl HttpProvider {
         // hide a split secret while the published text stream reveals it,
         // so detection runs on the emitted text itself, per channel.
         let mut credential_gate = crate::text_gate::SensitiveTextGate::new(credential.as_deref());
-        // Decouples ingest from publication without changing ingest.
-        // Ingest emits with non-blocking sends and fails closed on fan-out
-        // overflow, so this capacity is a memory bound, never a liveness
-        // assumption: the loop drains the gate after every ingest, and no
-        // single ingest can block waiting for that drain.
-        let (gate_tx, mut gate_rx) = mpsc::channel::<ChatStreamEvent>(64);
+        let mut emitted = String::new();
+        let credential_error =
+            |()| LlmError::new(self.message("stream contained its configured credential"));
         // Keep validated usage available when the accumulator cannot build a
         // completion; an invalid usage update clears the snapshot.
         let mut usage = None;
@@ -866,13 +864,18 @@ impl HttpProvider {
                 }) {
                     return Err(LlmError::new(self.message("stream reported an error")));
                 }
-                let ingested = accumulator.ingest(value, &gate_tx).await;
+                emitted.clear();
+                let ingested = accumulator.ingest(value, &mut emitted);
                 if self.spec.api != ApiFlavor::Responses {
                     usage = accumulator.reported_usage();
                 }
                 let completed = ingested?;
-                self.forward_gated_text(&mut gate_rx, &mut credential_gate, events)
-                    .await?;
+                if !emitted.is_empty() {
+                    let text = credential_gate.push(&emitted).map_err(credential_error)?;
+                    if !text.is_empty() {
+                        events.send(ChatStreamEvent::TextDelta { text }).await?;
+                    }
+                }
                 if let Some(response) = completed {
                     break response;
                 }
@@ -890,11 +893,12 @@ impl HttpProvider {
                         0,
                     )
             }) {
-                return Err(LlmError::new(
-                    self.message("stream contained its configured credential"),
-                ));
+                return Err(credential_error(()));
             }
-            self.flush_gate_tail(&mut credential_gate, events).await?;
+            let text = credential_gate.finish().map_err(credential_error)?;
+            if !text.is_empty() {
+                events.send(ChatStreamEvent::TextDelta { text }).await?;
+            }
             events.send(ChatStreamEvent::Completed { response }).await
         }
         .await
@@ -902,54 +906,6 @@ impl HttpProvider {
             error.failed_usage = usage.map(Box::new);
             error
         })
-    }
-
-    /// Forwards ingest-emitted deltas through the credential gate, releasing
-    /// only cleared prefixes downstream. Non-text events pass through
-    /// untouched.
-    async fn forward_gated_text(
-        &self,
-        gate_rx: &mut mpsc::Receiver<ChatStreamEvent>,
-        gate: &mut crate::text_gate::SensitiveTextGate,
-        events: &mut crate::ChatStream,
-    ) -> Result<(), LlmError> {
-        while let Ok(event) = gate_rx.try_recv() {
-            let event = match event {
-                ChatStreamEvent::TextDelta { text } => {
-                    let cleared = gate.push(&text).map_err(|()| {
-                        LlmError::new(self.message("stream contained its configured credential"))
-                    })?;
-                    if cleared.is_empty() {
-                        continue;
-                    }
-                    ChatStreamEvent::TextDelta { text: cleared }
-                }
-                other => other,
-            };
-            events.send(event).await?;
-        }
-        Ok(())
-    }
-
-    /// Releases the gate's withheld suffix after the stream ends. A hit here
-    /// aborts before Completed, so no published prefix ever completes the
-    /// credential.
-    async fn flush_gate_tail(
-        &self,
-        gate: &mut crate::text_gate::SensitiveTextGate,
-        events: &mut crate::ChatStream,
-    ) -> Result<(), LlmError> {
-        // `finish` consumes; rebuild an empty gate in its place.
-        let gate = std::mem::replace(gate, crate::text_gate::SensitiveTextGate::new(None));
-        let tail = gate.finish().map_err(|()| {
-            LlmError::new(self.message("stream contained its configured credential"))
-        })?;
-        if !tail.is_empty() {
-            events
-                .send(ChatStreamEvent::TextDelta { text: tail })
-                .await?;
-        }
-        Ok(())
     }
 }
 

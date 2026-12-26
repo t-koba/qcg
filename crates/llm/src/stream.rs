@@ -1,32 +1,12 @@
 use model::{ProviderSearchAction, ProviderSearchEvent, UrlCitation};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use tokio::sync::mpsc;
 
 use crate::parse::{
     is_web_search_call, parse_message_citations, parse_responses_response, parse_web_search_event,
 };
 use crate::provider::{ApiFlavor, WebSearchBilling};
-use crate::types::{ChatContent, ChatResponse, ChatStreamEvent, LlmError, StopReason, TokenUsage};
-
-/// Emits one ingest delta without ever blocking. The gate path drains only
-/// between ingest calls, so a blocking send would deadlock the stream loop
-/// on a fan-out chunk (many tool-call deltas in one SSE value) instead of
-/// failing. A full channel fails closed with a loud error; a closed
-/// receiver keeps its existing error.
-fn send_text_delta(events: &mpsc::Sender<ChatStreamEvent>, text: &str) -> Result<(), LlmError> {
-    use tokio::sync::mpsc::error::TrySendError;
-    events
-        .try_send(ChatStreamEvent::TextDelta {
-            text: text.to_string(),
-        })
-        .map_err(|error| match error {
-            TrySendError::Closed(_) => LlmError::new("LLM stream receiver closed"),
-            TrySendError::Full(_) => {
-                LlmError::new("LLM provider stream fan-out exceeded the ingest channel capacity")
-            }
-        })
-}
+use crate::types::{ChatContent, ChatResponse, LlmError, StopReason, TokenUsage};
 
 pub(crate) enum HttpStreamAccumulator {
     Chat(ChatCompletionAccumulator),
@@ -58,19 +38,21 @@ impl HttpStreamAccumulator {
         })
     }
 
-    pub(crate) async fn ingest(
+    /// Append only visible text, in wire order. Publish nothing from a
+    /// frame until the entire frame has validated.
+    pub(crate) fn ingest(
         &mut self,
         value: Value,
-        events: &mpsc::Sender<ChatStreamEvent>,
+        emitted: &mut String,
     ) -> Result<Option<ChatResponse>, LlmError> {
         match self {
             Self::Chat(accumulator) => {
-                accumulator.ingest(&value, events).await?;
+                accumulator.ingest(&value, emitted)?;
                 Ok(None)
             }
-            Self::Responses(accumulator) => accumulator.ingest(value, events).await,
+            Self::Responses(accumulator) => accumulator.ingest(value, emitted),
             Self::Anthropic(accumulator) => {
-                accumulator.ingest(&value, events).await?;
+                accumulator.ingest(&value, emitted)?;
                 Ok(None)
             }
         }
@@ -154,11 +136,7 @@ pub(crate) struct ChatCompletionAccumulator {
 }
 
 impl ChatCompletionAccumulator {
-    pub(crate) async fn ingest(
-        &mut self,
-        value: &Value,
-        events: &mpsc::Sender<ChatStreamEvent>,
-    ) -> Result<(), LlmError> {
+    pub(crate) fn ingest(&mut self, value: &Value, emitted: &mut String) -> Result<(), LlmError> {
         if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
             match crate::usage::openai_usage(usage, true) {
                 Ok(usage) => self.usage = Some(usage),
@@ -182,7 +160,7 @@ impl ChatCompletionAccumulator {
             {
                 self.text.push_str(text);
                 self.refused |= is_refusal;
-                send_text_delta(events, text)?;
+                emitted.push_str(text);
             }
         }
         for call in delta
@@ -275,17 +253,17 @@ pub(crate) struct ResponsesAccumulator {
 }
 
 impl ResponsesAccumulator {
-    async fn ingest(
+    fn ingest(
         &mut self,
         value: Value,
-        events: &mpsc::Sender<ChatStreamEvent>,
+        emitted: &mut String,
     ) -> Result<Option<ChatResponse>, LlmError> {
         match value.get("type").and_then(Value::as_str) {
             Some("response.output_text.delta") | Some("response.refusal.delta") => {
                 if let Some(text) = value.get("delta").and_then(Value::as_str)
                     && !text.is_empty()
                 {
-                    send_text_delta(events, text)?;
+                    emitted.push_str(text);
                 }
                 Ok(None)
             }
@@ -390,11 +368,7 @@ fn append_string(field: &mut Value, suffix: &str) -> Result<(), LlmError> {
 }
 
 impl AnthropicAccumulator {
-    pub(crate) async fn ingest(
-        &mut self,
-        value: &Value,
-        events: &mpsc::Sender<ChatStreamEvent>,
-    ) -> Result<(), LlmError> {
+    pub(crate) fn ingest(&mut self, value: &Value, emitted: &mut String) -> Result<(), LlmError> {
         let invalid = |message| LlmError::invalid_response(message);
         match value["type"].as_str() {
             Some("message_start") => {
@@ -432,7 +406,7 @@ impl AnthropicAccumulator {
                     ));
                 }
                 if let Some(text) = block["text"].as_str().filter(|text| !text.is_empty()) {
-                    send_text_delta(events, text)?;
+                    emitted.push_str(text);
                 }
             }
             Some("content_block_delta") => {
@@ -459,7 +433,7 @@ impl AnthropicAccumulator {
                     Some("text_delta" | "refusal_delta") => {
                         if let Some(text) = delta["text"].as_str() {
                             append_string(&mut block.value["text"], text)?;
-                            send_text_delta(events, text)?;
+                            emitted.push_str(text);
                         }
                     }
                     Some("input_json_delta") => {

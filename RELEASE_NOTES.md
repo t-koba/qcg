@@ -20,27 +20,24 @@ provider cannot honor declared transport or request controls. Chat Completions
 now accepts null usage breakdowns from servers such as vLLM without treating
 unreported cache usage as zero.
 
-Cost reports include failed attempts and flag missing token prices even when
-other parts of the same call have a positive charge. A free call no longer
-masks a later estimate for the same model.
-Known usage from failed chat retries is charged once at each attempt's
-pricing tier, included in run budgets and cost reports, and preserved on replay.
-This includes valid usage on rejected non-streaming replies and failed
-Responses stream terminals. A retry is refused if it would exceed the budget.
-Once known usage reaches `max_tokens_total`, qcg stops further model turns,
-chat retries, fallbacks and paused-turn continuations. Valid replies at
-equality remain accepted; explicit flow retries start fresh step allowances.
-`llm_call` reports cumulative step usage (`tokens_total`) including known
-failed attempts alongside the configured limit (`max_tokens_total`).
-Each fallback must fit the budget at its own rates, even when the previous
-route reported no usage. `fallback_taken` means the next route was selected,
-not that a request was sent. Canceling before a chat request starts now
-prevents dispatch without recording a possible hosted search charge.
-Streaming replies go straight to the gateway, so cancellation no longer
-loses a completed reply's usage while the router forwards it.
-When a parallel step aborts another chat, known charges still count, but
-its unused reservation no longer blocks a retry.
-Step annotations can no longer overwrite provider or usage fields.
+Run budgets, replay and cost reports count known chat usage once at each
+attempt's pricing tier, including rejected replies and failed Responses
+streams. Reports flag missing token prices even alongside a positive subtotal
+or a free call to the same model. Each retry and fallback must fit the budget
+at its own rates. `fallback_taken` records selection, not dispatch.
+
+At `max_tokens_total`, qcg accepts a valid reply but stops further turns,
+retries, fallbacks and paused-turn continuations. Explicit flow retries
+start fresh allowances. `llm_call` reports cumulative step usage including
+failed attempts alongside the limit. Step annotations cannot overwrite
+provider or usage fields.
+
+Streaming now checks each frame's text for provider credentials before
+sending it directly to the gateway. Cancellation no longer loses a completed
+reply's usage in transit. Canceling before dispatch incurs no hosted search
+liability. An aborted parallel chat releases its unused reservation without
+erasing known charges.
+
 `qcg docs run-events` now lists optional fields and distinguishes the two
 `context_compacted` payloads. Frontend API checks use the live Rust schema
 without building the full CLI or writing a second OpenAPI file. Browser CI
