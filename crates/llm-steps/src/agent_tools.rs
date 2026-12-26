@@ -2,12 +2,12 @@ use contract::{Contract, NodeDef, ToolDecl};
 use contract::{FieldType, InputField};
 use engine::StepError;
 use llm::LlmRuntime;
-use policy::{MAX_JSON_SCHEMA_BYTES, validate_bounded_json_schema};
+use policy::validate_bounded_json_schema;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 use crate::agent::agent_command_allowed;
-use crate::prompting::read_path_bounded;
+use crate::prompting::load_package_schema;
 use crate::request_policy::{effective_request_policy, llm_params};
 use crate::routes::validate_route_sequence;
 use crate::search::validate_web_search_tool;
@@ -509,51 +509,12 @@ pub(crate) fn load_agent_output_schema(
     agent_name: &str,
     path: &str,
 ) -> Result<Value, StepError> {
-    let schema_path = contract.resolve_package_path(path).map_err(|_| {
-        StepError::failed(
-            node_id,
-            format!("agent tool `{agent_name}` output_schema path is invalid or unavailable"),
-        )
-    })?;
-    let metadata = std::fs::metadata(&schema_path).map_err(|_| {
-        StepError::failed(
-            node_id,
-            format!("agent tool `{agent_name}` output_schema could not be read"),
-        )
-    })?;
-    if metadata.len() > MAX_JSON_SCHEMA_BYTES as u64 {
-        return Err(StepError::failed(
-            node_id,
-            format!(
-                "agent tool `{agent_name}` output_schema exceeded {MAX_JSON_SCHEMA_BYTES} bytes"
-            ),
-        ));
-    }
-    let source = read_path_bounded(&schema_path, MAX_JSON_SCHEMA_BYTES).map_err(|_| {
-        StepError::failed(
-            node_id,
-            format!("agent tool `{agent_name}` output_schema could not be read"),
-        )
-    })?;
-    let source = String::from_utf8(source).map_err(|_| {
-        StepError::failed(
-            node_id,
-            format!("agent tool `{agent_name}` output_schema is not valid UTF-8"),
-        )
-    })?;
-    let schema: Value = serde_json::from_str(&source).map_err(|_| {
-        StepError::failed(
-            node_id,
-            format!("agent tool `{agent_name}` output_schema is not JSON"),
-        )
-    })?;
-    validate_bounded_json_schema(&schema).map_err(|_| {
-        StepError::failed(
-            node_id,
-            format!("agent tool `{agent_name}` output_schema is invalid or unsafe"),
-        )
-    })?;
-    Ok(schema)
+    load_package_schema(
+        contract,
+        node_id,
+        path,
+        &format!("agent tool `{agent_name}` output_schema"),
+    )
 }
 
 pub(crate) fn validate_agent_tool_args(

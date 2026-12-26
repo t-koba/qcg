@@ -827,7 +827,8 @@ boundaries check tokens before conversion to `Value`: HTTP `StartRun.inputs`
 and `StartRun.answers`, `ForkStatePatch.inputs` and `step_outputs`,
 `ForkRun.answers`, and `AnswerPayload.values`; CLI JSON input files and eval
 suites, `--input key=value` and `--answer key=value` scalars; and
-LLM-generated JSON outputs, HTTP step responses with `output = "json"`,
+LLM-generated JSON outputs, LLM response and specialist output schema files,
+HTTP step responses with `output = "json"`,
 structured command stdout (including bundled tools), command JSON input
 files, `check.schema` workspace source documents and package schema files, and
 JSON files read by `json_pretty`, `json_compact`, `json_merge` (both inputs),

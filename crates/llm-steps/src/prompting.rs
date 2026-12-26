@@ -352,16 +352,6 @@ pub(crate) fn read_bytes_bounded(
     Ok(bytes)
 }
 
-/// Reads a trusted package-owned path (prompt package or bundled schema)
-/// with a byte bound. Workspace reads go through the gateway's
-/// handle-relative open instead (E13a).
-pub(crate) fn read_path_bounded(
-    path: &camino::Utf8Path,
-    limit: usize,
-) -> Result<Vec<u8>, std::io::Error> {
-    read_bytes_bounded(std::fs::File::open(path)?, limit)
-}
-
 pub(crate) fn resolve_workspace_read(
     ctx: &StepContext<'_>,
     node: &NodeDef,
@@ -411,7 +401,7 @@ pub(crate) fn load_prompt_source(
 ) -> Result<String, StepError> {
     let prompt_path = resolve_prompt_path(contract, node, path)?;
     let limit = prompt_source_byte_limit(contract);
-    let bytes = read_path_bounded(&prompt_path, limit).map_err(|_| {
+    let bytes = files::read_nofollow_bounded(&prompt_path, Some(limit)).map_err(|_| {
         StepError::failed(
             &node.id,
             "LLM prompt source could not be read within its byte limit",
@@ -465,32 +455,32 @@ pub(crate) fn load_response_schema(
     node: &NodeDef,
     path: &str,
 ) -> Result<Value, StepError> {
-    let schema_path = contract.resolve_package_path(path).map_err(|_| {
-        StepError::failed(
-            &node.id,
-            "LLM response schema path is invalid or unavailable",
-        )
+    load_package_schema(contract, &node.id, path, "LLM response schema")
+}
+
+pub(crate) fn load_package_schema(
+    contract: &Contract,
+    node_id: &str,
+    path: &str,
+    label: &str,
+) -> Result<Value, StepError> {
+    // Neither path errors nor parser diagnostics may expose package contents.
+    let fail = |reason: &str| StepError::failed(node_id, format!("{label} {reason}"));
+    let schema_path = contract
+        .resolve_package_path(path)
+        .map_err(|_| fail("path is invalid or unavailable"))?;
+    let file = files::open_read_nofollow(&schema_path)
+        .map_err(|_| fail("could not be opened as a regular file"))?;
+    let source = read_bytes_bounded(file, MAX_JSON_SCHEMA_BYTES).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            fail(&format!("exceeds {MAX_JSON_SCHEMA_BYTES} bytes"))
+        } else {
+            fail("could not be read")
+        }
     })?;
-    let metadata = std::fs::metadata(&schema_path)
-        .map_err(|_| StepError::failed(&node.id, "LLM response schema could not be inspected"))?;
-    if !metadata.is_file() {
-        return Err(StepError::failed(
-            &node.id,
-            "LLM response schema is not a file",
-        ));
-    }
-    if metadata.len() > MAX_JSON_SCHEMA_BYTES as u64 {
-        return Err(StepError::failed(
-            &node.id,
-            format!("LLM response schema exceeds {MAX_JSON_SCHEMA_BYTES} bytes"),
-        ));
-    }
-    let source = read_path_bounded(&schema_path, MAX_JSON_SCHEMA_BYTES)
-        .map_err(|_| StepError::failed(&node.id, "LLM response schema could not be read"))?;
-    let schema: Value = serde_json::from_slice(&source)
-        .map_err(|_| StepError::failed(&node.id, "LLM response schema is not valid JSON"))?;
-    validate_bounded_json_schema(&schema)
-        .map_err(|_| StepError::failed(&node.id, "LLM response schema is invalid or unsafe"))?;
+    let schema = contract::parse_json_guarded(&source)
+        .map_err(|_| fail("is not valid JSON within the supported numeric range"))?;
+    validate_bounded_json_schema(&schema).map_err(|_| fail("is invalid or unsafe"))?;
     Ok(schema)
 }
 

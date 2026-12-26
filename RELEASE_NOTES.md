@@ -12,8 +12,9 @@ tool grants and budgets continue to govern validation and execution.
 `check.schema` compiles the schema once per read, shows all 64 findings
 when they fit the byte budget and marks incomplete reports. Locations
 distinguish array indices from numeric keys and quote names such as `a.b`.
-Tool argument checks no longer format private
-argument values into discarded diagnostics.
+LLM response and specialist output schemas now reject out-of-range JSON
+integers instead of rounding them. Tool argument checks no longer format
+private argument values into discarded diagnostics.
 
 ## Providers and accounting
 

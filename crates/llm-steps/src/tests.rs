@@ -845,6 +845,23 @@ fn validation_errors_do_not_echo_untrusted_inputs_or_configured_paths() {
         &[("schema detail", "SENTINEL_INVALID_PATTERN")],
     );
 
+    // A rounded const would silently change the specialist's contract.
+    std::fs::write(
+        root.join("bad-schema.json"),
+        r#"{"const":18446744073709551617}"#,
+    )
+    .unwrap();
+    assert_error_hides(
+        crate::agent_tools::load_agent_output_schema(
+            &contract,
+            "agent",
+            "assistant",
+            "bad-schema.json",
+        ),
+        Some("numeric range"),
+        &[("schema number", "18446744073709551617")],
+    );
+
     // Media input paths.
     let media_path = "SENTINEL_MEDIA_INPUT_PATH";
     let media = crate::request_policy::MediaInput {
