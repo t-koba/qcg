@@ -1,7 +1,6 @@
 use api::{SkillReadExposure, SkillReadSelector};
 use contract::{
     ContextOverflowPolicy, ContextRef, Contract, NodeDef, ResourceContextRef, ResourceKind,
-    validate_json_number_tokens,
 };
 use engine::{
     ResourceSelector, ResultExt, StepContext, StepError,
@@ -484,7 +483,7 @@ pub(crate) fn load_package_schema(
             fail("could not be read")
         }
     })?;
-    let document = contract::parse_json_guarded(&source)
+    let document = model::parse_json_guarded(&source)
         .map_err(|_| fail("is not valid JSON within the supported numeric range"))?;
     let validator =
         policy::compile_bounded_validator(&document).map_err(|_| fail("is invalid or unsafe"))?;
@@ -987,7 +986,7 @@ fn parse_raw_json_value(text: &str) -> Result<Option<Value>, String> {
     let Ok(raw) = serde_json::from_str::<&RawValue>(text) else {
         return Ok(None);
     };
-    validate_json_number_tokens(raw.get())?;
+    model::validate_json_number_tokens(raw.get())?;
     serde_json::from_str(raw.get())
         .map(Some)
         .map_err(|error| format!("invalid JSON: {error}"))

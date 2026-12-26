@@ -781,13 +781,24 @@ impl HttpProvider {
                 self.message("returned an empty response body"),
             ));
         }
-        self.screened_json(&body, credential.as_deref(), "response")?
-            .map(|value| (value, credential))
+        let value = self
+            .screened_json(&body, credential.as_deref(), "response")?
             .map_err(|error| {
                 LlmError::invalid_response(
                     self.message(format_args!("returned invalid JSON: {error}")),
                 )
-            })
+            })?;
+        // Messages embeds tool inputs in the envelope rather than JSON strings.
+        // Inspect original tokens before trusting the decoded input; independent
+        // usage counters are still available for rejected responses.
+        if self.spec.api == ApiFlavor::AnthropicMessages
+            && let Err(message) = model::validate_json_number_tokens(&body)
+        {
+            let mut error = LlmError::invalid_response(self.message(message));
+            error.failed_usage = crate::anthropic::response_usage(&value["usage"]).ok();
+            return Err(error);
+        }
+        Ok((value, credential))
     }
 
     async fn send_stream(
@@ -867,6 +878,12 @@ impl HttpProvider {
                         )
                     })?;
                 let kind = value.get("type").and_then(Value::as_str);
+                if self.spec.api == ApiFlavor::AnthropicMessages
+                    && kind == Some("content_block_start")
+                {
+                    model::validate_json_number_tokens(&data)
+                        .map_err(LlmError::invalid_response)?;
+                }
                 // A Responses terminal frame can report billed tokens even if
                 // the provider failed or its output cannot be accepted.
                 if self.spec.api == ApiFlavor::Responses
@@ -1379,7 +1396,9 @@ mod loopback_stream_tests {
 
     #[tokio::test]
     async fn direct_anthropic_search_failure_marks_dispatch_as_unresolved() {
-        let (base_url, server) = spawn_json_response("{}");
+        let (base_url, server) = spawn_json_response(
+            r#"{"content":[{"type":"tool_use","id":"call1","name":"lookup","input":{"id":18446744073709551617}}],"stop_reason":"tool_use","usage":{"input_tokens":9,"output_tokens":3}}"#,
+        );
         let provider = loopback_anthropic_provider(base_url);
         let mut request = sample_stream_request();
         request.model = "canary-model".into();
@@ -1391,6 +1410,8 @@ mod loopback_stream_tests {
             .expect_err("invalid provider response must fail");
         server.join().expect("test server must finish");
         assert!(error.unresolved_hosted_search);
+        assert!(error.message.contains("numbers must be integers"));
+        assert_eq!(error.failed_usage.unwrap().output, 3);
     }
 
     #[tokio::test]

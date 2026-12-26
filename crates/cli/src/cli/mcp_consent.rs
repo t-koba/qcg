@@ -94,7 +94,7 @@ fn read_answer(question: FormSpec, form_limit: usize) -> anyhow::Result<AnswerPa
             line.len() <= form_limit,
             "MCP URL form input exceeds the journal event limit"
         );
-        contract::validate_json_number_tokens(&line).map_err(anyhow::Error::msg)?;
+        model::validate_json_number_tokens(&line).map_err(anyhow::Error::msg)?;
         for (id, value) in serde_json::from_str::<BTreeMap<String, Value>>(&line)? {
             anyhow::ensure!(
                 !values.contains_key(&id),

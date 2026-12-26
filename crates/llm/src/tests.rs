@@ -282,7 +282,7 @@ fn http_provider(id: &str, base_url: &str) -> HttpProvider {
 
 #[test]
 fn provider_responses_parse_tool_calls_and_usage() {
-    let chat = parse_chat_completions_response(&json!({
+    let mut chat_body = json!({
         "choices": [{
             "message": {
                 "content": null,
@@ -298,8 +298,11 @@ fn provider_responses_parse_tool_calls_and_usage() {
             "finish_reason": "tool_calls"
         }],
         "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
-    }))
-    .expect("chat response should parse");
+    });
+    let chat = parse_chat_completions_response(&chat_body).expect("chat response should parse");
+    chat_body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
+        json!(r#"{"id":18446744073709551617}"#);
+    assert!(parse_chat_completions_response(&chat_body).is_err());
     let responses = parse_responses_response(
         &json!({
             "status": "completed",

@@ -90,24 +90,17 @@ struct PartialToolCall {
 }
 
 impl PartialToolCall {
-    fn finish(self, api: &str, allow_partial: bool) -> Result<(String, String, Value), LlmError> {
+    fn finish(self) -> Result<ChatContent, LlmError> {
         if self.id.is_empty() || self.name.is_empty() {
-            return Err(LlmError::invalid_response(format!(
-                "{api} stream returned an incomplete tool call"
-            )));
+            return Err(LlmError::invalid_response(
+                "OpenAI-compatible stream returned an incomplete tool call",
+            ));
         }
-        let args = serde_json::from_str(&self.arguments)
-            .or_else(|error| {
-                if allow_partial {
-                    Ok(Value::String(self.arguments)) // Retain partial arguments, never executable.
-                } else {
-                    Err(error)
-                }
-            })
-            .map_err(|_| {
-                LlmError::invalid_response(format!("{api} stream returned invalid tool arguments"))
-            })?;
-        Ok((self.id, self.name, args))
+        Ok(ChatContent::ToolCall {
+            id: self.id,
+            name: self.name,
+            args: crate::parse::tool_arguments(&self.arguments)?,
+        })
     }
 }
 
@@ -195,8 +188,7 @@ impl ChatCompletionAccumulator {
             content.push(ChatContent::Text(self.text));
         }
         for (_, call) in self.tool_calls {
-            let (id, name, args) = call.finish("OpenAI-compatible", false)?;
-            content.push(ChatContent::ToolCall { id, name, args });
+            content.push(call.finish()?);
         }
         if content.is_empty() {
             return Err(LlmError::invalid_response(
@@ -533,15 +525,14 @@ impl AnthropicAccumulator {
         let mut blocks = Vec::with_capacity(self.blocks.len());
         for mut block in self.blocks.into_values() {
             if !block.partial_json.is_empty() {
-                block.value["input"] = serde_json::from_str(&block.partial_json)
-                    .or_else(|error| {
+                block.value["input"] =
+                    crate::parse::tool_arguments(&block.partial_json).or_else(|error| {
                         if stop == "model_context_window_exceeded" {
                             Ok(Value::String(block.partial_json)) // Retain, never execute.
                         } else {
                             Err(error)
                         }
-                    })
-                    .map_err(|_| invalid("Anthropic stream returned invalid tool input JSON"))?;
+                    })?;
             }
             blocks.push(block.value);
         }

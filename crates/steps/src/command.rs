@@ -8,8 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::common::{
-    open_package_read, package_file, parse_json, read_opened_bounded, render_command,
-    render_json_templates,
+    open_package_read, package_file, read_opened_bounded, render_command, render_json_templates,
 };
 use super::container_backend::build_tool_backend_candidate;
 
@@ -373,9 +372,10 @@ async fn structured_outcome(
             format!("structured stdout is not valid UTF-8: {error}"),
         )
     })?;
-    let result: StructuredCommandResult = parse_json(stdout.as_bytes()).map_err(|error| {
-        StepError::failed(&node.id, format!("structured stdout is invalid: {error}"))
-    })?;
+    let result: StructuredCommandResult =
+        model::parse_json_guarded(stdout.as_bytes()).map_err(|error| {
+            StepError::failed(&node.id, format!("structured stdout is invalid: {error}"))
+        })?;
     if matches!(result.status, StructuredCommandStatus::CheckFailed) && result.findings.is_empty() {
         return Err(StepError::failed(
             &node.id,
@@ -525,7 +525,7 @@ async fn command_input(
                 .map_err(|error| StepError::failed(&node.id, error))?
         }
     };
-    let value: Value = parse_json::<Value>(&bytes).map_err(|error| {
+    let value: Value = model::parse_json_guarded::<Value>(&bytes).map_err(|error| {
         StepError::failed(
             &node.id,
             format!("command input file is not valid JSON: {error}"),

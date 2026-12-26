@@ -1,8 +1,6 @@
 mod findings;
 
-use crate::common::{
-    captured_transform_text, open_package_read, package_file, parse_json, require,
-};
+use crate::common::{captured_transform_text, open_package_read, package_file, require};
 use async_trait::async_trait;
 use contract::{Contract, NodeDef, ReadIdentity, ReadKind, ReadOwner, ReadRecorder};
 use engine::{StepContext, StepError, StepExecutor, StepOutcome};
@@ -101,7 +99,7 @@ impl StepExecutor for CheckSchemaStep {
             Some(&reads),
             &node.id,
         )?;
-        let value: Value = parse_json(value_source.as_bytes()).map_err(|error| {
+        let value: Value = model::parse_json_guarded(value_source.as_bytes()).map_err(|error| {
             reads.unsupported();
             StepError::failed(&node.id, format!("invalid JSON: {error}"))
         })?;
@@ -180,7 +178,7 @@ fn read_package_schema(
             ReadIdentity::Digest(Sha256::digest(&bytes).into()),
         );
     }
-    let schema: Value = parse_json(&bytes).map_err(|error| {
+    let schema: Value = model::parse_json_guarded(&bytes).map_err(|error| {
         StepError::failed(
             &node.id,
             format!("schema package file `{relative}` is not valid JSON: {error}"),

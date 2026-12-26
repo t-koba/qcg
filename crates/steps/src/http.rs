@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::common::{
-    open_package_read, package_file, parse_json, read_opened_bounded, render_json_templates,
-    require, strict_base64_decode, write_atomic,
+    open_package_read, package_file, read_opened_bounded, render_json_templates, require,
+    strict_base64_decode, write_atomic,
 };
 pub(crate) struct HttpStep;
 
@@ -492,7 +492,7 @@ impl StepExecutor for HttpStep {
                     })?
                     .to_owned(),
             ),
-            HttpOutputMode::Json => parse_json(&response.body).map_err(|error| {
+            HttpOutputMode::Json => model::parse_json_guarded(&response.body).map_err(|error| {
                 StepError::failed(
                     &node.id,
                     format!("HTTP response body is not valid JSON: {error}"),

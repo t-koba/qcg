@@ -111,7 +111,7 @@ fn parse_answer_value(key: &str, value: &str) -> Result<Value> {
 
 fn parse_raw_value(key: &str, value: &str, value_kind: &str) -> Result<Value> {
     if let Ok(raw) = serde_json::from_str::<Box<serde_json::value::RawValue>>(value) {
-        contract::validate_json_number_tokens(raw.get())
+        model::validate_json_number_tokens(raw.get())
             .map_err(|error| anyhow::anyhow!("{value_kind} `{key}` {error}"))?;
         return serde_json::from_str(raw.get())
             .with_context(|| format!("{value_kind} `{key}` is not supported JSON"));

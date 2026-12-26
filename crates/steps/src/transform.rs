@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use super::common::{
     bounded_transform_text, decode_base64_file_atomic, encode_base64_file_atomic,
-    merge_json_objects, parse_json, parse_unix_mode, require, strip_null_values,
-    validate_unix_mode_template, write_transform_output, write_zip_atomic,
+    merge_json_objects, parse_unix_mode, require, strip_null_values, validate_unix_mode_template,
+    write_transform_output, write_zip_atomic,
 };
 pub(crate) struct TransformStep;
 
@@ -152,7 +152,7 @@ impl StepExecutor for TransformStep {
                 let text =
                     bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
                         .await?;
-                let value: Value = parse_json(text.as_bytes())?;
+                let value: Value = model::parse_json_guarded(text.as_bytes())?;
                 let rendered = serde_json::to_string_pretty(&value)? + "\n";
                 write_output(ctx, node, &target_path, rendered.as_bytes(), output_limit).await?;
                 value_output = Some(value);
@@ -161,7 +161,7 @@ impl StepExecutor for TransformStep {
                 let text =
                     bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
                         .await?;
-                let value: Value = parse_json(text.as_bytes())?;
+                let value: Value = model::parse_json_guarded(text.as_bytes())?;
                 let rendered = serde_json::to_string(&value)? + "\n";
                 write_output(ctx, node, &target_path, rendered.as_bytes(), output_limit).await?;
                 value_output = Some(value);
@@ -193,8 +193,8 @@ impl StepExecutor for TransformStep {
                 let overlay_text =
                     bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
                         .await?;
-                let overlay: Value = parse_json(overlay_text.as_bytes())?;
-                let mut base: Value = parse_json(base_text.as_bytes())?;
+                let overlay: Value = model::parse_json_guarded(overlay_text.as_bytes())?;
+                let mut base: Value = model::parse_json_guarded(base_text.as_bytes())?;
                 merge_json_objects(&mut base, &overlay);
                 let rendered = serde_json::to_string_pretty(&base)?;
                 let rendered = rendered + "\n";
@@ -205,7 +205,7 @@ impl StepExecutor for TransformStep {
                 let text =
                     bounded_transform_text(&ctx.run.fs, &source_path, transform_limit, &node.id)
                         .await?;
-                let mut value: Value = parse_json(text.as_bytes())?;
+                let mut value: Value = model::parse_json_guarded(text.as_bytes())?;
                 strip_null_values(&mut value);
                 let value: toml::Value = toml::Value::try_from(value).map_err(|error| {
                     StepError::failed(&node.id, format!("failed to convert JSON to TOML: {error}"))

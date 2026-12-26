@@ -295,15 +295,6 @@ fn validate_container_resources(manifest: &Manifest) -> Result<(), ContractError
     Ok(())
 }
 
-/// Raw JSON number boundary for values that feed contract evaluation.
-///
-/// Integers must fit in `[-2^63, 2^64-1]`; decimals and exponents must be
-/// finite `f64`. Raw tokens are checked before parsing to `Value` so an
-/// oversized integer cannot round to `f64` first. Strings (including
-/// numeric-looking keys and string values) are skipped via string-aware
-/// scanning.
-const JSON_NUMBER_RANGE_MSG: &str = "numbers must be integers in [-2^63, 2^64-1] or finite floats";
-
 /// Deserializes a run-input map while preserving raw JSON number tokens.
 ///
 /// Each value is captured as `Box<RawValue>`, its raw bytes are scanned for
@@ -366,7 +357,7 @@ fn verified_values_from_raw_map(
     let mut out = BTreeMap::new();
     for (id, value) in raw {
         let text = value.get();
-        validate_json_number_tokens(text)
+        model::validate_json_number_tokens(text)
             .map_err(|message| ContractError::Invalid(format!("{value_kind} `{id}` {message}")))?;
         let parsed: Value = serde_json::from_str(text).map_err(|error| {
             ContractError::Invalid(format!("{value_kind} `{id}` is invalid JSON: {error}"))
@@ -374,76 +365,6 @@ fn verified_values_from_raw_map(
         out.insert(id, parsed);
     }
     Ok(out)
-}
-
-/// Deserializes JSON after the number-token guard accepted every number in it.
-///
-/// Out-of-range integers and non-finite floats fail before conversion to the
-/// target type, so a typed reader cannot round a token the product refuses.
-pub fn parse_json_guarded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let raw: &serde_json::value::RawValue =
-        serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    validate_json_number_tokens(raw.get())?;
-    serde_json::from_str(raw.get()).map_err(|error| error.to_string())
-}
-
-/// Validates the number tokens in already-validated raw JSON before conversion to `Value`.
-///
-/// Callers must first ensure the text is syntactically valid JSON (for example, by
-/// deserializing it as `RawValue`). Strings are skipped so numeric-looking text is preserved.
-pub fn validate_json_number_tokens(raw: &str) -> Result<(), String> {
-    let bytes = raw.as_bytes();
-    let mut index = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            index += 1;
-            continue;
-        }
-        if byte == b'"' {
-            in_string = true;
-            index += 1;
-            continue;
-        }
-        if byte == b'-' || byte.is_ascii_digit() {
-            let start = index;
-            index += 1;
-            while index < bytes.len()
-                && matches!(bytes[index], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-            {
-                index += 1;
-            }
-            validate_number_lexeme(&raw[start..index])?;
-            continue;
-        }
-        index += 1;
-    }
-    Ok(())
-}
-
-fn validate_number_lexeme(lexeme: &str) -> Result<(), String> {
-    // `RawValue` has already validated JSON syntax, so this token is a valid
-    // JSON number; only its exact integer range or finite-float conversion is
-    // left to check.
-    let supported = if lexeme.contains(['.', 'e', 'E']) {
-        lexeme.parse::<f64>().is_ok_and(f64::is_finite)
-    } else {
-        lexeme.parse::<i64>().is_ok() || lexeme.parse::<u64>().is_ok()
-    };
-    if supported {
-        Ok(())
-    } else {
-        Err(JSON_NUMBER_RANGE_MSG.to_string())
-    }
 }
 
 pub(crate) fn validate_asset_files(

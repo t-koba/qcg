@@ -78,6 +78,14 @@ pub(crate) fn parse_chat_completions_response(value: &Value) -> Result<ChatRespo
     Ok(ChatResponse::new(content, usage, stop))
 }
 
+pub(crate) fn tool_arguments(text: &str) -> Result<Value, LlmError> {
+    model::parse_json_guarded(text.as_bytes()).map_err(|_| {
+        LlmError::invalid_response(
+            "tool arguments were not valid JSON within the supported numeric range",
+        )
+    })
+}
+
 fn parse_openai_tool_call(call: &Value) -> Result<ChatContent, LlmError> {
     let id = required_nonempty_text(
         call.get("id"),
@@ -94,11 +102,7 @@ fn parse_openai_tool_call(call: &Value) -> Result<ChatContent, LlmError> {
         function.get("arguments"),
         "OpenAI-compatible tool call did not include string function.arguments",
     )?;
-    let args = serde_json::from_str(&args_text).map_err(|error| {
-        LlmError::invalid_response(format!(
-            "OpenAI-compatible tool call arguments were invalid JSON: {error}"
-        ))
-    })?;
+    let args = tool_arguments(&args_text)?;
     Ok(ChatContent::ToolCall { id, name, args })
 }
 
@@ -161,11 +165,7 @@ pub(crate) fn parse_responses_response(
                     item.get("arguments"),
                     "Responses API function_call did not include string arguments",
                 )?;
-                let args = serde_json::from_str(&args_text).map_err(|error| {
-                    LlmError::invalid_response(format!(
-                        "Responses API function_call arguments were invalid JSON: {error}"
-                    ))
-                })?;
+                let args = tool_arguments(&args_text)?;
                 content.push(ChatContent::ToolCall { id, name, args });
             }
             _ => {}
