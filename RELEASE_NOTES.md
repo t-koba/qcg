@@ -33,6 +33,7 @@ Step annotations can no longer overwrite provider or usage fields.
 `context_compacted` payloads. Frontend API checks use the live Rust schema
 without building the full CLI or writing a second OpenAPI file. Browser CI
 can reuse compiled Rust dependencies across runs.
+The browser uses less memory when reading large live run events.
 `runs compare` verifies recorded generator packages before reporting. OTLP
 traces go to the configured endpoint without following redirects.
 

@@ -13,17 +13,19 @@ export class SseParser {
 
   push(piece: string): SseFrame[] {
     const frames: SseFrame[] = [];
-    for (const char of piece) {
-      if (!this.#started) {
-        this.#started = true;
-        if (char === "\uFEFF") continue;
-      }
+    if (!this.#started && piece.length) {
+      this.#started = true;
+      if (piece.startsWith("\uFEFF")) piece = piece.slice(1);
+    }
+    // Append whole line fragments; a long JSON line must not allocate a
+    // chain of concatenated strings for every character in the payload.
+    for (const [part] of piece.matchAll(/[^\r\n]+|[\r\n]/g)) {
       if (this.#skipLf) {
         this.#skipLf = false;
-        if (char === "\n") continue;
+        if (part === "\n") continue;
       }
-      if (char === "\r" || char === "\n") {
-        this.#skipLf = char === "\r";
+      if (part === "\r" || part === "\n") {
+        this.#skipLf = part === "\r";
         const line = this.#line;
         this.#line = "";
         if (line === "") {
@@ -41,26 +43,13 @@ export class SseParser {
           else if (field === "event") this.#event = value;
         }
       } else {
-        this.#line += char;
-        if (++this.#size > this.maxFrameChars) throw new Error("SSE frame exceeds the size limit");
+        // Count Unicode code points, not UTF-16 code units.
+        for (const _ of part) {
+          if (++this.#size > this.maxFrameChars) throw new Error("SSE frame exceeds the size limit");
+        }
+        this.#line += part;
       }
     }
     return frames;
   }
-}
-
-/** Convenience parser for complete buffers; streaming callers retain SseParser. */
-export function parseSseFrames(buffer: string): { frames: SseFrame[]; rest: string } {
-  const parser = new SseParser();
-  const frames = parser.push(buffer);
-  let end = 0;
-  let previousBreak = false;
-  for (let index = 0; index < buffer.length; index++) {
-    if (buffer[index] === "\r" || buffer[index] === "\n") {
-      if (buffer[index] === "\r" && buffer[index + 1] === "\n") index++;
-      if (previousBreak) end = index + 1;
-      previousBreak = true;
-    } else previousBreak = false;
-  }
-  return { frames, rest: buffer.slice(end) };
 }

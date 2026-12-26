@@ -1,26 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { SseParser, parseSseFrames } from "./sse";
+import { expect, it } from "vitest";
+import { SseParser } from "./sse";
 
-describe("parseSseFrames", () => {
-  it("splits complete frames and keeps the partial tail", () => {
-    const { frames, rest } = parseSseFrames('data: {"seq":1}\n\ndata: {"seq":2}\n\ndata: {"seq"');
-    expect(frames.map((frame) => frame.data)).toEqual(['{"seq":1}', '{"seq":2}']);
-    expect(rest).toBe('data: {"seq"');
-  });
-
-  it("reads multi-line data fields and ids", () => {
-    const { frames } = parseSseFrames("id: 7\ndata: first\ndata: second\n\n");
-    expect(frames).toEqual([{ id: "7", data: "first\nsecond", event: undefined }]);
-  });
-
-  it("ignores comments and frames without data", () => {
-    const { frames } = parseSseFrames(": keep-alive\n\nid: 3\n\n");
-    expect(frames).toEqual([]);
-  });
+it("dispatches complete events and retains a partial line for the next chunk", () => {
+  const parser = new SseParser();
+  expect(parser.push("data: one\n\ndata: two\n\ndata: thr").map(frame => frame.data))
+    .toEqual(["one", "two"]);
+  expect(parser.push("ee\n\n").map(frame => frame.data)).toEqual(["three"]);
 });
 
 it("preserves whitespace, empty data, BOM and split CRLF at every boundary", () => {
-  const input = "\uFEFFid: 8\r\ndata:  first\r\ndata: second\r\n\r\ndata:\r\r";
+  const input = "\uFEFFid: 8\r\n: keep-alive\r\n\r\ndata:  first\r\ndata: second\r\n\r\ndata:\r\r";
   for (let split = 0; split <= input.length; split++) {
     const parser = new SseParser();
     expect([...parser.push(input.slice(0, split)), ...parser.push(input.slice(split))])
