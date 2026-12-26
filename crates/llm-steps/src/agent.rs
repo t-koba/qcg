@@ -967,7 +967,10 @@ async fn complete_agent_turn<'a>(
             request,
             pending,
             Some(local),
-            |_| json!({ "turn": number }),
+            Some(engine::CompletionContext::Turn {
+                turn: number,
+                agent: None,
+            }),
         )
         .await?;
         let usage = response.usage.clone();

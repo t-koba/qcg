@@ -124,7 +124,6 @@ async fn cache_categories_price_once_and_enforce_post_usage_budget() {
                     &test_node(),
                     cache_request(),
                     &[cache_pricing(read, creation)],
-                    |_| json!({}),
                 )
                 .await;
             if over_budget {
@@ -162,9 +161,7 @@ async fn admission_uses_resolved_route_and_highest_cache_input_rate() {
     assert!(cache_creation_rate_estimate > ordinary_rate_estimate);
     let mut pricing = cache_pricing(Some(0.5), Some(4.0));
     pricing.provider = request.provider.clone();
-    let result = gateway
-        .complete(&test_node(), request, &[pricing], |_| json!({}))
-        .await;
+    let result = gateway.complete(&test_node(), request, &[pricing]).await;
     assert!(matches!(
         result,
         Err(StepError::BudgetExceeded {
@@ -334,7 +331,7 @@ async fn unrepresentable_cost_estimate_refuses_dispatch() {
     pricing.input_cost_per_million_usd = Some(f64::MAX);
     pricing.output_cost_per_million_usd = Some(f64::MAX);
     let error = gateway
-        .complete(&test_node(), cache_request(), &[pricing], |_| json!({}))
+        .complete(&test_node(), cache_request(), &[pricing])
         .await
         .expect_err("a non-representable reservation must fail before spending");
     assert!(error.to_string().contains("not representable in microusd"));
@@ -430,12 +427,7 @@ async fn unrepresentable_chat_charge_is_durable_and_blocks_after_reopen() {
     );
     let request = cache_request();
     let error = gateway
-        .complete(
-            &test_node(),
-            request.clone(),
-            &[liability_pricing()],
-            |_| json!({}),
-        )
+        .complete(&test_node(), request.clone(), &[liability_pricing()])
         .await
         .expect_err("billed but unrepresentable actual cost must fail");
     assert!(error.to_string().contains("not representable in microusd"));
@@ -478,7 +470,7 @@ async fn unrepresentable_chat_charge_is_durable_and_blocks_after_reopen() {
         vec![],
     );
     let refused = retry
-        .complete(&test_node(), request, &[liability_pricing()], |_| json!({}))
+        .complete(&test_node(), request, &[liability_pricing()])
         .await
         .expect_err("replayed unknown cost must refuse admission");
     assert!(
@@ -557,12 +549,7 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
     );
     let request = cache_request();
     let error = gateway
-        .complete(
-            &test_node(),
-            request.clone(),
-            &[liability_pricing()],
-            |_| json!({}),
-        )
+        .complete(&test_node(), request.clone(), &[liability_pricing()])
         .await
         .expect_err("failure to write the liability marker must surface");
     assert!(
@@ -583,9 +570,9 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
     let node = test_node();
     let routes = [liability_pricing()];
     let (first, second, third) = tokio::join!(
-        gateway.complete(&node, request.clone(), &routes, |_| json!({})),
-        gateway.complete(&node, request.clone(), &routes, |_| json!({})),
-        gateway.complete(&node, request, &routes, |_| json!({})),
+        gateway.complete(&node, request.clone(), &routes),
+        gateway.complete(&node, request.clone(), &routes),
+        gateway.complete(&node, request, &routes),
     );
     for refused in [first, second, third] {
         assert!(
@@ -622,7 +609,7 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
         vec![],
     );
     let terminal_error = terminal_gateway
-        .complete(&node, test_request(), &routes, |_| json!({}))
+        .complete(&node, test_request(), &routes)
         .await
         .expect_err("terminal journals must not dispatch further work");
     assert!(terminal_error.to_string().contains("run is terminal"));
@@ -678,7 +665,7 @@ async fn required_cache_pricing_is_checked_per_row_before_dispatch() {
                 vec![],
             );
             let result = gateway
-                .complete(&test_node(), cache_request(), &[route], |_| json!({}))
+                .complete(&test_node(), cache_request(), &[route])
                 .await;
             // A cost cap fails closed on any incomplete selectable row even
             // with optional pricing. The base row here names no ordinary
@@ -749,7 +736,7 @@ async fn required_cache_pricing_preflights_even_unused_categories_without_a_cost
                     require_pricing && base_input.is_none() && read + creation > 0
                 );
                 let result = gateway
-                    .complete(&test_node(), cache_request(), &[route], |_| json!({}))
+                    .complete(&test_node(), cache_request(), &[route])
                     .await;
                 let unpriced_route = require_pricing && base_input.is_none();
                 let budget = journal.state().budget;
@@ -811,7 +798,6 @@ async fn required_cache_pricing_preflights_fallback_before_dispatch() {
                     &test_node(),
                     request,
                     &[primary, tier_without_base_input_pricing()],
-                    |_| json!({}),
                 )
                 .await;
             if require_pricing {

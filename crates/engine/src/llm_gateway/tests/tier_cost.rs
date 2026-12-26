@@ -97,7 +97,7 @@ async fn metered_cost(usage: TokenUsage, pricing: ModelRef) -> u64 {
     let mut request = test_request();
     request.provider = "tier".into();
     gateway
-        .complete(&test_node(), request, &[pricing], |_| json!({}))
+        .complete(&test_node(), request, &[pricing])
         .await
         .expect("the call must succeed");
     let cost = journal.state().budget.cost_microusd;
@@ -181,7 +181,7 @@ async fn the_reservation_uses_the_dearest_rate_any_tier_names() {
     let expected =
         (input_est as f64 * 5.0 + u64::from(request.max_tokens) as f64 * 6.0).ceil() as u64;
     let result = gateway
-        .complete(&test_node(), request, &[tier_pricing()], |_| json!({}))
+        .complete(&test_node(), request, &[tier_pricing()])
         .await;
     assert!(matches!(
         result,
@@ -282,12 +282,7 @@ async fn missing_base_output_is_refused_before_dispatch() {
     let mut request = test_request();
     request.provider = "tier".into();
     let error = gateway
-        .complete(
-            &test_node(),
-            request,
-            &[tier_without_base_output_pricing()],
-            |_| json!({}),
-        )
+        .complete(&test_node(), request, &[tier_without_base_output_pricing()])
         .await
         .expect_err("a row without output pricing must not dispatch");
     assert!(
@@ -326,7 +321,7 @@ async fn explicit_zero_output_counts_as_configured() {
     let mut request = test_request();
     request.provider = "tier".into();
     gateway
-        .complete(&test_node(), request, &[route], |_| json!({}))
+        .complete(&test_node(), request, &[route])
         .await
         .expect("an explicit zero output rate is configured");
     assert_eq!(tier_call_count(&provider), 1);
@@ -361,7 +356,7 @@ async fn complete_tiered_pricing_still_admits_and_settles() {
     let mut request = test_request();
     request.provider = "tier".into();
     gateway
-        .complete(&test_node(), request, &[tier_pricing()], |_| json!({}))
+        .complete(&test_node(), request, &[tier_pricing()])
         .await
         .expect("complete base and tier rows must admit");
     assert_eq!(tier_call_count(&provider), 1);
@@ -395,12 +390,7 @@ async fn optional_pricing_without_output_still_dispatches_when_uncapped() {
     let mut request = test_request();
     request.provider = "tier".into();
     gateway
-        .complete(
-            &test_node(),
-            request,
-            &[tier_without_base_output_pricing()],
-            |_| json!({}),
-        )
+        .complete(&test_node(), request, &[tier_without_base_output_pricing()])
         .await
         .expect("uncapped optional pricing keeps the tier-maximum admission");
     assert_eq!(tier_call_count(&provider), 1);
@@ -436,12 +426,7 @@ async fn capped_optional_pricing_without_output_is_refused_before_dispatch() {
     let mut request = test_request();
     request.provider = "tier".into();
     let error = gateway
-        .complete(
-            &test_node(),
-            request,
-            &[tier_without_base_output_pricing()],
-            |_| json!({}),
-        )
+        .complete(&test_node(), request, &[tier_without_base_output_pricing()])
         .await
         .expect_err("a capped row without output pricing must not dispatch");
     assert!(
@@ -478,7 +463,7 @@ async fn capped_optional_pricing_with_complete_rows_still_dispatches() {
     let mut request = test_request();
     request.provider = "tier".into();
     gateway
-        .complete(&test_node(), request, &[tier_pricing()], |_| json!({}))
+        .complete(&test_node(), request, &[tier_pricing()])
         .await
         .expect("complete base and tier rows must admit under a cap");
     assert_eq!(tier_call_count(&provider), 1);

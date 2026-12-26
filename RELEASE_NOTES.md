@@ -26,6 +26,7 @@ Once known usage reaches `max_tokens_total`, qcg stops further model turns,
 streaming retries, fallbacks and paused-turn continuations. Valid replies at
 equality remain accepted; explicit flow retries start fresh step allowances.
 Call events show cumulative step usage including known failed attempts.
+Step annotations can no longer overwrite provider or usage fields.
 `runs compare` verifies recorded generator packages before reporting. OTLP
 traces go to the configured endpoint without following redirects.
 

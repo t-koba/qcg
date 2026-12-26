@@ -520,7 +520,7 @@ async fn omitted_split_journals_conservative_estimate_and_folds_it() {
     request.provider = "omitted".into();
     let routes = vec![omitted_pricing(Some(1.0), Some(2.0))];
     gateway
-        .complete(&test_node(), request, &routes, |_| json!({}))
+        .complete(&test_node(), request, &routes)
         .await
         .expect("omitted split must complete");
 
@@ -567,7 +567,7 @@ async fn explicit_zero_split_journals_exact_without_flag() {
     request.provider = "omitted".into();
     let routes = vec![omitted_pricing(Some(1.0), Some(2.0))];
     gateway
-        .complete(&test_node(), request, &routes, |_| json!({}))
+        .complete(&test_node(), request, &routes)
         .await
         .expect("explicit zero must complete");
 
@@ -604,7 +604,7 @@ async fn failed_attempt_with_omitted_split_settles_conservatively() {
     request.provider = "omitted-fail".into();
     request.stream = true;
     gateway
-        .complete(&test_node(), request, &failed_pricing(), |_| json!({}))
+        .complete(&test_node(), request, &failed_pricing())
         .await
         .expect_err("failed stream must surface the route error");
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);

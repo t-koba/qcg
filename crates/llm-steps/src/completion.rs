@@ -1,7 +1,7 @@
 use contract::{LlmRequestPolicy, NodeDef};
 use engine::{StepContext, StepError};
 use llm::{ChatRequest, LlmRuntime};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::context::enforce_llm_request_context_limit;
 use crate::prompting::response_text;
@@ -52,7 +52,7 @@ pub(crate) async fn complete_text_with_prompt(
         request,
         pending,
         local,
-        |_| json!({ "attempt": attempt }),
+        Some(engine::CompletionContext::Attempt(attempt)),
     )
     .await?;
     let text = response_text(response.content)?;
@@ -113,32 +113,26 @@ pub(crate) fn checked_usage_total(
 /// Journal them on fresh success or when the gateway confirms a fresh
 /// response or stream delta before failure. Refusals, memo hits and
 /// unanswered dispatches alone do not establish new exposure.
-pub(crate) async fn complete_llm<F>(
+pub(crate) async fn complete_llm(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     request: ChatRequest,
     pending: PendingPromptReads<'_>,
     local: Option<engine::LocalTokenBudget<'_>>,
-    event_extra: F,
-) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError>
-where
-    F: FnOnce(&llm::TokenUsage) -> Value,
-{
-    complete_llm_with_policy(ctx, node, request, None, pending, local, event_extra).await
+    context: Option<engine::CompletionContext<'_>>,
+) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError> {
+    complete_llm_with_policy(ctx, node, request, None, pending, local, context).await
 }
 
-pub(crate) async fn complete_llm_with_policy<F>(
+pub(crate) async fn complete_llm_with_policy(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     mut request: ChatRequest,
     specialist: Option<(&LlmRequestPolicy, &[contract::ModelRef])>,
     pending: PendingPromptReads<'_>,
     local: Option<engine::LocalTokenBudget<'_>>,
-    event_extra: F,
-) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError>
-where
-    F: FnOnce(&llm::TokenUsage) -> Value,
-{
+    context: Option<engine::CompletionContext<'_>>,
+) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError> {
     let llm = ctx
         .run
         .contract
@@ -166,7 +160,7 @@ where
         .as_ref()
         .ok_or_else(|| StepError::failed(&node.id, "LLM gateway is not configured"))?;
     match gateway
-        .complete_with_reuse_and_exposure(node, request, routes, local, event_extra)
+        .complete_with_reuse_and_exposure(node, request, routes, local, context)
         .await
     {
         Ok(outcome) => {

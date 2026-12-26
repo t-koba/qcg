@@ -137,7 +137,7 @@ impl LlmRepairStep {
             request,
             pending,
             None,
-            |_| json!({ "repair": true }),
+            Some(engine::CompletionContext::Repair),
         )
         .await?;
         let text = response_text(response.content)?;
@@ -209,7 +209,7 @@ impl LlmRepairStep {
             request,
             pending,
             None,
-            |_| json!({ "repair": true }),
+            Some(engine::CompletionContext::Repair),
         )
         .await?;
         let text = response_text(response.content)?;

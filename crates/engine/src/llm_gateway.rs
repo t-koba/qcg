@@ -1,13 +1,14 @@
 mod complete;
 mod cost;
-mod merge;
 mod reservations;
 mod retry;
 mod reuse;
 mod scan;
 mod types;
 
-pub use complete::{CompletionFailure, CompletionOutcome, LocalTokenBudget, local_exhaustion};
+pub use complete::{
+    CompletionContext, CompletionFailure, CompletionOutcome, LocalTokenBudget, local_exhaustion,
+};
 pub use reuse::{ReuseSource, read_model_state, write_model_state};
 pub use types::*;
 
@@ -435,7 +436,6 @@ mod tests {
                 &node,
                 request,
                 &test_routes(&[("primary", "test"), ("fallback", "safe")]),
-                |_| json!({}),
             )
             .await
             .expect("fallback route should succeed");
@@ -478,7 +478,6 @@ mod tests {
                 &node,
                 request,
                 &test_routes(&[("nonretryable", "test"), ("fallback", "safe")]),
-                |_| json!({}),
             )
             .await
             .expect_err("a non-retryable route failure must stop routing");
@@ -529,7 +528,7 @@ mod tests {
             request.provider = "primary".into();
 
             let error = gateway
-                .complete(&test_node(), request, &test_routes(&routes), |_| json!({}))
+                .complete(&test_node(), request, &test_routes(&routes))
                 .await
                 .expect_err("a failed route chain must fail");
             assert!(
@@ -579,12 +578,7 @@ mod tests {
         let gateway = test_gateway(Arc::new(LeakingProvider), &secrets, &journal);
         let node = test_node();
         let error = gateway
-            .complete(
-                &node,
-                test_request(),
-                &test_routes(&[("leak", "test")]),
-                |_| json!({}),
-            )
+            .complete(&node, test_request(), &test_routes(&[("leak", "test")]))
             .await
             .expect_err("gateway should reject leaked secret output");
         assert!(error.to_string().contains("secret `token`"));
@@ -602,12 +596,7 @@ mod tests {
         request.provider = "split-leak".into();
         request.stream = true;
         let error = gateway
-            .complete(
-                &node,
-                request,
-                &test_routes(&[("split-leak", "test")]),
-                |_| json!({}),
-            )
+            .complete(&node, request, &test_routes(&[("split-leak", "test")]))
             .await
             .expect_err("split secret must be rejected on completion");
         assert!(error.to_string().contains("secret `token`"));
@@ -643,12 +632,7 @@ mod tests {
         request.provider = "safe-split".into();
         request.stream = true;
         let response = gateway
-            .complete(
-                &node,
-                request,
-                &test_routes(&[("safe-split", "test")]),
-                |_| json!({}),
-            )
+            .complete(&node, request, &test_routes(&[("safe-split", "test")]))
             .await
             .expect("clean stream must succeed");
         assert!(matches!(
@@ -678,12 +662,7 @@ mod tests {
         let node = test_node();
 
         let error = gateway
-            .complete(
-                &node,
-                test_request(),
-                &test_routes(&[("leak", "test")]),
-                |_| json!({}),
-            )
+            .complete(&node, test_request(), &test_routes(&[("leak", "test")]))
             .await
             .expect_err("decoded tool arguments must not leak secrets");
         assert!(error.to_string().contains("secret `token`"));
@@ -722,9 +701,7 @@ mod tests {
         let mut request = test_request();
         request.provider = "metered".into();
         let error = gateway
-            .complete(&node, request, &test_routes(&[("metered", "test")]), |_| {
-                json!({})
-            })
+            .complete(&node, request, &test_routes(&[("metered", "test")]))
             .await
             .expect_err("cost budget should be exceeded");
         assert!(matches!(
@@ -767,12 +744,7 @@ mod tests {
             Vec::new(),
         );
         let error = gateway
-            .complete(
-                &test_node(),
-                request,
-                &test_routes(&[("dense", "test")]),
-                |_| json!({}),
-            )
+            .complete(&test_node(), request, &test_routes(&[("dense", "test")]))
             .await
             .expect_err("token-dense usage above the estimate must fail post-hoc");
         assert!(matches!(
@@ -832,7 +804,6 @@ mod tests {
                 &test_node(),
                 request,
                 &test_routes(&[("exhausted", "test")]),
-                |_| json!({}),
             )
             .await
             .expect("exhausted usage must still complete the gateway call");
@@ -972,7 +943,7 @@ mod tests {
                     request,
                     &test_routes(&[("leak", "test")]),
                     None,
-                    |_| json!({}),
+                    None,
                 )
                 .await
                 .expect_err("stream disconnected");
@@ -1008,7 +979,7 @@ mod tests {
                     allowed: 15,
                     message: "step limit",
                 }),
-                |_| json!({}),
+                None,
             )
             .await
             .unwrap_err();
@@ -1048,7 +1019,7 @@ mod tests {
                     paused_search_request(),
                     &test_routes(&[("leak", "test")]),
                     None,
-                    |_| json!({}),
+                    None,
                 )
                 .await
                 .expect_err("the turn must fail");
@@ -1101,7 +1072,7 @@ mod tests {
                 request,
                 &test_routes(&[("dense", "test")]),
                 None,
-                |_| json!({}),
+                None,
             )
             .await
             .expect_err("token-dense usage above the estimate must fail post-hoc");

@@ -5,10 +5,19 @@ use llm::{
     ChatRequest, ChatResponse, ChatStreamEvent, LlmError, LlmErrorKind, LlmProvider, TokenUsage,
 };
 use policy::LlmCostBudget;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+/// Step-owned fields on the final segment. Provider and accounting facts
+/// always come from the gateway.
+#[derive(Clone, Copy)]
+pub enum CompletionContext<'a> {
+    Attempt(usize),
+    Turn { turn: usize, agent: Option<&'a str> },
+    Repair,
+}
 
 /// Snapshot of the caller's allowance. Only known usage counts here; the
 /// run-wide reservation and durable settlement remain independent.
@@ -98,7 +107,6 @@ impl StreamAccumulator {
     }
 }
 
-use super::merge::merge_event_extra;
 use super::reservations::{DecisionReservationGuard, PendingReservation, lock_reservations};
 use super::retry::RetryTrace;
 use super::types::{LLM_STREAM_CHANNEL_CAPACITY, LlmGateway};
@@ -311,17 +319,13 @@ impl<'a> LlmGateway<'a> {
         Ok(response)
     }
 
-    pub async fn complete<F>(
+    pub async fn complete(
         &self,
         node: &NodeDef,
         request: ChatRequest,
         routes: &[ModelRef],
-        event_extra: F,
-    ) -> Result<ChatResponse, StepError>
-    where
-        F: FnOnce(&TokenUsage) -> Value,
-    {
-        self.complete_with_reuse(node, request, routes, event_extra)
+    ) -> Result<ChatResponse, StepError> {
+        self.complete_with_reuse(node, request, routes)
             .await
             .map(|outcome| outcome.response)
     }
@@ -331,34 +335,27 @@ impl<'a> LlmGateway<'a> {
     /// token/cost admission and before any provider dispatch, so `reused`
     /// is exactly the "no new provider exposure" signal: true means no
     /// provider call happened for any segment of this completion.
-    pub async fn complete_with_reuse<F>(
+    pub async fn complete_with_reuse(
         &self,
         node: &NodeDef,
         request: ChatRequest,
         routes: &[ModelRef],
-        event_extra: F,
-    ) -> Result<CompletionOutcome, StepError>
-    where
-        F: FnOnce(&TokenUsage) -> Value,
-    {
-        self.complete_with_reuse_and_exposure(node, request, routes, None, event_extra)
+    ) -> Result<CompletionOutcome, StepError> {
+        self.complete_with_reuse_and_exposure(node, request, routes, None, None)
             .await
             .map_err(|failure| failure.error)
     }
 
     /// Like [`Self::complete_with_reuse`], but also reports fresh response
     /// evidence across all segments on failure. See [`CompletionFailure`].
-    pub async fn complete_with_reuse_and_exposure<F>(
+    pub async fn complete_with_reuse_and_exposure(
         &self,
         node: &NodeDef,
         request: ChatRequest,
         routes: &[ModelRef],
         mut local: Option<LocalTokenBudget<'_>>,
-        event_extra: F,
-    ) -> Result<CompletionOutcome, CompletionFailure>
-    where
-        F: FnOnce(&TokenUsage) -> Value,
-    {
+        context: Option<CompletionContext<'_>>,
+    ) -> Result<CompletionOutcome, CompletionFailure> {
         // Settle and memoize each Messages segment before dispatching the next.
         // A resume consumes the same receipts rather than repeating completed searches.
         let mut accumulated: Option<ChatResponse> = None;
@@ -375,7 +372,6 @@ impl<'a> LlmGateway<'a> {
                 .messages
                 .last()
                 .is_some_and(|message| message.role == "tool" || message.has_open_anthropic_turn());
-        let mut event_extra = Some(event_extra);
         // Every fallible exit below carries the exposure observed so far:
         // a failure can also surface while pinning the continuation route
         // or merging a received segment, after the provider definitely
@@ -389,22 +385,7 @@ impl<'a> LlmGateway<'a> {
                     pinned_route.as_ref().map_or(routes, std::slice::from_ref),
                     local,
                     continuation || pinned_route.is_some(),
-                    |response| {
-                        if response.stop == llm::StopReason::PauseTurn {
-                            return Value::Null;
-                        }
-                        let totals;
-                        let usage = if let Some(prior) = &accumulated {
-                            let Ok(total) = prior.usage.checked_add(&response.usage) else {
-                                return Value::Null;
-                            };
-                            totals = total;
-                            &totals
-                        } else {
-                            &response.usage
-                        };
-                        event_extra.take().map_or(Value::Null, |f| f(usage))
-                    },
+                    context,
                     &mut received,
                 )
                 .await;
@@ -492,19 +473,16 @@ impl<'a> LlmGateway<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn complete_segment<F>(
+    async fn complete_segment(
         &self,
         node: &NodeDef,
         request: &ChatRequest,
         routes: &[ModelRef],
         local: Option<LocalTokenBudget<'_>>,
         continuation: bool,
-        event_extra: F,
+        context: Option<CompletionContext<'_>>,
         received: &mut bool,
-    ) -> Result<(ChatResponse, bool, TokenUsage), StepError>
-    where
-        F: FnOnce(&ChatResponse) -> Value,
-    {
+    ) -> Result<(ChatResponse, bool, TokenUsage), StepError> {
         // `received` stays false for memo hits and for refusals before any
         // provider dispatch; `complete_inner` sets it at receipt, before
         // local settlement of that response.
@@ -531,7 +509,7 @@ impl<'a> LlmGateway<'a> {
                 request,
                 routes,
                 local,
-                event_extra,
+                context,
                 received,
                 &mut reservation,
             )
@@ -573,19 +551,16 @@ impl<'a> LlmGateway<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn complete_inner<F>(
+    async fn complete_inner(
         &self,
         node: &NodeDef,
         request: &ChatRequest,
         routes: &[ModelRef],
         local: Option<LocalTokenBudget<'_>>,
-        event_extra: F,
+        context: Option<CompletionContext<'_>>,
         received: &mut bool,
         held: &mut Option<PendingReservation>,
-    ) -> Result<(ChatResponse, TokenUsage), StepError>
-    where
-        F: FnOnce(&ChatResponse) -> Value,
-    {
+    ) -> Result<(ChatResponse, TokenUsage), StepError> {
         let provider_id = request.provider.clone();
         let model_id = request.model.clone();
         if routes
@@ -933,7 +908,20 @@ impl<'a> LlmGateway<'a> {
                 }
             }
         }
-        merge_event_extra(&mut event, event_extra(&response));
+        if response.stop != llm::StopReason::PauseTurn
+            && let Some(context) = context
+        {
+            match context {
+                CompletionContext::Attempt(attempt) => event["attempt"] = json!(attempt),
+                CompletionContext::Turn { turn, agent } => {
+                    event["turn"] = json!(turn);
+                    if let Some(agent) = agent {
+                        event["agent"] = json!(agent);
+                    }
+                }
+                CompletionContext::Repair => event["repair"] = json!(true),
+            }
+        }
         if let Some(limit) = local {
             let settled_limit = limit.after(&total_failed_usage).after(&usage);
             event["tokens_total"] = json!(settled_limit.used);

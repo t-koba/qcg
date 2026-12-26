@@ -214,7 +214,6 @@ async fn gateway_distinguishes_internal_retries_from_declared_fallback_and_recor
                 &test_node(),
                 request,
                 &test_routes(&[("primary", "test"), ("fallback", "safe")]),
-                |_| json!({"retry_decisions": "cannot replace provenance"}),
             )
             .await;
         assert_eq!(result.is_ok(), action != "fail_fast");
@@ -285,7 +284,6 @@ async fn gateway_revalidates_fallback_model_without_stripping_seed_or_effort() {
                     &test_node(),
                     request,
                     &test_routes(&[("primary", "test"), ("fallback", "safe")]),
-                    |_| json!({}),
                 )
                 .await
                 .unwrap_err();
@@ -351,7 +349,7 @@ async fn known_stream_retry_usage_is_admitted_before_same_route_dispatch() {
                 request_for("primary", true),
                 &routes,
                 local,
-                |_| json!({}),
+                None,
             )
             .await
             .expect_err("known failed-attempt usage must reserve budget before retry")
@@ -479,7 +477,7 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
                     allowed: 39,
                     message: "step limit",
                 }),
-                |_| json!({}),
+                None,
             )
             .await
             .unwrap();
@@ -565,7 +563,7 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
             different_request.messages = vec![ChatMessage::text("user", "another request")];
             assert!(
                 gateway
-                    .complete_with_reuse(&node, different_request, &routes, |_| json!({}))
+                    .complete_with_reuse(&node, different_request, &routes)
                     .await
                     .is_err()
             );
@@ -598,7 +596,7 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
             )
             .with_reuse(true, Some(source), &replay_dir);
             let replayed = replay_gateway
-                .complete_with_reuse(&node, request, &routes, |_| json!({}))
+                .complete_with_reuse(&node, request, &routes)
                 .await
                 .unwrap();
             assert!(replayed.reused);
@@ -669,7 +667,6 @@ async fn successful_retry_usage_overflow_is_durable_and_blocks_budgeted_work() {
                 &test_node(),
                 request_for("primary", true),
                 &test_routes(&[("primary", "test")]),
-                |_| json!({}),
             )
             .await
             .unwrap_err();
@@ -717,7 +714,6 @@ async fn failed_stream_route_settles_known_usage_exactly_once() {
                     &test_node(),
                     request,
                     &test_routes(&[("primary", "test"), ("fallback", "safe")]),
-                    |_| json!({}),
                 )
                 .await
                 .is_err()
@@ -805,7 +801,7 @@ async fn failed_route_then_success_settles_both_charges_exactly_once() {
     );
     let request = request_for("primary", true);
     let response = gateway
-        .complete(&test_node(), request, &routes, |_| json!({}))
+        .complete(&test_node(), request, &routes)
         .await
         .expect("fallback must succeed");
     assert_eq!((response.usage.input, response.usage.output), (3, 2));
@@ -869,8 +865,7 @@ async fn emitted_stream_never_falls_back_even_when_policy_requests_it() {
             .complete(
                 &test_node(),
                 request,
-                &test_routes(&[("primary", "test"), ("fallback", "safe")]),
-                |_| json!({})
+                &test_routes(&[("primary", "test"), ("fallback", "safe")])
             )
             .await
             .is_err()
@@ -926,7 +921,7 @@ async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace(
             request,
             &test_routes(&[("primary", "test"), ("fallback", "safe")]),
             None,
-            |_| json!({}),
+            None,
         ),
     )
     .await
@@ -1021,7 +1016,7 @@ async fn failed_stream_retries_price_each_attempt_at_its_own_tier() {
     let request = request_for("primary", true);
     assert!(
         gateway
-            .complete(&test_node(), request, &routes, |_| json!({}))
+            .complete(&test_node(), request, &routes)
             .await
             .is_err()
     );
@@ -1080,7 +1075,7 @@ async fn failed_usage_blocks_fallback_once_budget_is_exhausted() {
     // spend exceeds it.
     request.max_tokens = 1;
     let error = gateway
-        .complete(&test_node(), request, &routes, |_| json!({}))
+        .complete(&test_node(), request, &routes)
         .await
         .expect_err("exhausted budget must stop the fallback");
     assert!(
@@ -1138,7 +1133,7 @@ async fn affordable_fallback_reuses_segment_reservation_without_double_count() {
     // Serialized request is ~394 bytes: estimate is 100 tokens for both the
     // segment reservation and the fallback probe.
     let response = gateway
-        .complete(&test_node(), request, &routes, |_| json!({}))
+        .complete(&test_node(), request, &routes)
         .await
         .expect("affordable fallback must dispatch with transfer semantics");
     assert_eq!((response.usage.input, response.usage.output), (3, 2));
@@ -1179,7 +1174,7 @@ async fn affordable_fallback_reuses_segment_reservation_without_double_count() {
         direct_routes.clone(),
     );
     direct_gateway
-        .complete(&test_node(), direct, &direct_routes, |_| json!({}))
+        .complete(&test_node(), direct, &direct_routes)
         .await
         .expect("released transfer reservation must not leak into the next call");
 }
@@ -1240,7 +1235,7 @@ async fn run_unrepresentable_failed_charge_with_search(
     let mut request = request_for("primary", true);
     request.max_tokens = 1;
     let error = gateway
-        .complete(&test_node(), request, &routes, |_| json!({}))
+        .complete(&test_node(), request, &routes)
         .await
         .expect_err("unrepresentable failed charge must block the fallback");
     if unknown_search {
@@ -1331,12 +1326,7 @@ async fn assert_prefixes_refuse_spend(
         );
         let retry = request_for("fallback", false);
         let refused = replay
-            .complete(
-                &test_node(),
-                retry,
-                &test_routes(&[("fallback", "safe")]),
-                |_| json!({}),
-            )
+            .complete(&test_node(), retry, &test_routes(&[("fallback", "safe")]))
             .await
             .expect_err("truncated prefix must still refuse spend");
         assert!(
@@ -1410,12 +1400,7 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
     );
     let retry = request_for("fallback", false);
     let refused = replay
-        .complete(
-            &test_node(),
-            retry,
-            &test_routes(&[("fallback", "safe")]),
-            |_| json!({}),
-        )
+        .complete(&test_node(), retry, &test_routes(&[("fallback", "safe")]))
         .await
         .expect_err("replayed unresolved liability must refuse admission");
     assert!(

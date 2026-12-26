@@ -983,8 +983,7 @@ async fn gateway_pause_then_continuation_failure_still_emits_skill_read() {
             prompt: &rendered.text,
         };
         let result =
-            crate::completion::complete_llm(&ctx, &node, request, pending, None, |_| json!(null))
-                .await;
+            crate::completion::complete_llm(&ctx, &node, request, pending, None, None).await;
         let error = result.expect_err("the failed continuation must fail the completion");
         assert!(
             error.to_string().contains("continuation failed"),

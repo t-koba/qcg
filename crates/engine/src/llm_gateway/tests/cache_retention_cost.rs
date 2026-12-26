@@ -108,7 +108,7 @@ async fn requested_ttl_prices_only_writes_at_the_selected_context_tier() {
                 let mut request = request(extended);
                 request.stream = stream;
                 gateway
-                    .complete(&test_node(), request, &[route], |_| json!({}))
+                    .complete(&test_node(), request, &[route])
                     .await
                     .unwrap();
                 let (input, read, output, configured_creation) = if tier {
@@ -172,9 +172,7 @@ async fn reservations_include_the_requested_ttl_at_the_dearest_context_rate() {
         let input_est = (serde_json::to_vec(&request).unwrap().len() as u64).div_ceil(4);
         let expected =
             (input_est as f64 * creation + f64::from(request.max_tokens) * 6.0).ceil() as u64;
-        let result = gateway
-            .complete(&test_node(), request, &[pricing()], |_| json!({}))
-            .await;
+        let result = gateway.complete(&test_node(), request, &[pricing()]).await;
         assert!(
             matches!(result, Err(StepError::BudgetExceeded { resource: "cost_microusd", used, limit: 0 }) if used == expected),
             "{result:?}"
@@ -214,7 +212,7 @@ async fn an_unpriced_ttl_input_rate_refuses_dispatch_even_with_priced_cache_rate
             // max_cost_rates.input would mask this missing TTL-specific price.
             route.input_cost_per_million_usd = None;
             let result = gateway
-                .complete(&test_node(), request(true), &[route], |_| json!({}))
+                .complete(&test_node(), request(true), &[route])
                 .await;
             if require_pricing || cap.is_some() {
                 assert!(
@@ -300,7 +298,7 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
                 assert!(!settled.estimated, "{mechanism:?}, tier={tier}");
                 assert_eq!(settled.microusd, expected, "{mechanism:?}, tier={tier}");
                 gateway
-                    .complete(&test_node(), request(true), &[route.clone()], |_| json!({}))
+                    .complete(&test_node(), request(true), &[route.clone()])
                     .await
                     .expect("TTL-derived creation must pass without a cap");
                 assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
@@ -325,7 +323,7 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
                 gateway.budget.max_cost_microusd = Some(u64::MAX);
                 gateway.budget.require_pricing = true;
                 gateway
-                    .complete(&test_node(), request(true), &[route], |_| json!({}))
+                    .complete(&test_node(), request(true), &[route])
                     .await
                     .expect("TTL preflight must not refuse the derived rate");
                 assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
@@ -418,7 +416,7 @@ async fn required_pricing_accepts_ttl_derived_creation_rate() {
         route.cache_creation_input_cost_per_million_usd = None;
         route.cost_tiers.clear();
         let result = gateway
-            .complete(&test_node(), request(extended), &[route], |_| json!({}))
+            .complete(&test_node(), request(extended), &[route])
             .await;
         assert!(
             result
@@ -447,7 +445,7 @@ async fn extended_ttl_without_multiplier_is_refused_under_required_pricing() {
             gateway.budget.require_pricing = true;
             gateway.budget.max_cost_microusd = cap;
             let result = gateway
-                .complete(&test_node(), request(true), &[pricing()], |_| json!({}))
+                .complete(&test_node(), request(true), &[pricing()])
                 .await;
             assert!(
                 result
@@ -524,7 +522,7 @@ async fn missing_ttl_multiplier_falls_back_estimated_under_optional_pricing() {
     assert!(settled.estimated);
     assert_eq!(settled.microusd, 1_700_030);
     gateway
-        .complete(&test_node(), request(true), &[route], |_| json!({}))
+        .complete(&test_node(), request(true), &[route])
         .await
         .expect("optional pricing without a cap keeps dispatching");
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
@@ -630,7 +628,7 @@ async fn requested_cache_policy_rides_with_the_call_and_defaults_stay_absent() {
     let mut extended = request(true);
     extended.cache_write = CacheWritePolicy::Allow;
     gateway
-        .complete(&test_node(), extended, &[pricing()], |_| json!({}))
+        .complete(&test_node(), extended, &[pricing()])
         .await
         .unwrap();
     let event = llm_call_event(&dir);
@@ -656,7 +654,7 @@ async fn requested_cache_policy_rides_with_the_call_and_defaults_stay_absent() {
     let mut forbid = request(false);
     forbid.cache_write = CacheWritePolicy::Forbid;
     gateway
-        .complete(&test_node(), forbid, &[pricing()], |_| json!({}))
+        .complete(&test_node(), forbid, &[pricing()])
         .await
         .unwrap();
     let event = llm_call_event(&dir);
@@ -680,7 +678,7 @@ async fn requested_cache_policy_rides_with_the_call_and_defaults_stay_absent() {
         &journal,
     );
     gateway
-        .complete(&test_node(), request(false), &[pricing()], |_| json!({}))
+        .complete(&test_node(), request(false), &[pricing()])
         .await
         .unwrap();
     let event = llm_call_event(&dir);

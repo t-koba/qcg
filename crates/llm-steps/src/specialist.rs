@@ -163,7 +163,10 @@ pub(crate) async fn execute_specialist_agent(
                 prompt: "",
             },
             Some(local),
-            |_| json!({ "agent": agent_name, "turn": turn }),
+            Some(engine::CompletionContext::Turn {
+                turn,
+                agent: Some(agent_name),
+            }),
         )
         .await?;
         // Failed-attempt usage the gateway settled while reaching this turn

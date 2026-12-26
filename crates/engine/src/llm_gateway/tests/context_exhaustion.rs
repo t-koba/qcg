@@ -79,7 +79,7 @@ async fn context_exhaustion_accounts_once_without_fallback_or_persisting_partial
             request.provider = "exhausted".into();
             request.stream = stream;
             let error = gateway
-                .complete(&test_node(), request, &routes, |_| json!({}))
+                .complete(&test_node(), request, &routes)
                 .await
                 .unwrap_err();
             assert!(matches!(error, StepError::ProviderContextExhausted { .. }));
@@ -131,7 +131,7 @@ async fn context_exhaustion_still_enforces_reported_run_budget_after_accounting(
     let routes = test_routes(&[("exhausted", "test")]);
     // Reported usage exceeds estimated admission and must still enforce the cap.
     let error = gateway
-        .complete(&test_node(), request, &routes, |_| json!({}))
+        .complete(&test_node(), request, &routes)
         .await
         .unwrap_err();
     assert!(matches!(

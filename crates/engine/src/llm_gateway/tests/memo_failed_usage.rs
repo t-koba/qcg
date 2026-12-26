@@ -175,7 +175,7 @@ async fn missing_failed_usage_memo_falls_back_to_provider() {
             request,
             &test_routes(&[("leak", "test")]),
             None,
-            |_| json!({}),
+            None,
         )
         .await
         .expect("a normal historical memo miss should use the provider");
@@ -326,7 +326,7 @@ async fn missing_failed_usage_continuation_memo_refuses_before_dispatch() {
             initial,
             &test_routes(&[("leak", "test")]),
             None,
-            |_| json!({}),
+            None,
         )
         .await
         .expect_err("a historical continuation memo must be refused");
@@ -422,7 +422,7 @@ async fn known_failed_usage_paused_replay_is_unchanged() {
             initial,
             &test_routes(&[("leak", "test")]),
             None,
-            |_| json!({}),
+            None,
         )
         .await
         .expect("a known-charge paused replay must complete");

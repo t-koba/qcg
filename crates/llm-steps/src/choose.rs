@@ -98,7 +98,7 @@ impl StepExecutor for LlmChooseStep {
                 request,
                 pending,
                 Some(local),
-                |_| json!({ "attempt": attempt }),
+                Some(engine::CompletionContext::Attempt(attempt)),
             )
             .await?;
             tokens_total = checked_usage_total(node, tokens_total, &response.usage)?;

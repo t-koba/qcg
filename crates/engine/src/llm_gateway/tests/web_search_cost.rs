@@ -269,9 +269,7 @@ async fn assert_unresolved_search_blocks_replay(
     let mut request = search_request();
     request.provider_web_search = None;
     let error = gateway
-        .complete(&test_node(), request, &[search_pricing(Some(0.5))], |_| {
-            json!({})
-        })
+        .complete(&test_node(), request, &[search_pricing(Some(0.5))])
         .await
         .unwrap_err();
     assert!(error.to_string().contains("unresolved hosted search cost"));
@@ -319,9 +317,7 @@ async fn settled_search(
         budget,
     );
     gateway
-        .complete(&test_node(), request, &[search_pricing(price)], |_| {
-            json!({})
-        })
+        .complete(&test_node(), request, &[search_pricing(price)])
         .await
         .expect(message);
     let event = llm_call_event(&dir);
@@ -396,12 +392,7 @@ async fn unresolved_search_is_journaled_before_failure_and_blocks_required_prici
                     cost_budget(max_cost_microusd, require_pricing),
                 );
                 let result = gateway
-                    .complete(
-                        &test_node(),
-                        search_request(),
-                        &[search_pricing(price)],
-                        |_| json!({}),
-                    )
+                    .complete(&test_node(), search_request(), &[search_pricing(price)])
                     .await;
                 if require_pricing {
                     let message = result.unwrap_err().to_string();
@@ -540,9 +531,7 @@ async fn secret_rejected_completions_account_safely_and_block_unresolved_search_
                 let mut request = search_request();
                 request.stream = stream;
                 let error = gateway
-                    .complete(&test_node(), request, &[search_pricing(price)], |_| {
-                        json!({})
-                    })
+                    .complete(&test_node(), request, &[search_pricing(price)])
                     .await
                     .expect_err("a secret payload must fail even with known search pricing");
                 assert!(error.to_string().contains("secret `token`"), "{error}");
@@ -645,7 +634,6 @@ async fn rejected_delta_drains_completion_and_accounts_once_without_publication(
                     &test_node(),
                     request,
                     &[search_pricing(Some(0.5)), search_pricing(Some(0.5))],
-                    |_| json!({}),
                 ),
             )
             .await
@@ -731,7 +719,6 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
                     &test_node(),
                     request,
                     &[search_pricing(Some(0.5)), search_pricing(Some(0.5))],
-                    |_| panic!("no completed call"),
                 ),
             )
             .await
@@ -911,7 +898,7 @@ async fn anthropic_client_tool_continuation_keeps_search_budget_and_durable_repl
     let gateway = anthropic_gateway(provider, &secrets, &journal, &source_dir, None);
 
     let first_response = gateway
-        .complete(&node, request.clone(), &routes, |_| Value::Null)
+        .complete(&node, request.clone(), &routes)
         .await
         .unwrap();
     assert_eq!(first_response.stop, StopReason::ToolUse);
@@ -927,7 +914,7 @@ async fn anthropic_client_tool_continuation_keeps_search_budget_and_durable_repl
         .messages
         .push(llm::ChatMessage::tool_result("client_1", "done"));
     let completed = gateway
-        .complete(&node, request.clone(), &routes, |_| Value::Null)
+        .complete(&node, request.clone(), &routes)
         .await
         .unwrap();
     assert_eq!(completed.stop, StopReason::EndTurn);
@@ -969,7 +956,7 @@ async fn anthropic_client_tool_continuation_keeps_search_budget_and_durable_repl
         &replay_dir,
         Some(source),
     )
-    .complete(&node, request, &routes, |_| Value::Null)
+    .complete(&node, request, &routes)
     .await
     .unwrap();
     assert_eq!(json!(replay), json!(completed));
@@ -1009,7 +996,7 @@ async fn anthropic_paused_search_resumes_from_the_acknowledged_segment_without_r
     let node = test_node();
     let gateway = anthropic_gateway(provider, &secrets, &journal, &source_dir, None);
     let completed = gateway
-        .complete(&node, request.clone(), &routes, |_| Value::Null)
+        .complete(&node, request.clone(), &routes)
         .await
         .unwrap();
     let payloads = server.join().unwrap();
@@ -1062,10 +1049,7 @@ async fn anthropic_paused_search_resumes_from_the_acknowledged_segment_without_r
         &replay_dir,
         Some(source),
     );
-    let resumed = gateway
-        .complete(&node, request, &routes, |_| Value::Null)
-        .await
-        .unwrap();
+    let resumed = gateway.complete(&node, request, &routes).await.unwrap();
     assert_eq!(server.join().unwrap(), payloads[1..]);
     assert_eq!(json!(resumed), json!(completed));
     assert_eq!(replay_journal.state().budget.cost_microusd, 10_028);
