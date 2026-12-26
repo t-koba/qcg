@@ -1372,7 +1372,7 @@ async fn assert_prefixes_refuse_spend(
         );
         let retry = request_for("fallback", false);
         let refused = replay
-            .complete(&test_node(), retry, &test_routes(&[("fallback", "safe")]))
+            .complete(&test_node(), retry, &test_routes(&[("fallback", "test")]))
             .await
             .expect_err("truncated prefix must still refuse spend");
         assert!(
@@ -1446,7 +1446,7 @@ async fn unrepresentable_failed_usage_journals_liability_and_blocks_fallback() {
     );
     let retry = request_for("fallback", false);
     let refused = replay
-        .complete(&test_node(), retry, &test_routes(&[("fallback", "safe")]))
+        .complete(&test_node(), retry, &test_routes(&[("fallback", "test")]))
         .await
         .expect_err("replayed unresolved liability must refuse admission");
     assert!(

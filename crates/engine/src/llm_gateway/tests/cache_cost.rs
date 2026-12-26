@@ -609,7 +609,7 @@ async fn failed_liability_append_keeps_concurrent_admission_poisoned() {
         vec![],
     );
     let terminal_error = terminal_gateway
-        .complete(&node, test_request(), &routes)
+        .complete(&node, cache_request(), &routes)
         .await
         .expect_err("terminal journals must not dispatch further work");
     assert!(terminal_error.to_string().contains("run is terminal"));
