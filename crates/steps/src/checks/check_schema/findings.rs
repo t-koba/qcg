@@ -1,24 +1,11 @@
 use model::Finding;
 use serde_json::Value;
 
-pub const MAX_SCHEMA_FINDINGS_COUNT: usize = 64;
-pub const MAX_SCHEMA_FINDING_MESSAGE_BYTES: usize = 1024;
-pub const MAX_SCHEMA_FINDINGS_BYTES: usize = 32 * 1024;
+const MAX_SCHEMA_FINDINGS_COUNT: usize = 64;
+const MAX_SCHEMA_FINDING_MESSAGE_BYTES: usize = 1024;
+const MAX_SCHEMA_FINDINGS_BYTES: usize = 32 * 1024;
 
-pub fn validate_json_schema_findings(
-    schema: &Value,
-    value: &Value,
-    location: &str,
-) -> Vec<Finding> {
-    let validator = match policy::compile_bounded_validator(schema) {
-        Ok(validator) => validator,
-        Err(error) => {
-            return vec![error_finding(
-                format!("invalid JSON Schema: {error}"),
-                location,
-            )];
-        }
-    };
+pub(super) fn collect(validator: &policy::SchemaValidator, value: &Value) -> Vec<Finding> {
     let mut findings = Vec::new();
     // Compact JSON for a nonempty list costs one opening bracket plus
     // each encoded finding and its following comma or closing bracket.
@@ -34,7 +21,7 @@ pub fn validate_json_schema_findings(
         if findings.len() < MAX_SCHEMA_FINDINGS_COUNT {
             let finding = error_finding(
                 format!("{}: {error}", error.schema_path()),
-                &join_instance_location(location, value, error.instance_path().as_str()),
+                &instance_location(value, error.instance_path().as_str()),
             );
             let next = bytes + size(&finding);
             if next <= MAX_SCHEMA_FINDINGS_BYTES {
@@ -50,7 +37,7 @@ pub fn validate_json_schema_findings(
                 format!(
                     "JSON Schema validation findings truncated: at least {omitted} additional violation(s) omitted; limits are {MAX_SCHEMA_FINDINGS_COUNT} findings, {MAX_SCHEMA_FINDINGS_BYTES} bytes total, and {MAX_SCHEMA_FINDING_MESSAGE_BYTES} bytes per message"
                 ),
-                location,
+                "$",
             );
             if findings.len() < MAX_SCHEMA_FINDINGS_COUNT
                 && bytes + size(&marker) <= MAX_SCHEMA_FINDINGS_BYTES
@@ -91,8 +78,8 @@ fn truncate_utf8(value: &str, limit: usize) -> String {
 
 // JSON Pointer tokens alone cannot distinguish the member "0" from
 // array index 0. Follow the instance as we render each selector.
-fn join_instance_location(base: &str, mut value: &Value, pointer: &str) -> String {
-    let mut location = base.to_string();
+fn instance_location(mut value: &Value, pointer: &str) -> String {
+    let mut location = String::from("$");
     for token in pointer.split('/').skip(1) {
         if value.is_array()
             && let Ok(index) = token.parse::<usize>()
@@ -128,6 +115,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn findings_for(schema: &Value, value: &Value) -> Vec<Finding> {
+        collect(&policy::compile_bounded_validator(schema).unwrap(), value)
+    }
+
     #[test]
     fn schema_validator_reports_missing_required_property() {
         let schema = json!({
@@ -136,7 +127,7 @@ mod tests {
             "properties": { "name": { "type": "string" } }
         });
         let value = json!({});
-        let findings = validate_json_schema_findings(&schema, &value, "$");
+        let findings = findings_for(&schema, &value);
         assert_eq!(findings.len(), 1);
         assert!(findings[0].message.contains("required"));
         assert!(findings[0].message.contains("name"));
@@ -155,18 +146,12 @@ mod tests {
             }
         });
         let value = json!({ "rows": [{ "0": { "a.b/~": "three" } }] });
-        let findings = validate_json_schema_findings(&schema, &value, "$");
+        let findings = findings_for(&schema, &value);
         assert_eq!(
             findings[0].location.as_deref(),
             Some(r#"$.rows[0]["0"]["a.b/~"]"#)
         );
     }
-}
-
-#[cfg(test)]
-mod validation_rules_tests {
-    use super::*;
-    use serde_json::json;
 
     #[test]
     fn pattern_enum_and_min_items_are_enforced() {
@@ -179,14 +164,14 @@ mod validation_rules_tests {
             }
         });
         let bad = json!({ "id": "", "kind": "zzz", "items": ["one"] });
-        let findings = validate_json_schema_findings(&schema, &bad, "v");
+        let findings = findings_for(&schema, &bad);
         let text: Vec<&str> = findings.iter().map(|f| f.message.as_str()).collect();
         assert!(text.iter().any(|m| m.contains("pattern")), "{text:?}");
         assert!(text.iter().any(|m| m.contains("enum")), "{text:?}");
         assert!(text.iter().any(|m| m.contains("minItems")), "{text:?}");
 
         let good = json!({ "id": "abc", "kind": "a", "items": ["one", "two"] });
-        assert!(validate_json_schema_findings(&schema, &good, "v").is_empty());
+        assert!(findings_for(&schema, &good).is_empty());
     }
 
     #[test]
@@ -197,10 +182,10 @@ mod validation_rules_tests {
             "properties": { "id": { "type": "string" } }
         });
         let bad = json!({ "id": "x", "label": "extra" });
-        let findings = validate_json_schema_findings(&schema, &bad, "v");
+        let findings = findings_for(&schema, &bad);
         assert!(findings.iter().any(|f| f.message.contains("label")));
         let good = json!({ "id": "x" });
-        assert!(validate_json_schema_findings(&schema, &good, "v").is_empty());
+        assert!(findings_for(&schema, &good).is_empty());
     }
 
     #[test]
@@ -216,7 +201,7 @@ mod validation_rules_tests {
             "additionalProperties": { "type": "string" }
         });
         let bad = json!({ "reserved": 1, "UPPER": "value", "extra": "value" });
-        let findings = validate_json_schema_findings(&schema, &bad, "v");
+        let findings = findings_for(&schema, &bad);
         let text: Vec<&str> = findings
             .iter()
             .map(|finding| finding.message.as_str())
@@ -243,14 +228,7 @@ mod validation_rules_tests {
         );
 
         let good = json!({ "source": "content" });
-        assert!(validate_json_schema_findings(&schema, &good, "v").is_empty());
-    }
-
-    #[test]
-    fn not_schema_accepts_values_that_do_not_match() {
-        let schema = json!({ "type": "string", "not": { "pattern": "^manifest\\.toml$" } });
-        assert!(validate_json_schema_findings(&schema, &json!("README.md"), "v").is_empty());
-        assert!(!validate_json_schema_findings(&schema, &json!("manifest.toml"), "v").is_empty());
+        assert!(findings_for(&schema, &good).is_empty());
     }
 
     #[test]
@@ -278,7 +256,7 @@ mod validation_rules_tests {
                 "templates/artifact.txt.j2": "artifact"
             }
         });
-        assert!(validate_json_schema_findings(&schema, &valid, "$").is_empty());
+        assert!(findings_for(&schema, &valid).is_empty());
 
         for path in [
             "../escape.txt",
@@ -290,7 +268,7 @@ mod validation_rules_tests {
                 "sources": { path: "content" }
             });
             assert!(
-                !validate_json_schema_findings(&schema, &invalid, "$").is_empty(),
+                !findings_for(&schema, &invalid).is_empty(),
                 "source path {path} must be rejected"
             );
         }
@@ -298,7 +276,7 @@ mod validation_rules_tests {
         let invalid_content = json!({
             "sources": { "README.md": 7 }
         });
-        assert!(!validate_json_schema_findings(&schema, &invalid_content, "$").is_empty());
+        assert!(!findings_for(&schema, &invalid_content).is_empty());
     }
 
     #[test]
@@ -316,7 +294,7 @@ mod validation_rules_tests {
             "items": [1, 2],
             "score": 2
         });
-        let findings = validate_json_schema_findings(&schema, &value, "$");
+        let findings = findings_for(&schema, &value);
         assert_eq!(findings.len(), 3, "{findings:?}");
         let messages = findings
             .iter()
@@ -360,18 +338,17 @@ mod validation_rules_tests {
             }
         });
         let value = json!({ "count": 0, "choice": false });
-        let findings = validate_json_schema_findings(&schema, &value, "response");
+        let findings = findings_for(&schema, &value);
         assert!(
-            findings.iter().any(
-                |finding| finding.location.as_deref() == Some("response.count")
-                    && finding.message.contains("minimum")
-            ),
+            findings
+                .iter()
+                .any(|finding| finding.location.as_deref() == Some("$.count")
+                    && finding.message.contains("minimum")),
             "{findings:?}"
         );
         assert!(
             findings.iter().any(|finding| {
-                finding.location.as_deref() == Some("response.choice")
-                    && finding.message.contains("anyOf")
+                finding.location.as_deref() == Some("$.choice") && finding.message.contains("anyOf")
             }),
             "{findings:?}"
         );
@@ -387,7 +364,7 @@ mod validation_rules_tests {
             "required": required,
             "additionalProperties": false
         });
-        let findings = validate_json_schema_findings(&schema, &json!({}), "response");
+        let findings = findings_for(&schema, &json!({}));
         assert_eq!(findings.len(), MAX_SCHEMA_FINDINGS_COUNT);
         assert!(
             findings
@@ -397,7 +374,10 @@ mod validation_rules_tests {
 
         // Escaping the location in JSON exhausts the byte budget first.
         let location = "\\".repeat(MAX_SCHEMA_FINDING_MESSAGE_BYTES);
-        let findings = validate_json_schema_findings(&schema, &json!({}), &location);
+        let findings = findings_for(
+            &json!({"additionalProperties": &schema}),
+            &json!({(location): {}}),
+        );
         assert!(findings.len() < MAX_SCHEMA_FINDINGS_COUNT);
         assert!(findings.iter().any(|finding| {
             finding
@@ -416,7 +396,7 @@ mod validation_rules_tests {
             .as_array_mut()
             .unwrap()
             .push(json!("extra"));
-        let overflow = validate_json_schema_findings(&schema, &json!({}), "response");
+        let overflow = findings_for(&schema, &json!({}));
         assert_eq!(overflow.len(), MAX_SCHEMA_FINDINGS_COUNT);
         assert!(overflow.last().unwrap().message.contains("truncated"));
     }

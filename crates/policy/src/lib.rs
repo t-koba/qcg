@@ -55,6 +55,7 @@ pub use destination_decider::{
 };
 pub use host::{is_loopback_host, validate_host};
 pub use ip::{ip_is_denied_when_opted_in, ip_literal};
+pub use jsonschema::Validator as SchemaValidator;
 pub use limits::{
     DEFAULT_ANCHORED_READ_LINES_CEILING, DEFAULT_ANCHORED_READ_WINDOW_LINES,
     DEFAULT_CATALOG_FETCH_TIMEOUT_SECONDS, DEFAULT_DIRECT_MCP_TOOL_VALUE_BYTES,

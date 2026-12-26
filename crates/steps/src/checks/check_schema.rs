@@ -1,10 +1,12 @@
+mod findings;
+
 use crate::common::{
     captured_transform_text, open_package_read, package_file, parse_json, require,
 };
 use async_trait::async_trait;
 use contract::{Contract, NodeDef, ReadIdentity, ReadKind, ReadOwner, ReadRecorder};
-use engine::{StepContext, StepError, StepExecutor, StepOutcome, validate_json_schema_findings};
-use policy::{MAX_JSON_SCHEMA_BYTES, params_schema, string_schema, validate_bounded_json_schema};
+use engine::{StepContext, StepError, StepExecutor, StepOutcome};
+use policy::{MAX_JSON_SCHEMA_BYTES, SchemaValidator, params_schema, string_schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -103,9 +105,9 @@ impl StepExecutor for CheckSchemaStep {
             reads.unsupported();
             StepError::failed(&node.id, format!("invalid JSON: {error}"))
         })?;
-        let schema = load_package_schema(&ctx.run.contract, node, &params.schema, Some(&reads))
+        let validator = load_package_schema(&ctx.run.contract, node, &params.schema, Some(&reads))
             .inspect_err(|_| reads.unsupported())?;
-        let findings = validate_json_schema_findings(&schema, &value, "$");
+        let findings = findings::collect(&validator, &value);
         if findings.is_empty() {
             Ok(StepOutcome::success(Some(
                 json!({ "status": "pass", "source": source }),
@@ -128,7 +130,7 @@ fn load_package_schema(
     node: &NodeDef,
     relative: &str,
     reads: Option<&ReadRecorder>,
-) -> Result<Value, StepError> {
+) -> Result<SchemaValidator, StepError> {
     let path = package_file(contract, node, relative, "schema")?;
     // Resolution can follow an in-package alias. Preserve that ordinary
     // behavior, but do not claim a portable direct-file identity for it.
@@ -150,7 +152,7 @@ fn read_package_schema(
     path: &camino::Utf8Path,
     relative: &str,
     reads: Option<&ReadRecorder>,
-) -> Result<Value, StepError> {
+) -> Result<SchemaValidator, StepError> {
     // `package_file` checks the pathname for useful diagnostics; only this
     // opened-handle no-follow check is authoritative against a swapped leaf.
     let file = open_package_read(node, path, "schema")?;
@@ -184,13 +186,12 @@ fn read_package_schema(
             format!("schema package file `{relative}` is not valid JSON: {error}"),
         )
     })?;
-    validate_bounded_json_schema(&schema).map_err(|error| {
+    policy::compile_bounded_validator(&schema).map_err(|error| {
         StepError::failed(
             &node.id,
             format!("schema package file `{relative}` is invalid or unsafe JSON Schema: {error}"),
         )
-    })?;
-    Ok(schema)
+    })
 }
 
 #[cfg(test)]

@@ -15,9 +15,8 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
     use camino::Utf8PathBuf;
     use contract::Contract;
-    use engine::{StepExecutor, validate_json_schema_findings};
+    use engine::StepExecutor;
     use policy::MAX_JSON_SCHEMA_BYTES;
-    use serde_json::json;
 
     fn workspace_fs(root: &camino::Utf8Path) -> engine::FsGateway {
         engine::FsGateway::new(
@@ -159,18 +158,6 @@ mod tests {
             .validate(&node, &contract)
             .expect("complete valid schema should compile during validation");
         std::fs::remove_dir_all(root).expect("temporary package should be removed");
-    }
-
-    #[test]
-    fn schema_validator_reports_missing_required_property() {
-        let schema = json!({
-            "type": "object",
-            "required": ["name"],
-            "properties": { "name": { "type": "string" } }
-        });
-        let value = json!({});
-        let findings = validate_json_schema_findings(&schema, &value, "$");
-        assert_eq!(findings.len(), 1);
     }
 
     #[test]
