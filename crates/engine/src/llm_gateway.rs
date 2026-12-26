@@ -828,6 +828,7 @@ mod tests {
         fn capabilities(&self) -> Capabilities {
             Capabilities {
                 web_search: true,
+                streaming: true,
                 ..Default::default()
             }
         }
@@ -958,6 +959,32 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn precanceled_chat_neither_dispatches_nor_creates_search_liability() {
+        let dir = test_dir("cancel-before-chat");
+        let journal = test_journal(&dir, "cancel-before-chat");
+        let secrets = SecretStore::default();
+        let provider = Arc::new(PauseThenFailProvider {
+            calls: Default::default(),
+        });
+        let gateway = test_gateway(provider.clone(), &secrets, &journal);
+        gateway.cancellation.cancel();
+        for stream in [false, true] {
+            let mut request = paused_search_request();
+            request.stream = stream;
+            let error = gateway
+                .complete(&test_node(), request, &test_routes(&[("leak", "test")]))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, StepError::Cancelled));
+            assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(!journal.state().budget.unresolved_search_cost);
+        }
+        drop(gateway);
+        drop(journal);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

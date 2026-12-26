@@ -282,9 +282,10 @@ ordinary backoff can be longer, and a zero candidate adds none. Fallback and
 guards never wait for this delay. Each decision also carries a
 nullable `guard` (`attempt_limit`, `circuit_open`, `terminal_error`,
 `stream_emitted`, `admission_rejected`). Rule indexes are zero-based in the provider registry row.
-The gateway uses `admission_rejected` when a step or run budget blocks a
-same-route retry, including when known failed-attempt usage leaves insufficient
-budget; that attempt is not dispatched. A gateway cancellation uses a null
+The gateway uses `admission_rejected` when a step or run budget or cancellation
+blocks a same-route retry; that attempt is not dispatched. If cancellation
+wins before the first provider poll, dispatch is `not_sent`. A gateway
+cancellation uses a null
 `attempt`: it cannot distinguish backoff from an active
 next attempt, and must not invent a dispatch count. A gateway
 partial-stream wrapper retains the router's attempt rather than adding one.

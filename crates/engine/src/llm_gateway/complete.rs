@@ -593,6 +593,10 @@ impl<'a> LlmGateway<'a> {
                 Ok(()) => {
                     let admission_request = routed_request.clone();
                     let admission = trace.observer_with_admission(|_, usage| {
+                        // A zero-delay retry may start within the same poll.
+                        if self.cancellation.is_cancelled() {
+                            return Err(StepError::Cancelled);
+                        }
                         if let Some(limit) = route_limit {
                             let retries = trace.failed_retry_tokens().map_err(|_| {
                                 StepError::failed(&node.id, "LLM token accounting overflowed")
@@ -1183,6 +1187,34 @@ impl<'a> LlmGateway<'a> {
         Ok(fallback)
     }
 
+    async fn run_chat_transport<T>(
+        &self,
+        guarded_search: bool,
+        operation: impl Future<Output = Result<T, LlmError>>,
+    ) -> Result<T, LlmError> {
+        // Before the first poll we can prove the provider never received the
+        // request. After that, cancellation alone cannot rule out a charge.
+        let mut started = false;
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => {}
+            result = async {
+                started = true;
+                operation.await
+            } => return result,
+        }
+        let mut error = LlmError {
+            message: "LLM call canceled".into(),
+            kind: LlmErrorKind::Canceled,
+            unresolved_hosted_search: started && guarded_search,
+            ..Default::default()
+        };
+        if !started {
+            error.facts.dispatch = llm::RequestDispatch::NotSent;
+        }
+        Err(error)
+    }
+
     async fn complete_route(
         &self,
         node: &NodeDef,
@@ -1190,89 +1222,73 @@ impl<'a> LlmGateway<'a> {
         observer: llm::RetryAdmission<'_>,
         acc: &mut StreamAccumulator,
     ) -> Result<ChatResponse, LlmError> {
-        let unresolved_hosted_search = request.provider_web_search.is_some()
+        let guarded_search = request.provider_web_search.is_some()
             && self
                 .provider
                 .hosted_search_dispatch_guard(&request.provider);
         if !request.stream {
-            return tokio::select! {
-                _ = self.cancellation.cancelled() => Err(LlmError {
-                    message: "LLM call canceled".into(),
-                    kind: LlmErrorKind::Canceled,
-                    unresolved_hosted_search,
-                    ..Default::default()
-                }),
-                response = self.provider.complete_observed(request, observer) => response,
-            };
+            return self
+                .run_chat_transport(
+                    guarded_search,
+                    self.provider.complete_observed(request, observer),
+                )
+                .await;
         }
         let provider_id = request.provider.clone();
         let model_id = request.model.clone();
         let (events, mut receiver) = tokio::sync::mpsc::channel(LLM_STREAM_CHANNEL_CAPACITY);
-        let stream = self.provider.stream_observed(request, events, observer);
+        let stream = self.run_chat_transport(
+            guarded_search,
+            self.provider.stream_observed(request, events, observer),
+        );
         tokio::pin!(stream);
         let record = |event, acc: &mut StreamAccumulator| {
             self.record_stream_event(node, &provider_id, &model_id, event, acc)
         };
-        loop {
+        let result = loop {
             tokio::select! {
-                _ = self.cancellation.cancelled() => {
-                    // Cancellation can beat a buffered completion, even before rejection;
-                    // drain queued events first so available usage is settled before aborting.
-                    receiver.close();
-                    while let Ok(event) = receiver.try_recv() {
-                        record(event, acc)?;
-                    }
-                    if let Some(response) = acc.response.take() {
-                        acc.canceled = true;
-                        return Ok(response);
-                    }
-                    return Err(LlmError {
-                        message: "LLM stream canceled".into(),
-                        kind: LlmErrorKind::Canceled,
-                    unresolved_hosted_search,
-                    ..Default::default()
-                    });
-                }
-                result = &mut stream => {
-                    let canceled = result
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| error.kind == LlmErrorKind::Canceled);
-                    receiver.close();
-                    while let Ok(event) = receiver.try_recv() {
-                        record(event, acc)?;
-                    }
-                    if acc.rejection.is_some() && let Some(response) = acc.response.take() {
-                        acc.canceled = canceled;
-                        return Ok(response);
-                    }
-                    if let Err(error) = result {
-                        if acc.index > 0 {
-                            return Err(LlmError {
-                                message: format!(
-                                    "LLM stream failed after {} emitted deltas; route fallback is unsafe: {error}", acc.index
-                                ),
-                                kind: LlmErrorKind::PartialStream,
-                                facts: error.facts,
-                                failed_usage: error.failed_usage,
-                                unresolved_hosted_search: error.unresolved_hosted_search,
-                                ..Default::default()
-                            });
-                        }
-                        return Err(error);
-                    }
-                    return acc.response.take().ok_or_else(|| LlmError::new("LLM stream ended without a completed response"));
-                }
-                event = receiver.recv() => {
-                    match event {
-                        Some(event) => record(event, acc)?,
-                        None => {
-                            return acc.response.take().ok_or_else(|| LlmError::new("LLM stream channel closed before completion"));
-                        }
-                    }
+                biased;
+                result = &mut stream => break result,
+                event = receiver.recv() => match event {
+                    Some(event) => record(event, acc)?,
+                    None => break Ok(()),
                 }
             }
+        };
+        // A completion can already be buffered when cancellation or a
+        // terminal failure wins. Settle it before surfacing a rejection.
+        receiver.close();
+        while let Ok(event) = receiver.try_recv() {
+            record(event, acc)?;
         }
+        let canceled = result
+            .as_ref()
+            .is_err_and(|error| error.kind == LlmErrorKind::Canceled);
+        if (canceled || acc.rejection.is_some())
+            && let Some(response) = acc.response.take()
+        {
+            acc.canceled = canceled;
+            return Ok(response);
+        }
+        if let Err(error) = result {
+            if !canceled && acc.index > 0 {
+                return Err(LlmError {
+                    message: format!(
+                        "LLM stream failed after {} emitted deltas; route fallback is unsafe: {error}",
+                        acc.index
+                    ),
+                    kind: LlmErrorKind::PartialStream,
+                    facts: error.facts,
+                    failed_usage: error.failed_usage,
+                    unresolved_hosted_search: error.unresolved_hosted_search,
+                    ..Default::default()
+                });
+            }
+            return Err(error);
+        }
+        acc.response
+            .take()
+            .ok_or_else(|| LlmError::new("LLM stream ended without a completed response"))
     }
 
     /// Scan events before publication, withholding any unverified suffix.

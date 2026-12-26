@@ -34,7 +34,8 @@ equality remain accepted; explicit flow retries start fresh step allowances.
 failed attempts alongside the configured limit (`max_tokens_total`).
 Each fallback must fit the budget at its own rates, even when the previous
 route reported no usage. `fallback_taken` means the next route was selected,
-not that a request was sent.
+not that a request was sent. Canceling before a chat request starts now
+prevents dispatch without recording a possible hosted search charge.
 Step annotations can no longer overwrite provider or usage fields.
 `qcg docs run-events` now lists optional fields and distinguishes the two
 `context_compacted` payloads. Frontend API checks use the live Rust schema

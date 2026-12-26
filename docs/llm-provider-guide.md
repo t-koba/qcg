@@ -1127,9 +1127,11 @@ remains `retry`; it means the candidate is used as a backoff floor, not that it
 adds wait (a zero candidate or larger ordinary backoff may add none). Decisions
 also carry any mechanism guard (`attempt_limit`, `circuit_open`, `terminal_error`,
 `stream_emitted`, `admission_rejected`). The gateway uses `admission_rejected`
-when a step or run budget blocks a same-route retry, including when known
-failed-attempt usage leaves insufficient budget. A gateway cancellation uses a
-null attempt because cancellation during backoff versus an active attempt
+when cancellation or a step or run budget blocks a same-route retry.
+Cancellation before the
+provider starts prevents chat dispatch and creates no hosted search liability.
+Once started, a canceled search can still be billable. A gateway cancellation
+uses a null attempt because cancellation during backoff versus an active attempt
 cannot be distinguished there; it never invents an additional dispatched attempt.
 These observation events
 follow the configured audit policy. They contain no request body, endpoint,
