@@ -128,8 +128,15 @@ impl LlmGateway<'_> {
             return Ok(None);
         };
         let restored = (|| {
-            let record: MemoRecord =
+            let mut record: MemoRecord =
                 serde_json::from_value(read_model_state(&source.metadata, &name)?)?;
+            // A memo must already hold the exact answer screened by the provider.
+            if record.response.coalesce_text() {
+                return Err(StepError::failed(
+                    &node.id,
+                    "memo contains unassembled response text",
+                ));
+            }
             self.scan_response(node, &record.response)?;
             self.record_response(
                 node,

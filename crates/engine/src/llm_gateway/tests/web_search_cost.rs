@@ -84,14 +84,14 @@ impl LlmProvider for SearchProvider {
             }
         }
         Ok(ChatResponse {
-            content: vec![ChatContent::Text(
-                if self.reject_response && !request.stream {
-                    "secret-value"
-                } else {
-                    "ok"
-                }
-                .into(),
-            )],
+            content: if self.reject_response && !request.stream {
+                vec![
+                    ChatContent::Text("secret-".into()),
+                    ChatContent::Text("value".into()),
+                ]
+            } else {
+                vec![ChatContent::Text("o".into()), ChatContent::Text("k".into())]
+            },
             usage: TokenUsage {
                 input: 100,
                 output: 10,
@@ -315,10 +315,11 @@ async fn settled_search(
         &journal,
         budget,
     );
-    gateway
+    let response = gateway
         .complete(&test_node(), request, &[search_pricing(price)])
         .await
         .expect(message);
+    assert!(matches!(response.content.as_slice(), [ChatContent::Text(text)] if text == "ok"));
     let event = llm_call_event(&dir);
     (dir, journal, event)
 }

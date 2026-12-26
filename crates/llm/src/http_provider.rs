@@ -600,7 +600,7 @@ impl HttpProvider {
     }
 
     async fn send(&self, payload: Value, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
-        let mut value = self.send_json(payload, &req.model).await?;
+        let (mut value, credential) = self.send_json(payload, &req.model).await?;
         let search = req.provider_web_search.is_some();
         let billing = self.spec.web_search_billing.unwrap_or_default();
         match self.spec.api {
@@ -614,6 +614,19 @@ impl HttpProvider {
                 return Err(LlmError::new("system_one requires typed decisions"));
             }
         }
+        .and_then(|mut response| {
+            if response.coalesce_text()
+                && let Some(key) = credential.as_deref().filter(|key| !key.is_empty())
+                && response.content.iter().any(
+                    |part| matches!(part, crate::ChatContent::Text(text) if text.contains(key)),
+                )
+            {
+                return Err(LlmError::new(
+                    self.message("response contained its configured credential"),
+                ));
+            }
+            Ok(response)
+        })
         .map_err(|mut error| {
             // Only screened successful HTTP bodies reach here. Validate the
             // counters independently when output parsing or sealing failed.
@@ -742,7 +755,11 @@ impl HttpProvider {
         Ok(payload)
     }
 
-    async fn send_json(&self, payload: Value, model: &str) -> Result<Value, LlmError> {
+    async fn send_json(
+        &self,
+        payload: Value,
+        model: &str,
+    ) -> Result<(Value, Option<String>), LlmError> {
         let (response, credential) = self.send_request(payload, model).await?;
         let body = read_body_bounded(response, self.response_body_limit_bytes)
             .await
@@ -765,6 +782,7 @@ impl HttpProvider {
             ));
         }
         self.screened_json(&body, credential.as_deref(), "response")?
+            .map(|value| (value, credential))
             .map_err(|error| {
                 LlmError::invalid_response(
                     self.message(format_args!("returned invalid JSON: {error}")),
@@ -880,11 +898,12 @@ impl HttpProvider {
                     break response;
                 }
             };
-            let response = if self.spec.api == ApiFlavor::AnthropicMessages {
+            let mut response = if self.spec.api == ApiFlavor::AnthropicMessages {
                 crate::anthropic::seal_response(req, response)?
             } else {
                 response
             };
+            response.coalesce_text();
             if credential.as_deref().is_some_and(|key| {
                 !key.is_empty()
                     && json_contains_credential(
@@ -1020,7 +1039,7 @@ impl LlmProvider for HttpProvider {
                 self.spec.decision_model_in_body,
                 self.spec.decision_input_wrapper,
             );
-            let value = self.send_json(payload, &req.model).await?;
+            let (value, _) = self.send_json(payload, &req.model).await?;
             let response =
                 crate::parse_decision_response(value, self.spec.decision_response_wrapper)?;
             response.validate(&req)?;
@@ -1556,10 +1575,27 @@ mod loopback_stream_tests {
             .await;
         let (published, completed) = collect_text(&mut receiver);
         let _ = server.join();
+        // Direct replies have no delta gate. Even independently clean blocks
+        // must not assemble into the configured credential.
+        let (base_url, server) = spawn_json_response(
+            r#"{"content":[{"type":"text","text":"canary-"},{"type":"text","text":"credential-12345"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":3}}"#,
+        );
+        let mut provider = loopback_anthropic_provider(base_url);
+        provider.spec.api_key_env = Some("TEST_LOOPBACK_CRED_SPLIT".into());
+        let mut request = sample_stream_request();
+        request.stream = false;
+        let direct = provider.complete(request).await;
+        server.join().unwrap();
         // SAFETY: the start-of-test ENV_LOCK guard is still held.
         unsafe {
             std::env::remove_var("TEST_LOOPBACK_CRED_SPLIT");
         }
+        let error = direct.expect_err("split credential must fail the direct response");
+        assert_eq!(
+            error.to_string(),
+            "loopback provider response contained its configured credential"
+        );
+        assert_eq!(error.failed_usage.unwrap().output, 3);
         let error = result.expect_err("split credential must fail the stream");
         assert_eq!(
             error.to_string(),

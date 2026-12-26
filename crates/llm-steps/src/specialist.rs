@@ -1,7 +1,7 @@
 use api::{GuardrailStage, ToolCallErrorCode, ToolCallPhase, ToolCallStatus};
 use contract::{LlmRequestPolicy, NodeDef, ToolDecl};
 use engine::{ResultExt, StepContext, StepError};
-use llm::{ChatContent, ChatMessage, ChatToolCall};
+use llm::ChatMessage;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -178,16 +178,7 @@ pub(crate) async fn execute_specialist_agent(
             .saturating_add(failed_usage.output);
         let stop = response.stop;
         let provider_state = response.provider_state;
-        let mut text_parts = Vec::new();
-        let mut tool_calls = Vec::new();
-        for content in response.content {
-            match content {
-                ChatContent::Text(text) => text_parts.push(text),
-                ChatContent::ToolCall { id, name, args } => {
-                    tool_calls.push(ChatToolCall { id, name, args });
-                }
-            }
-        }
+        let (text, tool_calls) = crate::prompting::agent_content(response.content);
         if tokens_total > max_tokens_total {
             let error = local_exhaustion(
                 &node.id,
@@ -218,8 +209,6 @@ pub(crate) async fn execute_specialist_agent(
             return Err(error);
         }
         if tool_calls.is_empty() {
-            let text = text_parts.join("\n");
-            scan_llm_text(ctx, node, &text)?;
             let value = match parse_agent_final(&text, output_schema.as_ref().map(|s| &s.validator))
             {
                 Ok(value) => value,
@@ -295,10 +284,7 @@ pub(crate) async fn execute_specialist_agent(
             };
             messages.push(ChatMessage::provider_state(items));
         } else {
-            messages.push(ChatMessage::assistant_tool_calls(
-                text_parts.join("\n"),
-                tool_calls.clone(),
-            ));
+            messages.push(ChatMessage::assistant_tool_calls(text, tool_calls.clone()));
         }
         for call in tool_calls {
             let tool_started = Instant::now();

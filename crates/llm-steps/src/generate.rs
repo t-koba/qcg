@@ -47,7 +47,7 @@ impl StepExecutor for LlmGenerateStep {
     }
 
     fn continuation_semantics_version(&self) -> Option<&'static str> {
-        Some("llm.generate-v1")
+        Some("llm.generate-v2")
     }
 
     fn params_schema(&self) -> Option<Value> {

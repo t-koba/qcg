@@ -8,7 +8,7 @@ use checkpoint::{
 };
 use contract::{AgentFailureAction, AgentFailureCode, Contract, NodeDef, ToolDecl};
 use engine::{ResultExt, StepContext, StepError, StepExecutor, StepOutcome};
-use llm::{ChatContent, ChatMessage, ChatToolCall, LlmRuntime};
+use llm::{ChatMessage, ChatToolCall, LlmRuntime};
 use model::NodePath;
 use policy::{McpAuthorizationAction, params_schema, string_array_schema, string_schema};
 use serde::{Deserialize, Serialize};
@@ -283,7 +283,7 @@ impl StepExecutor for LlmAgentStep {
                 return Err(error);
             }
             let AgentModelReply {
-                text_parts,
+                text,
                 tool_calls,
                 stop,
                 provider_state: mut next_provider_state,
@@ -306,7 +306,6 @@ impl StepExecutor for LlmAgentStep {
                 },
             )
             .await?;
-            let text = text_parts.join("\n");
             match handle_agent_reply(
                 ctx,
                 node,
@@ -896,10 +895,10 @@ struct AgentModelTurn<'a> {
     resumed_call: Option<ChatToolCall>,
 }
 
-/// What one model turn produced: the reply's text parts and tool calls, its
+/// What one model turn produced: the reply's text and tool calls, its
 /// stop reason and provider state, and the MCP offers the request carried.
 struct AgentModelReply<'a> {
-    text_parts: Vec<String>,
+    text: String,
     tool_calls: Vec<ChatToolCall>,
     stop: llm::StopReason,
     provider_state: Option<Value>,
@@ -928,11 +927,11 @@ async fn complete_agent_turn<'a>(
         resumed_call,
     } = turn;
     let mut offered_mcp = BTreeMap::new();
-    let (text_parts, tool_calls, stop, provider_state) = if let Some(resumed_call) = resumed_call {
+    let (text, tool_calls, stop, provider_state) = if let Some(resumed_call) = resumed_call {
         // Execute the exact stored call without asking the model
         // to regenerate it (A06/A07/E08).
         (
-            Vec::new(),
+            String::new(),
             vec![resumed_call],
             llm::StopReason::ToolUse,
             None,
@@ -985,20 +984,11 @@ async fn complete_agent_turn<'a>(
 
         let stop = response.stop;
         let provider_state = response.provider_state;
-        let mut text_parts = Vec::new();
-        let mut tool_calls = Vec::new();
-        for content in response.content {
-            match content {
-                ChatContent::Text(text) => text_parts.push(text),
-                ChatContent::ToolCall { id, name, args } => {
-                    tool_calls.push(ChatToolCall { id, name, args });
-                }
-            }
-        }
-        (text_parts, tool_calls, stop, provider_state)
+        let (text, tool_calls) = crate::prompting::agent_content(response.content);
+        (text, tool_calls, stop, provider_state)
     };
     Ok(AgentModelReply {
-        text_parts,
+        text,
         tool_calls,
         stop,
         provider_state,

@@ -209,6 +209,28 @@ pub struct ChatResponse {
 }
 
 impl ChatResponse {
+    /// Assemble the visible answer in provider order before screening or reuse.
+    /// Returns true when multiple blocks were joined. Tool calls retain
+    /// their order and the lossless provider state is never rewritten.
+    pub fn coalesce_text(&mut self) -> bool {
+        let mut parts = self.content.iter_mut().filter_map(|item| match item {
+            ChatContent::Text(text) => Some(text),
+            ChatContent::ToolCall { .. } => None,
+        });
+        let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+            return false;
+        };
+        first.push_str(second);
+        for text in parts {
+            first.push_str(text);
+        }
+        let mut seen = false;
+        self.content.retain(|item| {
+            !matches!(item, ChatContent::Text(_)) || !std::mem::replace(&mut seen, true)
+        });
+        true
+    }
+
     pub(crate) fn new(content: Vec<ChatContent>, usage: TokenUsage, stop: StopReason) -> Self {
         Self {
             content,

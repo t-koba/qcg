@@ -1148,6 +1148,11 @@ remain unknown, so retries/fallback are not an upstream spending guarantee.
 
 ### Budget and fallback policy guidance
 
+Final answer text blocks are concatenated in provider order without adding
+separators. The assembled answer is screened before use or memoization;
+tool calls and provider replay state remain separate. A memo with multiple
+unassembled text blocks cannot be reused.
+
 Mechanism enforces, policy chooses. qcg enforces run-wide `[budget]`
 (`max_steps`, `max_tokens`, `max_cost_usd`, `max_elapsed_seconds`), static
 ordered `fallback_models` (at most 8, only when provider policy selects

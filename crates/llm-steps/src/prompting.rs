@@ -1225,6 +1225,21 @@ fn unwrap_text_wrapped(value: Value, validator: Option<&SchemaValidator>) -> Res
     Ok(value)
 }
 
+/// The gateway has already assembled and screened a single answer.
+pub(crate) fn agent_content(content: Vec<ChatContent>) -> (String, Vec<llm::ChatToolCall>) {
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    for item in content {
+        match item {
+            ChatContent::Text(answer) => text = answer,
+            ChatContent::ToolCall { id, name, args } => {
+                calls.push(llm::ChatToolCall { id, name, args })
+            }
+        }
+    }
+    (text, calls)
+}
+
 pub(crate) fn response_text(content: Vec<ChatContent>) -> Result<String, StepError> {
     content
         .into_iter()

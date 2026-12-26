@@ -20,6 +20,8 @@ private argument values into discarded diagnostics.
 
 ## Providers and accounting
 
+Generation keeps all answer text blocks in order, without inserting line
+breaks into split JSON strings. The combined text is screened before use.
 Anthropic structured responses use the single `response` tool input rather
 than accompanying prose. Missing inputs and competing calls are rejected.
 

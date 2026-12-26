@@ -722,7 +722,7 @@ impl<'a> LlmGateway<'a> {
         let acc = std::mem::take(&mut segment.acc);
         let received = &mut *segment.received;
         let failed_usage = &mut segment.failed_usage;
-        let response = match result {
+        let mut response = match result {
             Ok(response) => response,
             Err(mut error) => {
                 // Only TextDelta and Completed reach record_stream_event;
@@ -997,6 +997,7 @@ impl<'a> LlmGateway<'a> {
         }
         // Rejected payloads are still billable; report the scan after journaling.
         if response.stop != llm::StopReason::ModelContextWindowExceeded {
+            response.coalesce_text();
             self.scan_response(node, &response)?;
         }
         if self.budget.require_pricing && web_search.is_some() && search_cost.is_none() {
@@ -1424,7 +1425,7 @@ impl<'a> LlmGateway<'a> {
                 acc.published_tail = trimmed;
             }
             ChatStreamEvent::Completed {
-                response: completed,
+                response: mut completed,
             } => {
                 if acc.rejection.is_none()
                     && !self.secrets.is_empty()
@@ -1433,6 +1434,7 @@ impl<'a> LlmGateway<'a> {
                     // Final gate: withheld suffix stays unpublished and visible
                     // prefixes were jointly verified, so nothing recoverable remains.
                     // Rejected completions still need accounting via the common path.
+                    completed.coalesce_text();
                     if self.scan_response(node, &completed).is_err() {
                         acc.response = Some(completed);
                         return Ok(());
