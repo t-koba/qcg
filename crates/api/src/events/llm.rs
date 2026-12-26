@@ -269,7 +269,7 @@ pub struct LlmRouteFailedEventData {
     pub kind: LlmRouteFailureKind,
     #[serde(default)]
     pub retry_decisions: Vec<model::RetryDecision>,
-    /// Whether this invocation advanced to the next declared route.
+    /// Whether the next declared route was selected, not whether it was dispatched.
     #[serde(default)]
     pub fallback_taken: bool,
     /// Zero-based index into the declared route list (0 is the primary route).

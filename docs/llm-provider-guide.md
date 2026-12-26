@@ -1115,7 +1115,8 @@ it never silently removes an unsupported parameter.
 `llm_call.retry_decisions` retains failed attempts preceding a successful call,
 including decisions on the decision API. `llm_route_failed.retry_decisions`
 retains them for a failed route, and `fallback_taken` states whether this
-invocation advanced to another declared route. Each decision carries its kind,
+invocation selected the next declared route. Budget or capability checks can
+still block dispatch. Each decision carries its kind,
 facts, attempt, stream flag, requested/effective actions, source (`default` or
 `rule:<zero-based index>`, or `gateway` for a gateway terminal guard), the observed
 sanitized `provider_code`, raw `retry_after_observed_secs`, and policy-bounded
@@ -1126,7 +1127,7 @@ remains `retry`; it means the candidate is used as a backoff floor, not that it
 adds wait (a zero candidate or larger ordinary backoff may add none). Decisions
 also carry any mechanism guard (`attempt_limit`, `circuit_open`, `terminal_error`,
 `stream_emitted`, `admission_rejected`). The gateway uses `admission_rejected`
-when run-level spend admission refuses a same-route retry, including when known
+when a step or run budget blocks a same-route retry, including when known
 failed-attempt usage leaves insufficient budget. A gateway cancellation uses a
 null attempt because cancellation during backoff versus an active attempt
 cannot be distinguished there; it never invents an additional dispatched attempt.

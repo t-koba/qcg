@@ -282,7 +282,7 @@ ordinary backoff can be longer, and a zero candidate adds none. Fallback and
 guards never wait for this delay. Each decision also carries a
 nullable `guard` (`attempt_limit`, `circuit_open`, `terminal_error`,
 `stream_emitted`, `admission_rejected`). Rule indexes are zero-based in the provider registry row.
-The gateway uses `admission_rejected` when run-level spend admission refuses a
+The gateway uses `admission_rejected` when a step or run budget blocks a
 same-route retry, including when known failed-attempt usage leaves insufficient
 budget; that attempt is not dispatched. A gateway cancellation uses a null
 `attempt`: it cannot distinguish backoff from an active
@@ -313,14 +313,18 @@ zero.
 
 `llm_route_failed.attempt` remains the one-based route position, not an internal
 transport-attempt count. `fallback_index` is its zero-based equivalent;
-`routes_total` counts declared routes. `fallback_taken` is true only when this
-invocation advances to the next declared route; `next_route` with no remaining
-route still fails. A fallback can itself refuse dispatch during capability
-revalidation. Once any stream event has been forwarded, a mechanism guard
+`routes_total` counts declared routes. `fallback_taken` means the gateway
+selected the next declared route, not that it sent a request. The gateway
+records this choice when settling the failed attempt. Budget admission or
+capability checks can still stop dispatch. A `next_route` decision with no
+remaining route sets `fallback_taken` to false.
+
+Once any stream event has been forwarded, a mechanism guard
 refuses both retry and fallback regardless of policy. Ordinary route failures
 are observation events subject to the contract's audit configuration, not
-completion or continuation authorization. A failure with `web_search` liability
-(as described below) is instead durable budget state and cannot be filtered. See the provider guide's
+completion or continuation authorization. Failures with known token usage or
+`web_search` liability are durable budget state and cannot be filtered.
+See the provider guide's
 [transport policy](llm-provider-guide.md#transport-retry-and-route-policy) for
 defaults, matching, bounds, and duplicate-dispatch uncertainty.
 

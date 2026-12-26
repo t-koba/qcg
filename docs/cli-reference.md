@@ -232,7 +232,9 @@ JSON event output go to stdout.
   step behavior matches. If only the terminal status differs, it reports that
   instead. Terminal runs with unresolved external effects remain flagged: the
   comparison never implies that an external effect stopped. It compares what
-  was recorded, not unobserved execution behavior.
+  was recorded, not unobserved execution behavior. For example, a failed
+  route's `fallback_taken` contributes the selection of the next route to
+  the comparison, not evidence that the provider received a request.
   Observations show only safe event metadata. For a differing observation,
   `payload_changed` is `true` in JSON only if both sides have the same event
   kind, comparable payloads, and those payloads differ; lifecycle-kind changes

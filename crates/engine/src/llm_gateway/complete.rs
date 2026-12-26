@@ -270,7 +270,7 @@ impl<'a> LlmGateway<'a> {
             Err(error) => {
                 let inference = inference.filter(|_| trace.proves_dispatch(&error));
                 let error = trace.finish_error(self.provider.as_ref(), error, false);
-                self.record_route_failure(node, routes, 0, &error, false, inference, None, &[])?;
+                self.settle_route_failure(node, routes, 0, &error, false, inference, None, &[])?;
                 if error.kind == LlmErrorKind::Canceled {
                     return Err(StepError::Cancelled);
                 }
@@ -686,7 +686,7 @@ impl<'a> LlmGateway<'a> {
                     error.failed_usage = usage;
                     let error = trace.finish_error(self.provider.as_ref(), error, request.stream);
                     let admission_error = trace.take_admission_error();
-                    self.record_route_failure(
+                    let fallback = self.settle_route_failure(
                         node,
                         routes,
                         attempt,
@@ -707,9 +707,9 @@ impl<'a> LlmGateway<'a> {
                     if canceled {
                         return Err(StepError::Cancelled);
                     }
-                    if !error.allows_next_route() || attempt + 1 == routes.len() {
+                    let Some(next) = fallback else {
                         return Err(error).step_err(&node.id);
-                    }
+                    };
                     // Settled failed usage joins the run budget; a fallback must
                     // not dispatch past an exhausted budget. Admit the next
                     // route with transfer semantics: the segment-held estimate
@@ -724,7 +724,6 @@ impl<'a> LlmGateway<'a> {
                             limit.after(&failed_usage).admit(node)?;
                         }
                         self.check_budget()?;
-                        let next = &routes[attempt + 1];
                         let mut next_request = request.clone();
                         next_request.provider.clone_from(&next.provider);
                         next_request.model.clone_from(&next.model);
@@ -1035,30 +1034,32 @@ impl<'a> LlmGateway<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_route_failure(
+    fn settle_route_failure<'r>(
         &self,
         node: &NodeDef,
-        routes: &[ModelRef],
+        routes: &'r [ModelRef],
         index: usize,
         error: &LlmError,
         unknown_search: bool,
         inference: Option<LlmInferenceEventData>,
         retention: Option<llm::CacheRetention>,
         attempt_usages: &[llm::TokenUsage],
-    ) -> Result<(), StepError> {
+    ) -> Result<Option<&'r ModelRef>, StepError> {
         let route = &routes[index];
         let attempt = index + 1;
-        let routes_total = routes.len();
+        // Journal the same selection that goes to admission. Its dispatch
+        // cannot be known until after this attempt's charges settle.
+        let fallback = routes.get(attempt).filter(|_| error.allows_next_route());
         let mut event = json!({
             "node": node.id,
             "provider": route.provider,
             "model": route.model,
             "attempt": attempt,
             "fallback_index": index,
-            "routes_total": routes_total,
+            "routes_total": routes.len(),
             "kind": error.kind,
             "retry_decisions": error.decisions,
-            "fallback_taken": attempt < routes_total && error.allows_next_route(),
+            "fallback_taken": fallback.is_some(),
         });
         if let Some(inference) = inference {
             event["inference"] = json!(inference);
@@ -1194,7 +1195,7 @@ impl<'a> LlmGateway<'a> {
             lock_reservations(self.journal)
                 .finish_unresolved_cost_write(tracked, liability_durable);
             route_result?;
-            return Ok(());
+            return Ok(fallback);
         }
         // Ordinary failures remain optional audit records; a usage-bearing
         // failure or search liability settles into the run budget and must
@@ -1205,7 +1206,7 @@ impl<'a> LlmGateway<'a> {
             self.journal.event("llm_route_failed", event)
         }
         .step_err(&node.id)?;
-        Ok(())
+        Ok(fallback)
     }
 
     async fn complete_route(

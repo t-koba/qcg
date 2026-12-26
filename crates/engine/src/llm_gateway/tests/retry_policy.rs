@@ -1090,6 +1090,8 @@ async fn failed_usage_blocks_fallback_once_budget_is_exhausted() {
     );
     let failures = route_failure_events(&dir);
     assert_eq!(failures.len(), 1);
+    // The next route was selected, but admission stopped its dispatch.
+    assert_eq!(failures[0]["fallback_taken"], true);
     assert_eq!(failures[0]["tokens"]["input"], 100);
     let budget = journal.state().budget;
     assert_eq!(

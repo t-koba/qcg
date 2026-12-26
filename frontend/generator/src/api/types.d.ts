@@ -838,7 +838,7 @@ type QcgModel78 = {
      */
     fallback_index: number;
     /**
-     * Whether this invocation advanced to the next declared route.
+     * Whether the next declared route was selected, not whether it was dispatched.
      */
     fallback_taken: boolean;
     /**

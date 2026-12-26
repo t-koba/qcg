@@ -2445,7 +2445,7 @@
           },
           "fallback_taken": {
             "default": false,
-            "description": "Whether this invocation advanced to the next declared route.",
+            "description": "Whether the next declared route was selected, not whether it was dispatched.",
             "type": "boolean"
           },
           "inference": {
