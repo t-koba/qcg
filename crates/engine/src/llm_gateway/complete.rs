@@ -10,6 +10,51 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+/// Snapshot of the caller's allowance. Only known usage counts here; the
+/// run-wide reservation and durable settlement remain independent.
+#[derive(Clone, Copy)]
+pub struct LocalTokenBudget<'a> {
+    pub used: u64,
+    pub allowed: u64,
+    pub message: &'a str,
+}
+
+impl LocalTokenBudget<'_> {
+    fn after(mut self, usage: &TokenUsage) -> Self {
+        self.used = self
+            .used
+            .saturating_add(usage.input)
+            .saturating_add(usage.output);
+        self
+    }
+
+    pub fn admit(self, node: &NodeDef) -> Result<(), StepError> {
+        if self.used < self.allowed {
+            return Ok(());
+        }
+        Err(local_exhaustion(
+            &node.id,
+            self.message,
+            ("tokens_total", self.used, self.allowed),
+        ))
+    }
+}
+
+pub fn local_exhaustion(node: &str, prefix: &str, facts: (&'static str, u64, u64)) -> StepError {
+    let (resource, used, allowed) = facts;
+    StepError::LocalResourceExhausted {
+        node: node.into(),
+        resource,
+        used,
+        allowed,
+        message: if used == allowed {
+            prefix.into()
+        } else {
+            format!("{prefix}: {used} > {allowed}")
+        },
+    }
+}
+
 /// A route owns its retries and backoff; accounting and journal writes happen after it returns.
 async fn timed_route<T>(
     operation: LlmInferenceOperation,
@@ -296,7 +341,7 @@ impl<'a> LlmGateway<'a> {
     where
         F: FnOnce(&TokenUsage) -> Value,
     {
-        self.complete_with_reuse_and_exposure(node, request, routes, event_extra)
+        self.complete_with_reuse_and_exposure(node, request, routes, None, event_extra)
             .await
             .map_err(|failure| failure.error)
     }
@@ -308,6 +353,7 @@ impl<'a> LlmGateway<'a> {
         node: &NodeDef,
         request: ChatRequest,
         routes: &[ModelRef],
+        mut local: Option<LocalTokenBudget<'_>>,
         event_extra: F,
     ) -> Result<CompletionOutcome, CompletionFailure>
     where
@@ -341,6 +387,7 @@ impl<'a> LlmGateway<'a> {
                     node,
                     &request,
                     pinned_route.as_ref().map_or(routes, std::slice::from_ref),
+                    local,
                     continuation || pinned_route.is_some(),
                     |response| {
                         if response.stop == llm::StopReason::PauseTurn {
@@ -383,6 +430,7 @@ impl<'a> LlmGateway<'a> {
             reused_all &= reused;
             let paused = next.stop == llm::StopReason::PauseTurn;
             if paused {
+                local = local.map(|limit| limit.after(&segment_failed).after(&next.usage));
                 let (provider, model, items) = next
                     .paused_anthropic_route()
                     .ok_or_else(|| {
@@ -449,6 +497,7 @@ impl<'a> LlmGateway<'a> {
         node: &NodeDef,
         request: &ChatRequest,
         routes: &[ModelRef],
+        local: Option<LocalTokenBudget<'_>>,
         continuation: bool,
         event_extra: F,
         received: &mut bool,
@@ -466,6 +515,9 @@ impl<'a> LlmGateway<'a> {
         {
             return Ok((response, true, failed_usage));
         }
+        if let Some(limit) = local {
+            limit.admit(node)?;
+        }
         // Estimated preflight admission before spending: hold estimated
         // tokens and cost so parallel calls are less likely to jointly
         // exceed the budget. Post-hoc enforcement alone lets N parallel
@@ -478,6 +530,7 @@ impl<'a> LlmGateway<'a> {
                 node,
                 request,
                 routes,
+                local,
                 event_extra,
                 received,
                 &mut reservation,
@@ -519,11 +572,13 @@ impl<'a> LlmGateway<'a> {
         complete_result.map(|(response, failed_usage)| (response, false, failed_usage))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_inner<F>(
         &self,
         node: &NodeDef,
         request: &ChatRequest,
         routes: &[ModelRef],
+        local: Option<LocalTokenBudget<'_>>,
         event_extra: F,
         received: &mut bool,
         held: &mut Option<PendingReservation>,
@@ -545,6 +600,7 @@ impl<'a> LlmGateway<'a> {
         let mut response = None;
         let mut failed_usage = TokenUsage::default();
         for (attempt, route) in routes.iter().enumerate() {
+            let route_limit = local.map(|limit| limit.after(&failed_usage));
             let provider = &route.provider;
             let model = &route.model;
             let mut routed_request = request.clone();
@@ -555,27 +611,7 @@ impl<'a> LlmGateway<'a> {
                 self.estimate_reservation(node, &routed_request, routes)?;
             }
             let trace = RetryTrace::default();
-            let held_for_retry = Arc::new(Mutex::new(*held));
-            let admission_request = routed_request.clone();
-            let admission = trace.observer_with_admission({
-                let held_for_retry = Arc::clone(&held_for_retry);
-                move |decision, usage| {
-                    if decision.action != llm::RetryAction::Retry || !decision.stream {
-                        return Ok(());
-                    }
-                    let observed = usage
-                        .map(|usage| {
-                            self.retry_usage_reservation(node, routes, &admission_request, usage)
-                        })
-                        .transpose()?
-                        .flatten()
-                        .unwrap_or_default();
-                    let mut held = held_for_retry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    self.add_retry_usage_reservation(&mut held, observed)
-                }
-            });
+            let held_for_retry = Mutex::new(*held);
             let validation = if attempt == 0 {
                 Ok(())
             } else {
@@ -584,6 +620,33 @@ impl<'a> LlmGateway<'a> {
             let mut acc = StreamAccumulator::default();
             let (result, inference) = match validation {
                 Ok(()) => {
+                    let admission_request = routed_request.clone();
+                    let admission = trace.observer_with_admission(|_, usage| {
+                        if let Some(limit) = route_limit {
+                            let retries = trace.failed_retry_tokens().map_err(|_| {
+                                StepError::failed(&node.id, "LLM token accounting overflowed")
+                            })?;
+                            if let Some(total) = retries {
+                                limit.after(&total).admit(node)?;
+                            }
+                        }
+                        let observed = usage
+                            .map(|usage| {
+                                self.retry_usage_reservation(
+                                    node,
+                                    routes,
+                                    &admission_request,
+                                    usage,
+                                )
+                            })
+                            .transpose()?
+                            .flatten()
+                            .unwrap_or_default();
+                        let mut held = held_for_retry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.add_retry_usage_reservation(&mut held, observed)
+                    });
                     timed_route(
                         LlmInferenceOperation::Chat,
                         self.complete_route(node, routed_request, admission, &mut acc),
@@ -676,6 +739,9 @@ impl<'a> LlmGateway<'a> {
                     // An unresolved cost liability also blocks here via the
                     // same gate that blocks fresh spend.
                     if error.stream_usage.is_some() {
+                        if let Some(limit) = local {
+                            limit.after(&failed_usage).admit(node)?;
+                        }
                         self.check_budget()?;
                         let next = &routes[attempt + 1];
                         let mut next_request = request.clone();

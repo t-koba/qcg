@@ -131,8 +131,15 @@ impl LlmRepairStep {
             reads: rendered.pending,
             prompt: &rendered.text,
         };
-        let (response, _) =
-            complete_llm(ctx, node, request, pending, |_| json!({ "repair": true })).await?;
+        let (response, _) = complete_llm(
+            ctx,
+            node,
+            request,
+            pending,
+            None,
+            |_| json!({ "repair": true }),
+        )
+        .await?;
         let text = response_text(response.content)?;
 
         let mut files = Vec::new();
@@ -196,8 +203,15 @@ impl LlmRepairStep {
             reads: rendered.pending,
             prompt: &rendered.text,
         };
-        let (response, _) =
-            complete_llm(ctx, node, request, pending, |_| json!({ "repair": true })).await?;
+        let (response, _) = complete_llm(
+            ctx,
+            node,
+            request,
+            pending,
+            None,
+            |_| json!({ "repair": true }),
+        )
+        .await?;
         let text = response_text(response.content)?;
         let value = parse_llm_json(&text).map_err(|error| {
             StepError::failed(

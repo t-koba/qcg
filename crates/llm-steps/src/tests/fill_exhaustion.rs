@@ -377,17 +377,30 @@ impl LlmProvider for FallbackStreamProvider {
 
 #[tokio::test]
 async fn fill_token_ceiling_counts_gateway_settled_fallback_usage() {
-    // No `[budget]` section: the run-wide engine budget is unconfigured, so
-    // the local `max_tokens_total` ceiling is the only guard. The fallback
-    // success reports 10 tokens, but the provider billed 95 + 10 = 105; the
-    // local ceiling must fail the node instead of accepting the choice.
-    let fixture = TempRoot::new("qcg-fill-fallback");
-    let root = &fixture.0;
-    std::fs::create_dir_all(root.join("workspace")).unwrap();
-    std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
-    std::fs::write(
-        root.join(contract::MANIFEST_FILE),
-        r#"
+    // With no run budget, 95 known tokens alone veto the fallback at equality.
+    for (allowed, calls, input, output, message) in [
+        (
+            95,
+            1,
+            95,
+            0,
+            "step `fill` failed: llm.fill token budget exceeded",
+        ),
+        (
+            100,
+            2,
+            100,
+            5,
+            "step `fill` failed: llm.fill token budget exceeded: 105 > 100",
+        ),
+    ] {
+        let fixture = TempRoot::new("qcg-fill-fallback");
+        let root = &fixture.0;
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        std::fs::write(root.join("prompt.txt"), "Return JSON").unwrap();
+        std::fs::write(
+            root.join(contract::MANIFEST_FILE),
+            r#"
 [generator]
 id = "fill-test"
 name = "Fill test"
@@ -415,51 +428,49 @@ output_file = "out.json"
 fallback_models = [{ provider = "fake", model = "test2" }]
 [flow.params.request]
 stream = true
-"#,
-    )
-    .unwrap();
-    let contract = Contract::load(root.clone()).unwrap();
-    let runtime = Arc::new(LlmRuntime::builtins());
-    let mut registry = StepRegistry::new();
-    registry.register(crate::generate::LlmFillStep { runtime });
-    let provider = Arc::new(FallbackStreamProvider(AtomicUsize::new(0)));
-    let options = run_options(root.join("workspace"), provider.clone(), None);
-    let progress = Engine::new(registry)
-        .advance_with_id(
-            "fill-test".into(),
-            root.join("meta"),
-            contract,
-            BTreeMap::new(),
-            options,
+"#
+            .replace(
+                "max_tokens_total = 100",
+                &format!("max_tokens_total = {allowed}"),
+            ),
         )
-        .await;
-    // Both routes dispatched within a single loop iteration: the iterations
-    // ceiling is untouched, only the token ceiling fires.
-    assert_eq!(provider.0.load(Ordering::SeqCst), 2);
-    let Progress::Failed(failure) = progress else {
-        panic!("fallback-settled usage must exhaust the local token ceiling");
-    };
-    assert_eq!(failure.code, FailureCode::ExecutionFailed);
-    assert_eq!(
-        failure.exhaustion,
-        Some(BudgetExhaustion {
-            resource: "tokens_total".into(),
-            used: 105,
-            allowed: 100,
-            used_subsec_nanoseconds: None,
-        })
-    );
-    assert_eq!(
-        failure.message,
-        "step `fill` failed: llm.fill token budget exceeded: 105 > 100"
-    );
-    assert!(!root.join("workspace/out.json").exists());
-    // The run budget folded both charges: 95 settled from the failed primary
-    // route plus 10 from the fallback success.
-    let state = RunState::fold_journal(&root.join("meta/journal.jsonl")).unwrap();
-    assert_eq!(state.budget.llm_calls, 2);
-    assert_eq!(state.budget.tokens_input, 100);
-    assert_eq!(state.budget.tokens_output, 5);
+        .unwrap();
+        let contract = Contract::load(root.clone()).unwrap();
+        let runtime = Arc::new(LlmRuntime::builtins());
+        let mut registry = StepRegistry::new();
+        registry.register(crate::generate::LlmFillStep { runtime });
+        let provider = Arc::new(FallbackStreamProvider(AtomicUsize::new(0)));
+        let options = run_options(root.join("workspace"), provider.clone(), None);
+        let progress = Engine::new(registry)
+            .advance_with_id(
+                "fill-test".into(),
+                root.join("meta"),
+                contract,
+                BTreeMap::new(),
+                options,
+            )
+            .await;
+        assert_eq!(provider.0.load(Ordering::SeqCst), calls);
+        let Progress::Failed(failure) = progress else {
+            panic!("fallback-settled usage must exhaust the local token ceiling");
+        };
+        assert_eq!(failure.code, FailureCode::ExecutionFailed);
+        assert_eq!(
+            failure.exhaustion,
+            Some(BudgetExhaustion {
+                resource: "tokens_total".into(),
+                used: input + output,
+                allowed,
+                used_subsec_nanoseconds: None,
+            })
+        );
+        assert_eq!(failure.message, message);
+        assert!(!root.join("workspace/out.json").exists());
+        let state = RunState::fold_journal(&root.join("meta/journal.jsonl")).unwrap();
+        assert_eq!(state.budget.llm_calls, calls as u64);
+        assert_eq!(state.budget.tokens_input, input);
+        assert_eq!(state.budget.tokens_output, output);
+    }
 }
 
 /// A memo hit must replay the gateway-settled fallback usage, not a zero:

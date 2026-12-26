@@ -131,7 +131,7 @@ pub(crate) async fn execute_specialist_agent(
         )
         .step_err(&node.id)?;
     for turn in 0..max_iterations {
-        require_tokens_before_next_call(
+        let local = require_tokens_before_next_call(
             node,
             tokens_total,
             max_tokens_total,
@@ -157,12 +157,12 @@ pub(crate) async fn execute_specialist_agent(
             ctx,
             node,
             request,
-            Some(&invocation_policy),
-            Some(&routes),
+            Some((&invocation_policy, &routes)),
             crate::completion::PendingPromptReads {
                 reads: Vec::new(),
                 prompt: "",
             },
+            Some(local),
             |usage| {
                 json!({
                     "agent": agent_name,

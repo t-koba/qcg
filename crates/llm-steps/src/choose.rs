@@ -72,7 +72,7 @@ impl StepExecutor for LlmChooseStep {
         let mut tokens_total = 0_u64;
         let mut last_error = None;
         for attempt in 0..max_attempts {
-            require_tokens_before_next_call(
+            let local = require_tokens_before_next_call(
                 node,
                 tokens_total,
                 max_tokens_total,
@@ -97,6 +97,7 @@ impl StepExecutor for LlmChooseStep {
                 node,
                 request,
                 pending,
+                Some(local),
                 |_| json!({ "attempt": attempt }),
             )
             .await?;
@@ -141,15 +142,7 @@ pub(crate) async fn complete_text(
     response_schema: Option<Value>,
 ) -> Result<String, StepError> {
     let rendered = render_prompt(ctx, node)?;
-    complete_text_with_prompt(
-        ctx,
-        node,
-        runtime,
-        response_schema,
-        rendered.text,
-        rendered.pending,
-        0,
-    )
-    .await
-    .map(|completion| completion.text)
+    complete_text_with_prompt(ctx, node, runtime, response_schema, rendered, None, 0)
+        .await
+        .map(|completion| completion.text)
 }

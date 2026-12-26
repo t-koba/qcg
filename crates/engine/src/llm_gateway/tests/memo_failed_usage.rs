@@ -170,9 +170,13 @@ async fn missing_failed_usage_memo_falls_back_to_provider() {
     )
     .with_reuse(true, Some(source), &replay_dir);
     let outcome = replay
-        .complete_with_reuse_and_exposure(&node, request, &test_routes(&[("leak", "test")]), |_| {
-            json!({})
-        })
+        .complete_with_reuse_and_exposure(
+            &node,
+            request,
+            &test_routes(&[("leak", "test")]),
+            None,
+            |_| json!({}),
+        )
         .await
         .expect("a normal historical memo miss should use the provider");
     assert!(!outcome.reused, "the historical response was not replayed");
@@ -317,9 +321,13 @@ async fn missing_failed_usage_continuation_memo_refuses_before_dispatch() {
     )
     .with_reuse(true, Some(source), &replay_dir);
     let failure = replay
-        .complete_with_reuse_and_exposure(&node, initial, &test_routes(&[("leak", "test")]), |_| {
-            json!({})
-        })
+        .complete_with_reuse_and_exposure(
+            &node,
+            initial,
+            &test_routes(&[("leak", "test")]),
+            None,
+            |_| json!({}),
+        )
         .await
         .expect_err("a historical continuation memo must be refused");
     assert!(
@@ -409,9 +417,13 @@ async fn known_failed_usage_paused_replay_is_unchanged() {
     )
     .with_reuse(true, Some(source), &replay_dir);
     let outcome = replay
-        .complete_with_reuse_and_exposure(&node, initial, &test_routes(&[("leak", "test")]), |_| {
-            json!({})
-        })
+        .complete_with_reuse_and_exposure(
+            &node,
+            initial,
+            &test_routes(&[("leak", "test")]),
+            None,
+            |_| json!({}),
+        )
         .await
         .expect("a known-charge paused replay must complete");
     assert!(outcome.reused, "both segments replayed without dispatch");

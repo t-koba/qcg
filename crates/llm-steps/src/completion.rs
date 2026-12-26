@@ -33,10 +33,14 @@ pub(crate) async fn complete_text_with_prompt(
     node: &NodeDef,
     runtime: &LlmRuntime,
     response_schema: Option<Value>,
-    prompt: String,
-    pending: Vec<crate::prompting::PendingSkillRead>,
+    rendered: crate::prompting::RenderedPrompt,
+    local: Option<engine::LocalTokenBudget<'_>>,
     attempt: usize,
 ) -> Result<TextCompletion, StepError> {
+    let crate::prompting::RenderedPrompt {
+        text: prompt,
+        pending,
+    } = rendered;
     let request = build_request(ctx, node, runtime, prompt.clone(), response_schema)?;
     let pending = PendingPromptReads {
         reads: pending,
@@ -47,6 +51,7 @@ pub(crate) async fn complete_text_with_prompt(
         node,
         request,
         pending,
+        local,
         |_| json!({ "attempt": attempt }),
     )
     .await?;
@@ -78,35 +83,20 @@ pub(crate) fn validate_retry_budget(node: &NodeDef, params: &LlmParams) -> Resul
     }
     Ok(())
 }
-pub(crate) type ResourceFacts = (&'static str, u64, u64);
-pub(crate) fn local_exhaustion(node: &str, prefix: &str, facts: ResourceFacts) -> StepError {
-    let (resource, used, allowed) = facts;
-    StepError::LocalResourceExhausted {
-        node: node.into(),
-        resource,
-        used,
-        allowed,
-        message: if used == allowed {
-            prefix.into()
-        } else {
-            format!("{prefix}: {used} > {allowed}")
-        },
-    }
-}
-pub(crate) fn require_tokens_before_next_call(
+pub(crate) use engine::local_exhaustion;
+pub(crate) fn require_tokens_before_next_call<'a>(
     node: &NodeDef,
     used: u64,
     allowed: u64,
-    prefix: &str,
-) -> Result<(), StepError> {
-    if used >= allowed {
-        return Err(local_exhaustion(
-            &node.id,
-            prefix,
-            ("tokens_total", used, allowed),
-        ));
-    }
-    Ok(())
+    message: &'a str,
+) -> Result<engine::LocalTokenBudget<'a>, StepError> {
+    let limit = engine::LocalTokenBudget {
+        used,
+        allowed,
+        message,
+    };
+    limit.admit(node)?;
+    Ok(limit)
 }
 pub(crate) fn checked_usage_total(
     node: &NodeDef,
@@ -128,21 +118,22 @@ pub(crate) async fn complete_llm<F>(
     node: &NodeDef,
     request: ChatRequest,
     pending: PendingPromptReads<'_>,
+    local: Option<engine::LocalTokenBudget<'_>>,
     event_extra: F,
 ) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError>
 where
     F: FnOnce(&llm::TokenUsage) -> Value,
 {
-    complete_llm_with_policy(ctx, node, request, None, None, pending, event_extra).await
+    complete_llm_with_policy(ctx, node, request, None, pending, local, event_extra).await
 }
 
 pub(crate) async fn complete_llm_with_policy<F>(
     ctx: &StepContext<'_>,
     node: &NodeDef,
     mut request: ChatRequest,
-    specialist: Option<&LlmRequestPolicy>,
-    route_override: Option<&[contract::ModelRef]>,
+    specialist: Option<(&LlmRequestPolicy, &[contract::ModelRef])>,
     pending: PendingPromptReads<'_>,
+    local: Option<engine::LocalTokenBudget<'_>>,
     event_extra: F,
 ) -> Result<(llm::ChatResponse, llm::TokenUsage), StepError>
 where
@@ -155,7 +146,7 @@ where
         .llm
         .as_ref()
         .ok_or_else(|| StepError::failed(&node.id, "[llm] is required"))?;
-    let policy = effective_request_policy(node, llm, specialist)?;
+    let policy = effective_request_policy(node, llm, specialist.map(|(policy, _)| policy))?;
     enforce_llm_request_context_limit(ctx, node, &policy, &mut request)?;
     let PendingPromptReads { mut reads, prompt } = pending;
     crate::prompting::remap_pending_through_request_compaction(
@@ -163,16 +154,19 @@ where
         prompt,
         &request.messages,
     );
-    let routes = route_override
-        .map(<[contract::ModelRef]>::to_vec)
-        .map(Ok)
-        .unwrap_or_else(|| invocation_routes(ctx, node, &request, None, None))?;
+    let default_routes;
+    let routes = if let Some((_, routes)) = specialist {
+        routes
+    } else {
+        default_routes = invocation_routes(ctx, node, &request, None, None)?;
+        &default_routes
+    };
     let gateway = ctx
         .llm
         .as_ref()
         .ok_or_else(|| StepError::failed(&node.id, "LLM gateway is not configured"))?;
     match gateway
-        .complete_with_reuse_and_exposure(node, request, &routes, event_extra)
+        .complete_with_reuse_and_exposure(node, request, routes, local, event_extra)
         .await
     {
         Ok(outcome) => {

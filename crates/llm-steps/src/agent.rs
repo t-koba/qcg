@@ -24,7 +24,7 @@ use crate::agent_runtime::{
     recover_agent_tool_call_failure, validate_agent_tool_call_args,
 };
 use crate::agent_tools::{validate_agent_delegations, validate_agent_tool};
-use crate::completion::{complete_llm, local_exhaustion, require_tokens_before_next_call};
+use crate::completion::{complete_llm, local_exhaustion};
 use crate::context::{enforce_agent_transcript_limit, record_llm_validation_failure};
 use crate::guardrail::{apply_guardrails, validate_guardrails};
 use crate::mcp_tools::{AgentToolOutcome, McpAgentTools, McpToolOffer};
@@ -267,14 +267,10 @@ impl StepExecutor for LlmAgentStep {
             let resumed_call_this_turn = turn_start.resumed_call.is_some();
             // A resumed tool call is replayed from checkpoint, not dispatched
             // to the provider; the next fresh model turn is still budget-gated.
-            if !resumed_call_this_turn
-                && let Err(error) = require_tokens_before_next_call(
-                    node,
-                    state.tokens_total,
-                    max_tokens_total,
-                    "llm.agent token budget exceeded",
-                )
-            {
+            let local = engine::LocalTokenBudget {
+                used: state.tokens_total, allowed: max_tokens_total, message: "llm.agent token budget exceeded",
+            };
+            if !resumed_call_this_turn && let Err(error) = local.admit(node) {
                 record_agent_failure_event(
                     ctx,
                     node,
@@ -304,7 +300,7 @@ impl StepExecutor for LlmAgentStep {
                     response_schema: response_schema.as_ref(),
                     pending: &mut pending_opt,
                     prompt: &prompt_text,
-                    max_tokens_total,
+                    local,
                     tokens_total: &mut state.tokens_total,
                     resumed_call: turn_start.resumed_call,
                 },
@@ -895,7 +891,7 @@ struct AgentModelTurn<'a> {
     response_schema: Option<&'a Value>,
     pending: &'a mut Option<Vec<PendingSkillRead>>,
     prompt: &'a str,
-    max_tokens_total: u64,
+    local: engine::LocalTokenBudget<'a>,
     tokens_total: &'a mut u64,
     resumed_call: Option<ChatToolCall>,
 }
@@ -927,7 +923,7 @@ async fn complete_agent_turn<'a>(
         response_schema,
         pending,
         prompt,
-        max_tokens_total,
+        local,
         tokens_total,
         resumed_call,
     } = turn;
@@ -970,11 +966,12 @@ async fn complete_agent_turn<'a>(
             node,
             request,
             pending,
+            Some(local),
             |usage| {
                 let next_total = tokens_total
                     .saturating_add(usage.input)
                     .saturating_add(usage.output);
-                json!({ "turn": number, "tokens_total": next_total, "max_tokens_total": max_tokens_total })
+                json!({ "turn": number, "tokens_total": next_total, "max_tokens_total": local.allowed })
             },
         )
         .await?;

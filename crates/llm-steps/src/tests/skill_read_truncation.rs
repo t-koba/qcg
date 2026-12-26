@@ -568,13 +568,7 @@ async fn request_overflow_rejection_emits_no_skill_read() {
             rendered.text.len()
         );
         let result = crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
+            &mut ctx, &node, &runtime, None, rendered, None, 0,
         )
         .await;
         let error = result
@@ -688,13 +682,7 @@ async fn request_compaction_remaps_exposure_against_final_message() {
         );
         let prompt_text = rendered.text.clone();
         let text = crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
+            &mut ctx, &node, &runtime, None, rendered, None, 0,
         )
         .await
         .expect("the compacted request should dispatch");
@@ -786,13 +774,7 @@ where
         let mut ctx = step_ctx(&run, &journal, &mut vars, Some(gateway));
         let rendered = render_one_pending(&ctx, &node);
         crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
+            &mut ctx, &node, &runtime, None, rendered, None, 0,
         )
         .await
     };
@@ -853,13 +835,7 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
         let mut ctx = step_ctx(&run, &journal, &mut vars, Some(recording));
         let rendered = render_one_pending(&ctx, &node);
         crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
+            &mut ctx, &node, &runtime, None, rendered, None, 0,
         )
         .await
         .expect("the first completion should dispatch");
@@ -904,13 +880,7 @@ async fn gateway_memo_reuse_emits_no_second_skill_read() {
         let mut ctx = step_ctx(&run, &journal, &mut vars, Some(replay));
         let rendered = render_one_pending(&ctx, &node);
         let text = crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
+            &mut ctx, &node, &runtime, None, rendered, None, 0,
         )
         .await
         .expect("the memo hit should succeed without dispatching");
@@ -1013,7 +983,8 @@ async fn gateway_pause_then_continuation_failure_still_emits_skill_read() {
             prompt: &rendered.text,
         };
         let result =
-            crate::completion::complete_llm(&ctx, &node, request, pending, |_| json!(null)).await;
+            crate::completion::complete_llm(&ctx, &node, request, pending, None, |_| json!(null))
+                .await;
         let error = result.expect_err("the failed continuation must fail the completion");
         assert!(
             error.to_string().contains("continuation failed"),
@@ -1229,13 +1200,7 @@ async fn http_usage_only_disconnect_still_records_skill_exposure() {
         let mut ctx = step_ctx(&run, &journal, &mut vars, Some(gateway));
         let rendered = render_one_pending(&ctx, &node);
         let result = crate::completion::complete_text_with_prompt(
-            &mut ctx,
-            &node,
-            &runtime,
-            None,
-            rendered.text,
-            rendered.pending,
-            0,
+            &mut ctx, &node, &runtime, None, rendered, None, 0,
         )
         .await;
         let error = result.err().expect("usage-only disconnect must fail");

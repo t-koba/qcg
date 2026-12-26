@@ -1032,6 +1032,12 @@ floats, including whole-valued floats (`-3.0`) and negative zero (`-0.0`).
 `llm.generate`
 : Produce text, optionally writing it to `output_file`.
 
+For `llm.fill`, `llm.choose`, agents and specialists, `max_tokens_total`
+counts known input and output usage within a node attempt or specialist
+invocation. Once spent, it also blocks a streaming retry, fallback or paused
+turn continuation inside the same completion. It does not predict the next
+response's usage; a call admitted below the limit can still exceed it.
+
 `llm.fill`
 : Produce JSON and validate it against `schema`. On success, optionally write
   the validated JSON value to `output_file`. Invalid JSON/schema responses

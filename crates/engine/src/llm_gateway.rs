@@ -7,7 +7,7 @@ mod reuse;
 mod scan;
 mod types;
 
-pub use complete::{CompletionFailure, CompletionOutcome};
+pub use complete::{CompletionFailure, CompletionOutcome, LocalTokenBudget, local_exhaustion};
 pub use reuse::{ReuseSource, read_model_state, write_model_state};
 pub use types::*;
 
@@ -971,6 +971,7 @@ mod tests {
                     &test_node(),
                     request,
                     &test_routes(&[("leak", "test")]),
+                    None,
                     |_| json!({}),
                 )
                 .await
@@ -985,6 +986,44 @@ mod tests {
                 "case {label}: only forwarded output or validated positive input usage confirms exposure"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn paid_pause_at_local_limit_prevents_continuation() {
+        let dir = test_dir("pause-limit");
+        let journal = test_journal(&dir, "pause-limit");
+        let secrets = SecretStore::default();
+        let provider = Arc::new(PauseThenFailProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let gateway = test_gateway(provider.clone(), &secrets, &journal);
+        let failure = gateway
+            .complete_with_reuse_and_exposure(
+                &test_node(),
+                paused_search_request(),
+                &test_routes(&[("leak", "test")]),
+                Some(LocalTokenBudget {
+                    used: 0,
+                    allowed: 15,
+                    message: "step limit",
+                }),
+                |_| json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            failure.error,
+            StepError::LocalResourceExhausted {
+                used: 15,
+                allowed: 15,
+                ..
+            }
+        ));
+        assert!(failure.fresh_segment_received);
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(journal.state().budget.tokens_input, 10);
+        assert_eq!(journal.state().budget.tokens_output, 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1008,6 +1047,7 @@ mod tests {
                     &test_node(),
                     paused_search_request(),
                     &test_routes(&[("leak", "test")]),
+                    None,
                     |_| json!({}),
                 )
                 .await
@@ -1060,6 +1100,7 @@ mod tests {
                 &test_node(),
                 request,
                 &test_routes(&[("dense", "test")]),
+                None,
                 |_| json!({}),
             )
             .await

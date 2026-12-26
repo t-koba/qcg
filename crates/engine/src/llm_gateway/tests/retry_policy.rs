@@ -307,6 +307,7 @@ async fn gateway_revalidates_fallback_model_without_stripping_seed_or_effort() {
 #[tokio::test]
 async fn known_stream_retry_usage_is_admitted_before_same_route_dispatch() {
     for (resource, max_tokens, max_cost_microusd, require_pricing, priced, expected_cost) in [
+        ("tokens_total", None, None, false, false, 0),
         ("tokens", Some(1_000), None, false, false, 0),
         ("cost_microusd", None, Some(1_000), true, true, 2_000),
     ] {
@@ -339,16 +340,37 @@ async fn known_stream_retry_usage_is_admitted_before_same_route_dispatch() {
             },
             routes.clone(),
         );
+        let local = (resource == "tokens_total").then_some(LocalTokenBudget {
+            used: 20,
+            allowed: 2020,
+            message: "step limit",
+        });
         let error = gateway
-            .complete(&test_node(), request_for("primary", true), &routes, |_| {
-                json!({})
-            })
+            .complete_with_reuse_and_exposure(
+                &test_node(),
+                request_for("primary", true),
+                &routes,
+                local,
+                |_| json!({}),
+            )
             .await
-            .expect_err("known failed-attempt usage must reserve budget before retry");
-        assert!(matches!(
-            error,
-            StepError::BudgetExceeded { resource: actual, .. } if actual == resource
-        ));
+            .expect_err("known failed-attempt usage must reserve budget before retry")
+            .error;
+        if local.is_some() {
+            assert!(matches!(
+                error,
+                StepError::LocalResourceExhausted {
+                    resource: "tokens_total",
+                    used: 2020,
+                    allowed: 2020,
+                    ..
+                }
+            ));
+        } else {
+            assert!(
+                matches!(error, StepError::BudgetExceeded {resource: actual, ..} if actual == resource)
+            );
+        }
         assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
         let failed = events(&dir)
             .into_iter()
@@ -888,6 +910,7 @@ async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace(
             &test_node(),
             request,
             &test_routes(&[("primary", "test"), ("fallback", "safe")]),
+            None,
             |_| json!({}),
         ),
     )

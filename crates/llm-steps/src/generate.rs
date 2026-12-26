@@ -126,7 +126,7 @@ impl StepExecutor for LlmFillStep {
         let mut tokens_total = 0_u64;
         let mut last_error = None;
         for attempt in 0..max_attempts {
-            require_tokens_before_next_call(
+            let local = require_tokens_before_next_call(
                 node,
                 tokens_total,
                 max_tokens_total,
@@ -144,8 +144,11 @@ impl StepExecutor for LlmFillStep {
                 node,
                 &self.runtime,
                 schema.clone(),
-                prompt,
-                pending,
+                crate::prompting::RenderedPrompt {
+                    text: prompt,
+                    pending,
+                },
+                Some(local),
                 attempt,
             )
             .await?;
