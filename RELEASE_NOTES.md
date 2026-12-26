@@ -31,7 +31,8 @@ failed attempts alongside the configured limit (`max_tokens_total`).
 Step annotations can no longer overwrite provider or usage fields.
 `qcg docs run-events` now lists optional fields and distinguishes the two
 `context_compacted` payloads. Frontend API checks use the live Rust schema
-without building the full CLI or writing a second OpenAPI file.
+without building the full CLI or writing a second OpenAPI file. Browser CI
+can reuse compiled Rust dependencies across runs.
 `runs compare` verifies recorded generator packages before reporting. OTLP
 traces go to the configured endpoint without following redirects.
 
