@@ -9,6 +9,9 @@ deployment ceilings. Resolved registry limits govern contract validation,
 execution, run reads, package verification and uninstall; independent runtimes
 do not share policy state. Specialist prompts are contract-driven, while schemas,
 tool grants and budgets continue to govern validation and execution.
+Schema checks now show all 64 findings when they fit the byte budget and
+mark incomplete reports. Tool argument checks no longer format private
+argument values into discarded diagnostics.
 
 ## Providers and accounting
 

@@ -1,6 +1,6 @@
 use contract::{Contract, NodeDef, ToolDecl};
 use contract::{FieldType, InputField};
-use engine::{StepError, validate_json_schema_step};
+use engine::StepError;
 use llm::LlmRuntime;
 use policy::{MAX_JSON_SCHEMA_BYTES, validate_bounded_json_schema};
 use serde_json::{Value, json};
@@ -564,12 +564,14 @@ pub(crate) fn validate_agent_tool_args(
     operational_limits: &policy::OperationalLimits,
 ) -> Result<(), StepError> {
     let schema = agent_tool_schema_with_limits(tool, patch_hunks_limit, operational_limits)?;
-    validate_json_schema_step(&node.id, &schema, args, "tool arguments").map_err(|_| {
-        StepError::failed(
+    // Tool arguments are private. Validate without formatting their values
+    // into findings that the caller must discard.
+    if !policy::compile_bounded_validator(&schema).is_ok_and(|validator| validator.is_valid(args)) {
+        return Err(StepError::failed(
             &node.id,
             format!("tool `{}` arguments failed schema validation", tool.name()),
-        )
-    })?;
+        ));
+    }
     if let ToolDecl::WebSearch { max_results, .. } = tool {
         let query = args
             .get("query")

@@ -1,12 +1,9 @@
 use model::Finding;
 use serde_json::Value;
 
-use crate::StepError;
-
 pub const MAX_SCHEMA_FINDINGS_COUNT: usize = 64;
 pub const MAX_SCHEMA_FINDING_MESSAGE_BYTES: usize = 1024;
 pub const MAX_SCHEMA_FINDINGS_BYTES: usize = 32 * 1024;
-pub const MAX_SCHEMA_REPORT_BYTES: usize = 32 * 1024;
 
 pub fn validate_json_schema_findings(
     schema: &Value,
@@ -23,45 +20,50 @@ pub fn validate_json_schema_findings(
         }
     };
     let mut findings = Vec::new();
-    let mut omitted = 0;
+    // Compact JSON for a nonempty list costs one opening bracket plus
+    // each encoded finding and its following comma or closing bracket.
+    let mut bytes = 1;
+    let mut scratch = Vec::new();
+    let mut size = |finding: &Finding| {
+        scratch.clear();
+        serde_json::to_writer(&mut scratch, finding)
+            .expect("Finding values contain only JSON-serializable fields");
+        scratch.len() + 1
+    };
     for error in validator.iter_errors(value) {
-        let finding = error_finding(
-            format!("{}: {error}", error.schema_path()),
-            &join_instance_location(location, &error.instance_path().to_string()),
-        );
-        if findings.len() >= MAX_SCHEMA_FINDINGS_COUNT.saturating_sub(1)
-            || !findings_fit(&findings, &finding)
-        {
-            omitted = 1;
-            break;
+        if findings.len() < MAX_SCHEMA_FINDINGS_COUNT {
+            let finding = error_finding(
+                format!("{}: {error}", error.schema_path()),
+                &join_instance_location(location, &error.instance_path().to_string()),
+            );
+            let next = bytes + size(&finding);
+            if next <= MAX_SCHEMA_FINDINGS_BYTES {
+                bytes = next;
+                findings.push(finding);
+                continue;
+            }
         }
-        findings.push(finding);
-    }
-    if omitted > 0 {
-        append_truncation_finding(&mut findings, location, omitted);
+        // Make room for the marker only after observing a real overflow.
+        let mut omitted = 1;
+        loop {
+            let marker = error_finding(
+                format!(
+                    "JSON Schema validation findings truncated: at least {omitted} additional violation(s) omitted; limits are {MAX_SCHEMA_FINDINGS_COUNT} findings, {MAX_SCHEMA_FINDINGS_BYTES} bytes total, and {MAX_SCHEMA_FINDING_MESSAGE_BYTES} bytes per message"
+                ),
+                location,
+            );
+            if findings.len() < MAX_SCHEMA_FINDINGS_COUNT
+                && bytes + size(&marker) <= MAX_SCHEMA_FINDINGS_BYTES
+            {
+                findings.push(marker);
+                return findings;
+            }
+            let removed = findings.pop().expect("the bounded marker fits on its own");
+            bytes -= size(&removed);
+            omitted += 1;
+        }
     }
     findings
-}
-
-pub fn validate_json_schema_step(
-    node: &str,
-    schema: &Value,
-    value: &Value,
-    label: &str,
-) -> Result<(), StepError> {
-    let findings = validate_json_schema_findings(schema, value, label);
-    if findings.is_empty() {
-        return Ok(());
-    }
-    // Surface bounded violations (with their locations) so an LLM retry loop
-    // can correct the response without allowing untrusted schema errors to
-    // expand the retry transcript indefinitely.
-    let prefix = format!("{} violations: ", findings.len());
-    let report = findings_report(
-        &findings,
-        MAX_SCHEMA_REPORT_BYTES.saturating_sub(prefix.len()),
-    );
-    Err(StepError::failed(node, format!("{prefix}{report}")))
 }
 
 fn error_finding(message: String, location: &str) -> Finding {
@@ -72,70 +74,15 @@ fn error_finding(message: String, location: &str) -> Finding {
     )
 }
 
-fn findings_fit(findings: &[Finding], candidate: &Finding) -> bool {
-    let mut combined = Vec::with_capacity(findings.len() + 1);
-    combined.extend(findings.iter().cloned());
-    combined.push(candidate.clone());
-    serialized_findings_bytes(&combined) <= MAX_SCHEMA_FINDINGS_BYTES
-}
-
-fn serialized_findings_bytes(findings: &[Finding]) -> usize {
-    serde_json::to_vec(findings)
-        .expect("Finding values contain only JSON-serializable fields")
-        .len()
-}
-
-fn append_truncation_finding(findings: &mut Vec<Finding>, location: &str, mut omitted: usize) {
-    omitted = omitted.max(1);
-    loop {
-        let finding = error_finding(
-            format!(
-                "JSON Schema validation findings truncated: at least {omitted} additional violation(s) omitted; limits are {MAX_SCHEMA_FINDINGS_COUNT} findings, {MAX_SCHEMA_FINDINGS_BYTES} bytes total, and {MAX_SCHEMA_FINDING_MESSAGE_BYTES} bytes per message"
-            ),
-            location,
-        );
-        if findings_fit(findings, &finding) {
-            findings.push(finding);
-            return;
-        }
-        if findings.pop().is_some() {
-            omitted = omitted.saturating_add(1);
-        } else {
-            // The truncation finding is itself bounded and must remain visible
-            // even if the configured aggregate limit is later reduced.
-            findings.push(finding);
-            return;
-        }
-    }
-}
-
-fn findings_report(findings: &[Finding], limit: usize) -> String {
-    let report = findings
-        .iter()
-        .map(|finding| match &finding.location {
-            Some(location) => format!("{location}: {}", finding.message),
-            None => finding.message.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    truncate_utf8_with_marker(&report, limit, " ... [validation report truncated]")
-}
-
 fn truncate_utf8(value: &str, limit: usize) -> String {
-    truncate_utf8_with_marker(value, limit, "...")
-}
-
-fn truncate_utf8_with_marker(value: &str, limit: usize, marker: &str) -> String {
+    let marker = "...";
     if value.len() <= limit {
         return value.to_owned();
     }
     if limit <= marker.len() {
         return marker[..limit].to_owned();
     }
-    let mut end = limit - marker.len();
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = value.floor_char_boundary(limit - marker.len());
     let mut bounded = String::with_capacity(limit);
     bounded.push_str(&value[..end]);
     bounded.push_str(marker);
@@ -410,7 +357,7 @@ mod validation_rules_tests {
 
     #[test]
     fn findings_are_bounded_and_report_truncation() {
-        let required = (0..(MAX_SCHEMA_FINDINGS_COUNT * 2))
+        let required = (0..MAX_SCHEMA_FINDINGS_COUNT)
             .map(|index| format!("required_{index}"))
             .collect::<Vec<_>>();
         let schema = json!({
@@ -419,8 +366,17 @@ mod validation_rules_tests {
             "additionalProperties": false
         });
         let findings = validate_json_schema_findings(&schema, &json!({}), "response");
+        assert_eq!(findings.len(), MAX_SCHEMA_FINDINGS_COUNT);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("required_"))
+        );
 
-        assert!(findings.len() <= MAX_SCHEMA_FINDINGS_COUNT);
+        // Escaping the location in JSON exhausts the byte budget first.
+        let location = "\\".repeat(MAX_SCHEMA_FINDING_MESSAGE_BYTES);
+        let findings = validate_json_schema_findings(&schema, &json!({}), &location);
+        assert!(findings.len() < MAX_SCHEMA_FINDINGS_COUNT);
         assert!(findings.iter().any(|finding| {
             finding
                 .message
@@ -431,11 +387,15 @@ mod validation_rules_tests {
                 .iter()
                 .all(|finding| finding.message.len() <= MAX_SCHEMA_FINDING_MESSAGE_BYTES)
         );
-        assert!(serialized_findings_bytes(&findings) <= MAX_SCHEMA_FINDINGS_BYTES);
+        assert!(serde_json::to_vec(&findings).unwrap().len() <= MAX_SCHEMA_FINDINGS_BYTES);
 
-        let error = validate_json_schema_step("node", &schema, &json!({}), "response")
-            .expect_err("missing required properties should fail validation");
-        assert!(error.to_string().len() <= MAX_SCHEMA_REPORT_BYTES + 64);
-        assert!(error.to_string().contains("truncated"));
+        let mut schema = schema;
+        schema["required"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("extra"));
+        let overflow = validate_json_schema_findings(&schema, &json!({}), "response");
+        assert_eq!(overflow.len(), MAX_SCHEMA_FINDINGS_COUNT);
+        assert!(overflow.last().unwrap().message.contains("truncated"));
     }
 }
