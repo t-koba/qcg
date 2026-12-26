@@ -183,7 +183,7 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `repair_attempt_finished` | `attempt`, `status` |
 | `regenerate_attempt_started` | `attempt`, `max_attempts` |
 | `regenerate_attempt_finished` | `attempt`, `status` |
-| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `inference`, `failed_retry_tokens`, `failed_retry_cost_microusd`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
+| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `tokens_total`, `max_tokens_total`, `inference`, `failed_retry_tokens`, `failed_retry_cost_microusd`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
 | `llm_delta` | `provider`, `model`, `index`, `text` |
 | `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |
 | `agent_checkpoint` | `turn`, `phase`, `checkpoint` |
@@ -288,6 +288,11 @@ next attempt, and must not invent a dispatch count. A gateway
 partial-stream wrapper retains the router's attempt rather than adding one.
 The evidence never contains an error message, endpoint, request body, raw body,
 or secret.
+
+For steps with a local `max_tokens_total`, `llm_call.tokens_total` reports
+known input and output tokens through this segment of the step attempt or
+specialist invocation, including prior turns, paused segments, failed routes
+and retries. This cumulative value is not an additional run charge.
 
 On a successful streaming route, `llm_call.failed_retry_tokens` reports the sum
 of known, validated usage from failed attempts retried on that route. Missing

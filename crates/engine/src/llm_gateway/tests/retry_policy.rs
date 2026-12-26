@@ -470,7 +470,17 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
         let node = test_node();
         let request = request_for("primary", true);
         let outcome = gateway
-            .complete_with_reuse(&node, request.clone(), &routes, |_| json!({}))
+            .complete_with_reuse_and_exposure(
+                &node,
+                request.clone(),
+                &routes,
+                Some(LocalTokenBudget {
+                    used: 10,
+                    allowed: 39,
+                    message: "step limit",
+                }),
+                |_| json!({}),
+            )
             .await
             .unwrap();
         assert!(!outcome.reused);
@@ -501,6 +511,11 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
         let api::RunEventData::LlmCall(data) = &event.data else {
             panic!("expected llm_call")
         };
+        assert_eq!(
+            data.tokens_total,
+            Some(10 + 5 + expected_failed.0 + expected_failed.1)
+        );
+        assert_eq!(data.max_tokens_total, Some(39));
         assert_eq!(data.retry_decisions.len(), attempts_count);
         assert_eq!(
             (data.tokens.input, data.tokens.output, data.cost_microusd),

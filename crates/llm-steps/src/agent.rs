@@ -967,12 +967,7 @@ async fn complete_agent_turn<'a>(
             request,
             pending,
             Some(local),
-            |usage| {
-                let next_total = tokens_total
-                    .saturating_add(usage.input)
-                    .saturating_add(usage.output);
-                json!({ "turn": number, "tokens_total": next_total, "max_tokens_total": local.allowed })
-            },
+            |_| json!({ "turn": number }),
         )
         .await?;
         let usage = response.usage.clone();

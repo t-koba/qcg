@@ -934,6 +934,11 @@ impl<'a> LlmGateway<'a> {
             }
         }
         merge_event_extra(&mut event, event_extra(&response));
+        if let Some(limit) = local {
+            let settled_limit = limit.after(&total_failed_usage).after(&usage);
+            event["tokens_total"] = json!(settled_limit.used);
+            event["max_tokens_total"] = json!(settled_limit.allowed);
+        }
         event["retry_decisions"] = json!(trace.decisions());
         if let Some(usage) = failed_retry_tokens {
             event["failed_retry_tokens"] = json!(usage);

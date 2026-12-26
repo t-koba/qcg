@@ -163,16 +163,7 @@ pub(crate) async fn execute_specialist_agent(
                 prompt: "",
             },
             Some(local),
-            |usage| {
-                json!({
-                    "agent": agent_name,
-                    "turn": turn,
-                    "tokens_total": tokens_total
-                        .saturating_add(usage.input)
-                        .saturating_add(usage.output),
-                    "max_tokens_total": max_tokens_total,
-                })
-            },
+            |_| json!({ "agent": agent_name, "turn": turn }),
         )
         .await?;
         // Failed-attempt usage the gateway settled while reaching this turn
