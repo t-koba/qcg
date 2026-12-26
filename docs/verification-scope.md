@@ -80,10 +80,11 @@ or replaced with `unknown`; expanding this subset requires a compatibility revie
 
 `npm run test:api` applies representative unsupported OpenAPI constructs to the
 live `docs/openapi.json` and verifies that the generator refuses them explicitly
-instead of silently approximating them. `npm run check:api` generates fresh
-server OpenAPI and frontend declarations in a temporary directory and compares
-the generated declaration with checked-in `frontend/generator/src/api/types.d.ts`.
-The local `src/api/openapi.json` copy is ignored and is not an input to builds.
+instead of silently approximating them. `npm run check:api` derives declarations in memory
+from the live Rust API schema and compares them with `src/api/types.d.ts`.
+The `api` example uses the same OpenAPI document as `qcg docs openapi`
+without building the CLI; core verification checks the CLI output against
+`docs/openapi.json`.
 Normal builds check the tracked declaration before running other generators; use
 `npm run generate:api` only to intentionally refresh it after an API change.
 The full frontend checks/build remain CI gates; local offline generation is not
@@ -94,8 +95,7 @@ security-advisory evidence.
 For a contract schema change, run `node scripts/update-generated-docs.mjs` and
 commit `docs/openapi.json` plus the generated blocks in `docs/contract-reference.md`
 and `docs/run-event-reference.md`. In `frontend/generator`, run
-`npm run generate:api` for the ignored `src/api/openapi.json` and checked-in
-`src/api/types.d.ts`, then `npm run check:api`.
+`npm run generate:api` to refresh `src/api/types.d.ts`, then `npm run check:api`.
 
 
 ## Test maintenance policy

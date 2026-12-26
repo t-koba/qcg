@@ -50,7 +50,6 @@ Desktop.ini
 # Regenerable QCG and frontend outputs
 *.qcg
 /frontend/generator/node_modules/
-/frontend/generator/src/api/openapi.json
 /frontend/generator/src/expr/pkg/
 /generators/generator/ui/
 

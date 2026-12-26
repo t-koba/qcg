@@ -59,7 +59,7 @@ control and is built before distribution packaging:
 
 ```bash
 npm --prefix frontend/generator ci --ignore-scripts
-npm --prefix frontend/generator run generate:api
+npm --prefix frontend/generator run check:api
 npm --prefix frontend/generator run generate:wasm
 npm --prefix frontend/generator run check
 npm --prefix frontend/generator test
