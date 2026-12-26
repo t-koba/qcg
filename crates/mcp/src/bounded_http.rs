@@ -18,7 +18,7 @@ use std::time::Duration;
 use crate::http_egress::{check_ip_literal, client_builder, egress_client_builder};
 use crate::mcp::{
     error::TaskSessionPin,
-    validate::{error_chain, validate_elicitation_wire},
+    validate::{error_chain, validate_mcp_wire},
 };
 
 const JSON_MIME_TYPE: &str = "application/json";
@@ -379,7 +379,7 @@ fn decode_json_response(
     body: &[u8],
     session_id: Option<String>,
 ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
-    validate_elicitation_wire(body).map_err(|message| {
+    validate_mcp_wire(body).map_err(|message| {
         StreamableHttpError::UnexpectedServerResponse(Cow::Owned(format!(
             "HTTP response contained invalid JSON-RPC: {message}"
         )))
@@ -607,7 +607,7 @@ fn check_sse_elicitation(event: Result<Sse, SseError>) -> Result<Sse, SseError> 
     if matches!(event.event.as_deref(), None | Some("") | Some("message"))
         && let Some(data) = event.data.as_deref()
     {
-        validate_elicitation_wire(data.as_bytes())
+        validate_mcp_wire(data.as_bytes())
             .map_err(|error| SseError::Body(Box::new(std::io::Error::other(error))))?;
     }
     Ok(event)

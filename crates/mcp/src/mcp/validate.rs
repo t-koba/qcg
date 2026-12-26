@@ -478,15 +478,20 @@ pub fn validate_destination(destination: &str) -> Result<(), String> {
 use policy::is_loopback_host;
 pub use policy::validate_host;
 
-/// Check MRTR elicitation shape before rmcp deserializes it. In rmcp 3.9,
-/// its untagged legacy-form fallback can reinterpret an unknown or malformed
-/// URL mode as a form, dropping the original mode and URL.
-pub(crate) fn validate_elicitation_wire(message: &[u8]) -> Result<(), &'static str> {
+/// Check one raw MCP wire message before rmcp deserializes it: MRTR
+/// elicitation shape, plus the shared JSON number boundary, so a result
+/// number cannot round to `f64` inside rmcp's `Value` before it becomes a
+/// step output. In rmcp 3.9, its untagged legacy-form fallback can
+/// reinterpret an unknown or malformed URL mode as a form, dropping the
+/// original mode and URL.
+pub(crate) fn validate_mcp_wire(message: &[u8]) -> Result<(), &'static str> {
     use serde::Deserialize;
     use serde_json::value::RawValue;
     use std::{borrow::Cow, collections::BTreeMap};
 
     const INVALID: &str = "unsupported or invalid MCP input-required elicitation request";
+    const NUMBERS: &str =
+        "MCP JSON-RPC numbers must be integers in [-2^63, 2^64-1] or finite floats";
 
     #[derive(Deserialize)]
     struct Envelope<'a> {
@@ -551,6 +556,10 @@ pub(crate) fn validate_elicitation_wire(message: &[u8]) -> Result<(), &'static s
     }
     let envelope: Envelope<'_> =
         serde_json::from_slice(message).map_err(|_| "invalid MCP JSON-RPC response")?;
+    // The envelope parse proved the message is valid JSON text; check its
+    // raw number tokens before rmcp converts them to `Value`.
+    let text = std::str::from_utf8(message).map_err(|_| INVALID)?;
+    model::validate_json_number_tokens(text).map_err(|_| NUMBERS)?;
     let Some(result) = envelope.result else {
         return Ok(());
     };
@@ -630,6 +639,26 @@ mod tests {
             );
         }
         assert!(!policy::is_loopback_host("localhost.evil.test"));
+    }
+
+    #[test]
+    fn wire_numbers_must_fit_the_shared_range_before_rmcp_parses_them() {
+        // MCP results become step outputs, so an out-of-range number must
+        // fail at the wire boundary instead of rounding inside rmcp's Value.
+        const NUMBERS: &str =
+            "MCP JSON-RPC numbers must be integers in [-2^63, 2^64-1] or finite floats";
+        for message in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"n":18446744073709551616}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"n":1e400}}}"#,
+        ] {
+            assert_eq!(validate_mcp_wire(message.as_bytes()), Err(NUMBERS));
+        }
+        for message in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"n":18446744073709551615}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"n":"18446744073709551616"}}}"#,
+        ] {
+            assert_eq!(validate_mcp_wire(message.as_bytes()), Ok(()));
+        }
     }
 
     #[cfg(feature = "mcp-oauth")]

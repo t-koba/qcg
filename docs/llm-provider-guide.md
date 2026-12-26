@@ -1155,7 +1155,8 @@ the response envelope and JSON assembled from streamed argument deltas. Persiste
 model state follows the same rule when it is read, so an older memo with a
 rounded integer is refused rather than replayed. Run journals enforce the rule
 on recovery; an event with an out-of-range number fails closed, while an
-unusable state cache is rebuilt from the journal.
+unusable state cache is rebuilt from the journal. MCP wire messages follow
+the same rule on every transport before results become step outputs.
 
 Final answer text blocks are concatenated in provider order without adding
 separators. The assembled answer is screened before use or memoization;

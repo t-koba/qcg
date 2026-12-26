@@ -2275,6 +2275,7 @@ dependencies = [
  "keyring",
  "libc",
  "mcp",
+ "model",
  "oauth2",
  "pin-project-lite",
  "policy",

@@ -848,7 +848,7 @@ impl<R> BoundedLineReader<R> {
     }
 
     fn validate_line(&mut self) -> std::io::Result<()> {
-        let result = crate::mcp::validate::validate_elicitation_wire(&self.current_line);
+        let result = crate::mcp::validate::validate_mcp_wire(&self.current_line);
         self.current_line.clear();
         self.failed = result.is_err();
         result.map_err(std::io::Error::other)
