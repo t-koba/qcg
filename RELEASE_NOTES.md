@@ -23,6 +23,8 @@ include failed attempts and flag missing token prices even when other
 parts of the same call have a positive charge.
 Known usage from failed streaming retries is charged once at each attempt's
 pricing tier, included in run budgets and cost reports, and preserved on replay.
+Responses streams retain reported token charges even when the terminal
+reply fails or cannot be used.
 Before a same-route streaming retry, known usage is included in budget admission;
 the retry is refused when it would exceed the configured cap.
 Once known usage reaches `max_tokens_total`, qcg stops further model turns,

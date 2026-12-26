@@ -843,20 +843,26 @@ impl HttpProvider {
                             self.message("returned invalid JSON in its SSE stream"),
                         )
                     })?;
-                if value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| {
-                        kind == "error" || kind.ends_with(".failed") || kind.ends_with(".error")
-                    })
+                let kind = value.get("type").and_then(Value::as_str);
+                // A Responses terminal frame can report billed tokens even if
+                // the provider failed or its output cannot be accepted.
+                if self.spec.api == ApiFlavor::Responses
+                    && matches!(
+                        kind,
+                        Some("response.failed" | "response.completed" | "response.incomplete")
+                    )
                 {
+                    usage = crate::usage::openai_usage(&value["response"]["usage"], false).ok();
+                }
+                if kind.is_some_and(|kind| {
+                    kind == "error" || kind.ends_with(".failed") || kind.ends_with(".error")
+                }) {
                     return Err(LlmError::new(self.message("stream reported an error")));
                 }
                 let ingested = accumulator.ingest(value, &gate_tx).await;
-                usage = match &ingested {
-                    Ok(Some(response)) => Some(response.usage.clone()),
-                    _ => accumulator.reported_usage(),
-                };
+                if self.spec.api != ApiFlavor::Responses {
+                    usage = accumulator.reported_usage();
+                }
                 let completed = ingested?;
                 self.forward_gated_text(&mut gate_rx, &mut credential_gate, &events)
                     .await?;
@@ -1271,13 +1277,14 @@ mod loopback_stream_tests {
     }
 
     async fn run_raw_stream(
+        api: &str,
         body_parts: Vec<String>,
         limit: usize,
     ) -> (Result<(), LlmError>, String, bool) {
         let (base_url, release, server) = spawn_raw_sse_stream(body_parts);
         let spec: ProviderSpec = serde_json::from_value(json!({
             "id": "loopback",
-            "api": "chat_completions",
+            "api": api,
             "base_url": base_url,
             "capabilities": {"streaming": true},
             "response_body_limit_bytes": limit,
@@ -1338,7 +1345,7 @@ mod loopback_stream_tests {
                 .map(|usage| format!("data: {}\n\n", json!({"usage": usage})))
                 .collect::<Vec<_>>();
             chunks.push("data: {\"type\":\"error\",\"message\":\"private-body\"}\n\n".into());
-            let (result, _, completed) = run_raw_stream(chunks, 4096).await;
+            let (result, _, completed) = run_raw_stream("chat_completions", chunks, 4096).await;
             let error = result.unwrap_err();
             assert_eq!(
                 error.message, "loopback provider stream reported an error",
@@ -1356,8 +1363,32 @@ mod loopback_stream_tests {
         }
     }
 
+    #[tokio::test]
+    async fn rejected_responses_terminals_keep_only_valid_usage() {
+        for (kind, input, expected) in [
+            ("response.failed", 17, Some((17, 5))),
+            ("response.completed", 17, Some((17, 5))), // no usable output
+            ("response.failed", -1, None),
+        ] {
+            let frame = json!({"type":kind, "response":{
+                "usage":{"input_tokens":input,"output_tokens":5}, "output":[]
+            }});
+            let (result, _, completed) =
+                run_raw_stream("responses", vec![format!("data: {frame}\n\n")], 4096).await;
+            assert!(!completed);
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .stream_usage
+                    .map(|u| (u.input, u.output)),
+                expected,
+                "{frame}"
+            );
+        }
+    }
+
     async fn assert_raw_stream_limit(case: &str, body_parts: Vec<String>, limit: usize) {
-        let (result, _, completed) = run_raw_stream(body_parts, limit).await;
+        let (result, _, completed) = run_raw_stream("chat_completions", body_parts, limit).await;
         let error = result.expect_err("excess raw body must fail the stream");
         assert_eq!(error.kind, LlmErrorKind::InvalidResponse, "{case}: {error}");
         assert_eq!(
@@ -1409,7 +1440,8 @@ mod loopback_stream_tests {
             chat_chunk("world", Some("stop")),
         );
         for (case, limit) in [("at cap", body.len()), ("below cap", body.len() + 1)] {
-            let (result, published, completed) = run_raw_stream(vec![body.clone()], limit).await;
+            let (result, published, completed) =
+                run_raw_stream("chat_completions", vec![body.clone()], limit).await;
             result.unwrap_or_else(|error| panic!("{case}: {error}"));
             assert_eq!(published, "hello, world", "{case}");
             assert!(completed, "{case}: a valid stream must report completion");

@@ -1152,7 +1152,8 @@ exceeds the ceiling: token-dense input, a pricier fallback route, or retry
 attempts without reported usage can exceed the estimate. Validated usage from a
 failed streaming attempt is added to the run reservation before a same-route
 retry is dispatched; known usage that leaves no room for the next attempt
-refuses that retry. Reported usage is also settled before admitting a fallback
+refuses that retry. This includes valid token counts on a Responses stream’s
+failed terminal event or rejected terminal output. Reported usage is also settled before admitting a fallback
 or later work. This is not a live upstream cap and cannot prevent an in-flight
 provider attempt from exceeding the estimate. Do not treat the local ceiling as
 an upstream spending guarantee.
