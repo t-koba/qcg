@@ -879,6 +879,50 @@ async fn emitted_stream_never_falls_back_even_when_policy_requests_it() {
 }
 
 #[tokio::test]
+async fn dropping_chat_during_backoff_settles_usage_and_releases_the_estimate() {
+    let mut first = TransportProvider::new("primary", 1, "retry");
+    first.policy = retry_sent("retry");
+    first.backoff = Duration::from_secs(60);
+    first.failed_usage = vec![Some(TokenUsage {
+        input: 13,
+        output: 1,
+        ..Default::default()
+    })];
+    let primary = Arc::new(first);
+    let dir = test_dir("aborted-backoff");
+    let journal = test_journal(&dir, "aborted-backoff");
+    let secrets = SecretStore::default();
+    let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+    let mut gateway = test_gateway(router(primary.clone(), fallback), &secrets, &journal);
+    let mut routes = test_routes(&[("primary", "test")]);
+    routes[0].input_cost_per_million_usd = Some(0.0);
+    routes[0].output_cost_per_million_usd = Some(1.0);
+    let node = test_node();
+    let request = request_for("primary", false);
+    // Room for the failed token and one request, not two live estimates.
+    gateway.budget.max_cost_microusd = Some(1 + u64::from(request.max_tokens));
+    tokio::select! {
+        biased;
+        result = gateway.complete(&node, request.clone(), &routes) => panic!("expected retry backoff, got {result:?}"),
+        _ = primary.failed.notified() => {}
+    }
+    // Like a fail-fast sibling abort, select dropped the pending future
+    // without a cooperative cancellation poll. An enclosing retry can run.
+    gateway.complete(&node, request, &routes).await.unwrap();
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 2);
+    for state in [
+        journal.state(),
+        crate::RunState::fold_journal(&dir.join("journal.jsonl")).unwrap(),
+    ] {
+        assert_eq!(state.budget.tokens_input, 16);
+        assert_eq!(state.budget.cost_microusd, 3);
+    }
+    drop(gateway);
+    drop(journal);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace() {
     let mut first = TransportProvider::new("primary", 10, "retry");
     first.policy = retry_sent("retry");

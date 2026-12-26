@@ -1133,6 +1133,9 @@ provider starts prevents chat dispatch and creates no hosted search liability.
 Once started, a canceled search can still be billable. A gateway cancellation
 uses a null attempt because cancellation during backoff versus an active attempt
 cannot be distinguished there; it never invents an additional dispatched attempt.
+If a parallel sibling stops the chat task, the gateway settles retry usage and
+any completion it has received before releasing its reservation. An enclosing
+retry therefore keeps the known charges, not the interrupted call's estimate.
 These observation events
 follow the configured audit policy. They contain no request body, endpoint,
 credentials, or upstream error text. Successful calls settle their reported

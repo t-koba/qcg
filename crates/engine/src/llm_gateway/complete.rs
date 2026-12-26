@@ -156,7 +156,7 @@ pub struct CompletionOutcome {
 /// A fresh response or stream delta confirms exposure even if the stream
 /// disconnects, local settlement rejects the response, or a continuation
 /// fails; so does validated positive input usage attached to a failed
-/// stream, which is the provider accounting for this request. Memo hits,
+/// attempt, which is the provider accounting for this request. Memo hits,
 /// pre-attempt refusals and unanswered dispatches do not establish remote
 /// receipt.
 #[derive(Debug)]
@@ -183,6 +183,65 @@ impl std::error::Error for CompletionFailure {
 impl From<CompletionFailure> for StepError {
     fn from(failure: CompletionFailure) -> Self {
         failure.error
+    }
+}
+
+/// One reservation across a segment's routes. An enclosing parallel step
+/// can abort a sibling without ever polling its cancellation token again.
+/// Keep the evidence needed for synchronous settlement beside the hold.
+struct ChatSegment<'a> {
+    gateway: &'a LlmGateway<'a>,
+    node: &'a NodeDef,
+    request: &'a ChatRequest,
+    routes: &'a [ModelRef],
+    local: Option<LocalTokenBudget<'a>>,
+    context: Option<CompletionContext<'a>>,
+    received: &'a mut bool,
+    failed_usage: TokenUsage,
+    held: Mutex<Option<PendingReservation>>,
+    active: Option<usize>,
+    trace: RetryTrace,
+    acc: StreamAccumulator,
+}
+
+impl Drop for ChatSegment<'_> {
+    fn drop(&mut self) {
+        let gateway = self.gateway;
+        if let Some(attempt) = self.active.take() {
+            let guarded = self.request.provider_web_search.is_some()
+                && gateway
+                    .provider
+                    .hosted_search_dispatch_guard(&self.routes[attempt].provider);
+            // Do not invent a charge for an unanswered ordinary request.
+            // A buffered completion, observed retries or possible search must
+            // reach the journal before another task can reuse this capacity.
+            if self.acc.response.is_some()
+                || guarded
+                || self.acc.rejection.is_some()
+                || !matches!(self.trace.failed_retry_tokens(), Ok(None))
+            {
+                self.acc.canceled = true;
+                let result = self.acc.response.take().ok_or_else(|| LlmError {
+                    kind: LlmErrorKind::Canceled,
+                    unresolved_hosted_search: guarded,
+                    ..Default::default()
+                });
+                let tracked = lock_reservations(gateway.journal).begin_unresolved_cost_write();
+                let settled = gateway.settle_chat_route(self, attempt, result, None);
+                // No caller remains to propagate a settlement error. Keep
+                // admission closed if the write could not be confirmed.
+                lock_reservations(gateway.journal).finish_unresolved_cost_write(
+                    tracked,
+                    matches!(settled, Err(StepError::Cancelled)),
+                );
+            }
+        }
+        gateway.release_reservation(
+            *self
+                .held
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 }
 
@@ -493,19 +552,9 @@ impl<'a> LlmGateway<'a> {
         {
             return Ok((response, true, failed_usage));
         }
-        let mut reservation = None;
         let complete_result = self
-            .complete_inner(
-                node,
-                request,
-                routes,
-                local,
-                context,
-                received,
-                &mut reservation,
-            )
+            .complete_inner(node, request, routes, local, context, received)
             .await;
-        self.release_reservation(reservation);
         if let (Some(digest), Ok((response, failed_usage))) = (&digest, &complete_result) {
             let continuation = continuation
                 || response.stop == llm::StopReason::PauseTurn
@@ -541,7 +590,6 @@ impl<'a> LlmGateway<'a> {
         complete_result.map(|(response, failed_usage)| (response, false, failed_usage))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn complete_inner(
         &self,
         node: &NodeDef,
@@ -550,7 +598,6 @@ impl<'a> LlmGateway<'a> {
         local: Option<LocalTokenBudget<'_>>,
         context: Option<CompletionContext<'_>>,
         received: &mut bool,
-        held: &mut Option<PendingReservation>,
     ) -> Result<(ChatResponse, TokenUsage), StepError> {
         if routes
             .first()
@@ -561,10 +608,22 @@ impl<'a> LlmGateway<'a> {
                 "LLM route policy does not start with the request model",
             ));
         }
-        let mut response = None;
-        let mut failed_usage = TokenUsage::default();
+        let mut segment = ChatSegment {
+            gateway: self,
+            node,
+            request,
+            routes,
+            local,
+            context,
+            received,
+            failed_usage: TokenUsage::default(),
+            held: Mutex::default(),
+            active: None,
+            trace: RetryTrace::default(),
+            acc: StreamAccumulator::default(),
+        };
         for (attempt, route) in routes.iter().enumerate() {
-            let route_limit = local.map(|limit| limit.after(&failed_usage));
+            let route_limit = local.map(|limit| limit.after(&segment.failed_usage));
             if let Some(limit) = route_limit {
                 limit.admit(node)?;
             }
@@ -580,17 +639,22 @@ impl<'a> LlmGateway<'a> {
             // when the previous attempt reported no usage. Any known charges
             // from that route have already settled into the journal.
             let estimate = self.estimate_reservation(node, &routed_request, routes)?;
-            self.transfer_reservation(held, estimate)?;
-            let trace = RetryTrace::default();
-            let held_for_retry = Mutex::new(*held);
+            self.transfer_reservation(
+                segment
+                    .held
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                estimate,
+            )?;
+            let trace = &segment.trace;
             let validation = if attempt == 0 {
                 Ok(())
             } else {
                 llm::validate_route_capabilities(self.provider.as_ref(), &routed_request)
             };
-            let mut acc = StreamAccumulator::default();
             let (result, inference) = match validation {
                 Ok(()) => {
+                    segment.active = Some(attempt);
                     let admission_request = routed_request.clone();
                     let admission = trace.observer_with_admission(|_, usage| {
                         // A zero-delay retry may start within the same poll.
@@ -617,104 +681,121 @@ impl<'a> LlmGateway<'a> {
                             .transpose()?
                             .flatten()
                             .unwrap_or_default();
-                        let mut held = held_for_retry
+                        let mut held = segment
+                            .held
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         self.add_retry_usage_reservation(&mut held, observed)
                     });
                     timed_route(
                         LlmInferenceOperation::Chat,
-                        self.complete_route(node, routed_request, admission, &mut acc),
+                        self.complete_route(node, routed_request, admission, &mut segment.acc),
                     )
                     .await
                 }
                 Err(error) => (Err(error), None),
             };
-            *held = *held_for_retry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match result {
-                Ok(completed) => {
-                    response = Some((
-                        provider.clone(),
-                        model.clone(),
-                        completed,
-                        trace,
-                        inference,
-                        acc.rejection,
-                        acc.canceled,
-                    ));
-                    break;
-                }
-                Err(mut error) => {
-                    // Only TextDelta and Completed reach record_stream_event;
-                    // dispatch alone can establish timing, not exposure.
-                    *received |= acc.provider_event_seen;
-                    let canceled = error.kind == LlmErrorKind::Canceled;
-                    let usage = error
-                        .failed_usage
-                        .take()
-                        .filter(|usage| usage.ordinary_input().is_ok());
-                    // Cancellation can discard the router result. A missing
-                    // aggregate can also mean the terminal attempt overflowed
-                    // the total. Recover all observations, not just retries.
-                    let attempt_usages = trace.attempt_usages();
-                    let usage = if usage.is_none()
-                        && let Some((first, rest)) = attempt_usages.split_first()
-                    {
-                        let Ok(total) = rest
-                            .iter()
-                            .try_fold(first.clone(), |sum, u| sum.checked_add(u))
-                        else {
-                            self.record_unrepresentable_retry_usage(node, provider, model)?;
-                            return Err(StepError::failed(
-                                &node.id,
-                                "failed retry token usage cannot be represented in the run budget",
-                            ));
-                        };
-                        Some(Box::new(total))
-                    } else {
-                        usage
-                    };
-                    *received |= usage.as_ref().is_some_and(|usage| usage.input > 0);
-                    let unknown_search = error.unresolved_hosted_search
-                        || (acc.rejection.is_some() && request.provider_web_search.is_some());
-                    let inference = inference.filter(|_| {
-                        acc.provider_event_seen || usage.is_some() || trace.proves_dispatch(&error)
-                    });
-                    let mut error = acc.rejection.unwrap_or(error);
-                    error.failed_usage = usage;
-                    let error = trace.finish_error(self.provider.as_ref(), error, request.stream);
-                    let admission_error = trace.take_admission_error();
-                    let fallback = self.settle_route_failure(
-                        node,
-                        routes,
-                        attempt,
-                        &error,
-                        unknown_search,
-                        inference,
-                        request.cache_retention,
-                        &attempt_usages,
-                    )?;
-                    if let Some(usage) = error.failed_usage.as_deref() {
-                        failed_usage = failed_usage.checked_add(usage).map_err(|_| {
-                            StepError::failed(&node.id, "LLM token accounting overflowed")
-                        })?;
-                    }
-                    if let Some(error) = admission_error {
-                        return Err(error);
-                    }
-                    if canceled {
-                        return Err(StepError::Cancelled);
-                    }
-                    if !fallback {
-                        return Err(error).step_err(&node.id);
-                    }
-                }
+            segment.active = None;
+            if let Some(completion) =
+                self.settle_chat_route(&mut segment, attempt, result, inference)?
+            {
+                return Ok(completion);
             }
         }
-        let (provider_id, model_id, response, trace, inference, rejection, canceled) =
-            response.ok_or_else(|| StepError::failed(&node.id, "no LLM route was available"))?;
+        Err(StepError::failed(&node.id, "no LLM route was available"))
+    }
+
+    /// None selects a fallback. No await separates receipt and settlement.
+    fn settle_chat_route(
+        &self,
+        segment: &mut ChatSegment<'_>,
+        attempt: usize,
+        result: Result<ChatResponse, LlmError>,
+        inference: Option<LlmInferenceEventData>,
+    ) -> Result<Option<(ChatResponse, TokenUsage)>, StepError> {
+        let node = segment.node;
+        let request = segment.request;
+        let routes = segment.routes;
+        let provider = &routes[attempt].provider;
+        let model = &routes[attempt].model;
+        let trace = &segment.trace;
+        let acc = std::mem::take(&mut segment.acc);
+        let received = &mut *segment.received;
+        let failed_usage = &mut segment.failed_usage;
+        let response = match result {
+            Ok(response) => response,
+            Err(mut error) => {
+                // Only TextDelta and Completed reach record_stream_event;
+                // dispatch alone can establish timing, not exposure.
+                *received |= acc.provider_event_seen;
+                let canceled = error.kind == LlmErrorKind::Canceled;
+                let usage = error
+                    .failed_usage
+                    .take()
+                    .filter(|usage| usage.ordinary_input().is_ok());
+                // Cancellation can discard the router result. A missing
+                // aggregate can also mean the terminal attempt overflowed
+                // the total. Recover all observations, not just retries.
+                let attempt_usages = trace.attempt_usages();
+                let usage = if usage.is_none()
+                    && let Some((first, rest)) = attempt_usages.split_first()
+                {
+                    let Ok(total) = rest
+                        .iter()
+                        .try_fold(first.clone(), |sum, u| sum.checked_add(u))
+                    else {
+                        self.record_unrepresentable_retry_usage(node, provider, model)?;
+                        return Err(StepError::failed(
+                            &node.id,
+                            "failed retry token usage cannot be represented in the run budget",
+                        ));
+                    };
+                    Some(Box::new(total))
+                } else {
+                    usage
+                };
+                *received |= usage.as_ref().is_some_and(|usage| usage.input > 0);
+                let unknown_search = error.unresolved_hosted_search
+                    || (acc.rejection.is_some() && request.provider_web_search.is_some());
+                let inference = inference.filter(|_| {
+                    acc.provider_event_seen || usage.is_some() || trace.proves_dispatch(&error)
+                });
+                let mut error = acc.rejection.unwrap_or(error);
+                error.failed_usage = usage;
+                let error = trace.finish_error(self.provider.as_ref(), error, request.stream);
+                let admission_error = trace.take_admission_error();
+                let fallback = self.settle_route_failure(
+                    node,
+                    routes,
+                    attempt,
+                    &error,
+                    unknown_search,
+                    inference,
+                    request.cache_retention,
+                    &attempt_usages,
+                )?;
+                if let Some(usage) = error.failed_usage.as_deref() {
+                    *failed_usage = failed_usage.checked_add(usage).map_err(|_| {
+                        StepError::failed(&node.id, "LLM token accounting overflowed")
+                    })?;
+                }
+                if let Some(error) = admission_error {
+                    return Err(error);
+                }
+                if canceled {
+                    return Err(StepError::Cancelled);
+                }
+                if !fallback {
+                    return Err(error).step_err(&node.id);
+                }
+                segment.trace = RetryTrace::default();
+                return Ok(None);
+            }
+        };
+        let rejection = acc.rejection;
+        let canceled = acc.canceled;
+        let context = segment.context;
+        let local = segment.local;
         // Receipt boundary: a fresh provider segment response has arrived.
         // Everything below is local settlement (journaling, scan, pricing
         // and post-usage budget enforcement) and must not erase exposure.
@@ -724,7 +805,7 @@ impl<'a> LlmGateway<'a> {
         let failed_retry_tokens = match trace.failed_retry_tokens() {
             Ok(usage) => usage,
             Err(()) => {
-                self.record_unrepresentable_retry_usage(node, &provider_id, &model_id)?;
+                self.record_unrepresentable_retry_usage(node, provider, model)?;
                 return Err(StepError::failed(
                     &node.id,
                     "failed retry token usage cannot be represented in the run budget",
@@ -735,7 +816,7 @@ impl<'a> LlmGateway<'a> {
             match failed_usage.checked_add(retry_usage) {
                 Ok(total) => total,
                 Err(_) => {
-                    self.record_unrepresentable_retry_usage(node, &provider_id, &model_id)?;
+                    self.record_unrepresentable_retry_usage(node, provider, model)?;
                     return Err(StepError::failed(
                         &node.id,
                         "failed retry token usage cannot be represented in the run budget",
@@ -749,7 +830,7 @@ impl<'a> LlmGateway<'a> {
             match usage.checked_add(retry_usage) {
                 Ok(total) => total,
                 Err(_) => {
-                    self.record_unrepresentable_retry_usage(node, &provider_id, &model_id)?;
+                    self.record_unrepresentable_retry_usage(node, provider, model)?;
                     return Err(StepError::failed(
                         &node.id,
                         "successful and failed retry token usage cannot be represented in the run budget",
@@ -767,13 +848,12 @@ impl<'a> LlmGateway<'a> {
                 .map(|_| Default::default())
         });
         let web_search_calls = web_search.as_ref().and_then(|outcome| outcome.calls);
-        let search_cost =
-            self.web_search_cost_microusd(routes, &provider_id, &model_id, web_search_calls);
+        let search_cost = self.web_search_cost_microusd(routes, provider, model, web_search_calls);
         let settled = match self.cost_microusd(
             node,
             routes,
-            &provider_id,
-            &model_id,
+            provider,
+            model,
             &usage,
             request.cache_retention,
             web_search_calls,
@@ -781,12 +861,7 @@ impl<'a> LlmGateway<'a> {
             Ok(settled) => settled,
             Err(super::cost::CostError::Invalid(error)) => return Err(error),
             Err(super::cost::CostError::Unrepresentable(error)) => {
-                self.record_unrepresentable_liability(
-                    node,
-                    &provider_id,
-                    &model_id,
-                    &total_call_usage,
-                )?;
+                self.record_unrepresentable_liability(node, provider, model, &total_call_usage)?;
                 return Err(error);
             }
         };
@@ -800,8 +875,8 @@ impl<'a> LlmGateway<'a> {
             match self.cost_microusd(
                 node,
                 routes,
-                &provider_id,
-                &model_id,
+                provider,
+                model,
                 attempt_usage,
                 request.cache_retention,
                 None,
@@ -813,8 +888,8 @@ impl<'a> LlmGateway<'a> {
                     else {
                         self.record_unrepresentable_liability(
                             node,
-                            &provider_id,
-                            &model_id,
+                            provider,
+                            model,
                             &total_call_usage,
                         )?;
                         return Err(StepError::failed(
@@ -832,8 +907,8 @@ impl<'a> LlmGateway<'a> {
                 Err(super::cost::CostError::Unrepresentable(error)) => {
                     self.record_unrepresentable_liability(
                         node,
-                        &provider_id,
-                        &model_id,
+                        provider,
+                        model,
                         &total_call_usage,
                     )?;
                     return Err(error);
@@ -842,8 +917,8 @@ impl<'a> LlmGateway<'a> {
         }
         let mut event = json!({
             "node": node.id,
-            "provider": provider_id,
-            "model": model_id,
+            "provider": provider,
+            "model": model,
             "seed": request.seed,
             "reasoning_effort": request.reasoning_effort,
             "temperature": request.temperature,
@@ -931,7 +1006,7 @@ impl<'a> LlmGateway<'a> {
             );
             return Err(StepError::failed(
                 &node.id,
-                format!("model `{provider_id}/{model_id}` has {detail} for the run cost budget"),
+                format!("model `{provider}/{model}` has {detail} for the run cost budget"),
             ));
         }
         self.check_budget()?;
@@ -940,7 +1015,7 @@ impl<'a> LlmGateway<'a> {
                 node: node.id.clone(),
             });
         }
-        Ok((response, total_failed_usage))
+        Ok(Some((response, total_failed_usage)))
     }
 
     fn retry_usage_reservation(
