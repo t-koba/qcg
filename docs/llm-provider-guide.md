@@ -1151,7 +1151,9 @@ remain unknown, so retries/fallback are not an upstream spending guarantee.
 Tool arguments from HTTP providers follow the same JSON number rules as
 contract inputs: integer tokens must fit `[-2^63, 2^64-1]`, and decimals and
 exponents must be finite `f64` values. This includes Messages tool inputs in
-the response envelope and JSON assembled from streamed argument deltas.
+the response envelope and JSON assembled from streamed argument deltas. Persisted
+model state follows the same rule when it is read, so an older memo with a
+rounded integer is refused rather than replayed.
 
 Final answer text blocks are concatenated in provider order without adding
 separators. The assembled answer is screened before use or memoization;

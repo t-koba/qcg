@@ -225,5 +225,5 @@ pub fn read_model_state(metadata: &Utf8Path, name: &str) -> Result<Value, StepEr
     if hex::encode(Sha256::digest(&bytes)) != name {
         return Err(invalid());
     }
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
+    model::parse_json_guarded(&bytes).map_err(|_| invalid())
 }

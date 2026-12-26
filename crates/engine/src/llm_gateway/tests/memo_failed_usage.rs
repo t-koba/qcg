@@ -446,3 +446,25 @@ async fn known_failed_usage_paused_replay_is_unchanged() {
     let _ = std::fs::remove_dir_all(&source_dir);
     let _ = std::fs::remove_dir_all(&replay_dir);
 }
+
+#[test]
+fn persisted_model_state_rejects_rounded_integer_tokens() {
+    use sha2::Digest as _;
+
+    let dir = test_dir("memo-out-of-range-number");
+    let bytes = br#"{"content":[{"type":"tool_call","id":"call1","name":"lookup","args":{"id":18446744073709551617}}]}"#;
+    let name = hex::encode(sha2::Sha256::digest(bytes));
+    let memo_dir = dir.join("llm-memo");
+    std::fs::create_dir_all(&memo_dir).expect("memo directory should be created");
+    std::fs::write(memo_dir.join(format!("{name}.json")), bytes)
+        .expect("hashed memo should be written");
+
+    let error = read_model_state(&dir, &name).expect_err("out-of-range token must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("private model state is missing or did not verify")
+    );
+    assert!(!error.to_string().contains("18446744073709551617"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
