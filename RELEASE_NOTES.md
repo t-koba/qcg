@@ -28,6 +28,8 @@ equality remain accepted; explicit flow retries start fresh step allowances.
 `llm_call` reports cumulative step usage (`tokens_total`) including known
 failed attempts alongside the configured limit (`max_tokens_total`).
 Step annotations can no longer overwrite provider or usage fields.
+`qcg docs run-events` now lists optional fields and distinguishes the two
+`context_compacted` payloads.
 `runs compare` verifies recorded generator packages before reporting. OTLP
 traces go to the configured endpoint without following redirects.
 

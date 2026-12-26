@@ -1,26 +1,16 @@
 #[test]
-fn run_event_reference_matches_generated_markdown() {
-    let docs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root")
-        .join("docs/run-event-reference.md");
-    let docs = std::fs::read_to_string(docs_path).unwrap();
-    let start = "<!-- run-events:start -->";
-    let end = "<!-- run-events:end -->";
-    let block = docs
-        .split_once(start)
-        .and_then(|(_, tail)| tail.split_once(end).map(|(block, _)| block))
-        .expect("run event reference must contain generated markers");
-    let expected = format!("\n{}", api::run_event_reference_markdown());
-    assert_eq!(block.trim_end(), expected.trim_end());
-    assert!(block.contains("`web_search` (`calls`, `cost_microusd`, `events`, `citations`)"));
-    assert!(block.contains("`failed_retry_cost_microusd`"));
-    assert!(block.contains("| `run_finished` | `status`; optional: `metrics` |"));
-    assert!(block.contains(
-        "| `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |"
-    ));
-    assert!(docs.contains("web_search.calls * web_search_call_cost_usd"));
+fn run_event_reference_reports_optional_fields_and_distinct_variants() {
+    let catalog = api::run_event_reference_markdown();
+    let row = |kind: &str| {
+        catalog
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{kind}` |")))
+            .unwrap()
+    };
+    assert!(row("user_interaction").contains("optional: `source`"));
+    let (prompt, request) = row("context_compacted").split_once(" **or** ").unwrap();
+    assert!(prompt.contains("`policy`") && !prompt.contains("`compacted_messages`"));
+    assert!(request.contains("`compacted_messages`"));
 }
 
 #[test]

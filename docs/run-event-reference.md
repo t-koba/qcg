@@ -166,56 +166,58 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | Event | `data` fields (required unless marked optional) |
 |---|---|
 | `elapsed_accounted` | `active_nanoseconds`, `active_started_at` |
-| `run_queued` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode` |
-| `run_started` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`, `step_budget_baseline` |
+| `run_queued` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`; optional: `answers`, `audit_raise`, `confirmations`, `effective_max_total_steps`, `effective_policy_origin`, `labels`, `package_sha256`, `parallel_compatibility`, `parallel_compatibility_origin`, `parent_run_id`, `priority`, `queued_at`, `resource_hashes`, `retention_days`, `reuse` |
+| `run_started` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`, `step_budget_baseline`; optional: `answers`, `audit_raise`, `confirmations`, `effective_max_total_steps`, `effective_policy_origin`, `labels`, `package_sha256`, `parallel_compatibility`, `parallel_compatibility_origin`, `parent_run_id`, `priority`, `queued_at`, `resource_hashes`, `retention_days`, `reuse` |
 | `run_resumed` | `step_budget_baseline` |
 | `graph_resolved` | `nodes` |
-| `resource` | `name`, `type`, `source`, `sha256`, `bytes`, `cache`, `trust`, `llm_visible` |
-| `skill_read` | `resource`, `skill`, `selector`, `already_active`, `exposure` |
-| `step_started` | `type`, `attempt` |
+| `resource` | `name`, `type`, `source`, `sha256`, `bytes`, `cache`, `trust`, `llm_visible`; optional: `diagnostics`, `files`, `pin_sha256`, `snapshot` |
+| `skill_read` | `resource`, `skill`, `selector`, `already_active`, `exposure`; optional: `file` |
+| `step_started` | `type`, `attempt`; optional: `parallel` |
 | `step_retry` | `attempt`, `max_attempts`, `error` |
-| `step_finished` | `status` |
+| `step_finished` | `status`; optional: `answer`, `failed_files`, `failed_output`, `files`, `findings`, `output`, `output_name`, `parallel`, `question`, `reason`, `to` |
 | `step_replayed` | `status` |
 | `step_skipped` | `reason`; optional: `metrics` |
 | `foreach_iteration` | `index` |
 | `foreach_budget_exhausted` | `requested_iterations`, `executed_iterations`, `max_iterations` |
 | `repair_attempt_started` | `repair`, `recheck`, `attempt`, `max_attempts` |
-| `repair_attempt_finished` | `attempt`, `status` |
+| `repair_attempt_finished` | `attempt`, `status`; optional: `confirm`, `findings`, `question`, `reason` |
 | `regenerate_attempt_started` | `attempt`, `max_attempts` |
-| `regenerate_attempt_finished` | `attempt`, `status` |
-| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `tokens_total`, `max_tokens_total`, `inference`, `failed_retry_tokens`, `failed_retry_cost_microusd`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`) |
+| `regenerate_attempt_finished` | `attempt`, `status`; optional: `confirm`, `findings`, `question`, `reason` |
+| `llm_call` | `provider`, `model`, `max_tokens`, `tokens`, `cost_microusd`; optional: `agent`, `attempt`, `cache_retention`, `cache_write_policy`, `cost_estimated`, `failed_retry_cost_microusd`, `failed_retry_tokens`, `inference`, `max_tokens_total`, `parallel_tool_calls`, `reasoning_effort`, `repair`, `retry_decisions`, `seed`, `stop_reason`, `stop_sequences`, `stream`, `structured_output`, `temperature`, `tokens_total`, `tool_choice`, `top_p`, `turn`, `verbosity`, `web_search` |
 | `llm_delta` | `provider`, `model`, `index`, `text` |
 | `llm_memo` | `request_digest`, `memo_ref`; optional: `anthropic_continuation`, `reused_from` |
 | `agent_checkpoint` | `turn`, `phase`, `checkpoint` |
 | `agent_file_changes` | `removed_files`, `written_files` |
 | `agent_delegated` | `agent`, `tool_call_id`, `tools`, `max_calls`, `max_iterations`, `max_tokens_total`, `max_tool_calls_total` |
 | `agent_completed` | `agent`, `tool_call_id`, `turn`, `tokens_total` |
-| `agent_failed` | `agent`, `code`, `action`, `message`; optional: `tool_call_id` (delegated calls only), `resource_exhaustion` (`{resource, used, allowed}`) |
+| `agent_failed` | `agent`, `code`, `action`, `message`; optional: `resource_exhaustion`, `tool_call_id` |
 | `agent_handoff` | `agent`, `tool_call_id` |
-| `context_compacted` | none |
+| `context_compacted` | `policy`, `original_bytes`, `final_bytes`, `limit_bytes` **or** `scope`, `policy`, `original_bytes`, `final_bytes`, `limit_bytes`, `compacted_tool_results`, `compacted_messages` |
 | `llm_validation_failed` | `attempt`, `message` |
-| `llm_route_failed` | `provider`, `model`, `attempt`, `kind`; optional: `inference`, `tokens`, `cost_microusd` (settled failed-attempt charge; absent=unpriced), `cost_estimated` |
-| `llm_cost_unresolved` | `provider`, `model`, `tokens`, `liability`; optional: `web_search` (`calls`, `cost_microusd` — null hosted-search liability marker) |
-| `tool_call` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
-| `mcp_cleanup_settled` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated` |
-| `guardrail_evaluated` | `guardrail`, `kind`, `stage`, `passed`, `tripwire` |
-| `guardrail_error` | `guardrail`, `kind`, `stage`, `error_kind`, `code`, `message`, `policy` |
-| `guardrail_tripwire` | `guardrail`, `kind`, `stage`, `violation` |
+| `llm_route_failed` | `provider`, `model`, `attempt`, `kind`; optional: `cost_estimated`, `cost_microusd`, `fallback_index`, `fallback_taken`, `inference`, `retry_decisions`, `routes_total`, `tokens`, `web_search` |
+| `llm_cost_unresolved` | `provider`, `model`, `tokens`, `liability`; optional: `web_search` |
+| `tool_call` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated`; optional: `agent`, `cleanup_error`, `cleanup_settlement`, `error`, `server` |
+| `mcp_cleanup_settled` | `tool`, `id`, `status`, `phase`, `duration_ms`, `arguments`, `result`, `sources`, `truncated`; optional: `agent`, `cleanup_error`, `cleanup_settlement`, `error`, `server` |
+| `guardrail_evaluated` | `guardrail`, `kind`, `stage`, `passed`, `tripwire`; optional: `tool`, `violation` |
+| `guardrail_error` | `guardrail`, `kind`, `stage`, `error_kind`, `code`, `message`, `policy`; optional: `tool` |
+| `guardrail_tripwire` | `guardrail`, `kind`, `stage`, `violation`; optional: `tool` |
 | `tool_backend_resolved` | `tool`, `backend`, `argv` |
-| `user_interaction` | none |
+| `user_interaction` | optional: `source` |
 | `out_of_contract` | `policy`, `reason` |
-| `confirm_request` | `confirm` |
-| `side_effect` | `kind`, `target`, `decision` |
-| `dry_run` | `kind`, `target` |
-| `artifact` | `path`, `sha256`, `bytes`, `label`, `required` |
+| `confirm_request` | `confirm`; optional: `files`, `parallel` |
+| `side_effect` | `kind`, `target`, `decision`; optional: `details`, `dry_run`, `operation_digest`, `policy` |
+| `dry_run` | `kind`, `target`; optional: `details`, `operation_digest` |
+| `artifact` | `path`, `sha256`, `bytes`, `label`, `required`; optional: `description`, `mime`, `preview` |
 | `run_waiting` | `question_id`, `question` |
-| `run_error` | `error`; optional: `reason`, `metrics`, `run_reference` (`resource`, `selector_kind`, `selector_value`) |
+| `run_error` | `error`; optional: `metrics`, `reason`, `run_reference` |
 | `run_canceled` | `reason`; optional: `metrics` |
 | `run_interrupted` | `reason`; optional: `metrics` |
-| `run_finished` | `status`; optional: `metrics` |
+| `run_finished` | `status`; optional: `failures`, `metrics`, `reason` |
 | `lagged` | `action` |
 
-`run_error.run_reference` is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.
+`agent_failed.tool_call_id` identifies a delegated call. `resource_exhaustion` records `resource`, `used` and `allowed`. An absent `llm_route_failed.cost_microusd` means the attempt was not priced. `llm_cost_unresolved.web_search` marks unresolved search liability with null `calls` and `cost_microusd`.
+
+`run_error.run_reference` (`resource`, `selector_kind`, `selector_value`) is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.
 
 Stored `run_queued` and `run_started` identities use the current journal schema and always carry `elapsed_budget_mode`; runtime folding refuses older qcg-owned identity formats. Before installing, convert supported older journals with `qcg runs migrate-step-budget` as described in [operations](operations.md#pre-install-run-journal-conversion). Engine-written `run_started` and `run_resumed` events always carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Missing or unsupported baselines and mismatches with folded usage or charges prevent execution.
 <!-- run-events:end -->

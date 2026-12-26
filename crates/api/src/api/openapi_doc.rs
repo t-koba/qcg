@@ -247,51 +247,62 @@ fn response_schema(schema: ResponseSchema) -> Value {
     }
 }
 
+fn event_fields(schema: &Value) -> String {
+    let required = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let mut optional = schema["properties"]
+        .as_object()
+        .expect("event object properties")
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !required.contains(name))
+        .collect::<Vec<_>>();
+    optional.sort_unstable();
+    let mut fields = Vec::new();
+    if !required.is_empty() {
+        fields.push(format!("`{}`", required.join("`, `")));
+    }
+    if !optional.is_empty() {
+        fields.push(format!("optional: `{}`", optional.join("`, `")));
+    }
+    fields.join("; ")
+}
+
 pub fn run_event_reference_markdown() -> String {
     let components = openapi_components();
     let mut markdown = String::from(
         "## RunEvent Reference\n\nGenerated from the OpenAPI `RunEvent` schema. Every event uses the required envelope fields `seq`, `ts`, `run_id`, `trace_id`, `span_id`, `kind`, and `data`; `path` is present for node-scoped events. Trace and span IDs use W3C-compatible hexadecimal widths. Unknown `kind` values are preserved with opaque `data`.\n\n| Event | `data` fields (required unless marked optional) |\n|---|---|\n",
     );
     for (event, schema_name) in run_event_data_schemas() {
-        let required = components["schemas"][schema_name]["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|field| format!("`{field}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let fields = if required.is_empty() {
-            "none"
+        let schema = &components["schemas"][schema_name];
+        let fields = if let Some(variants) = schema["anyOf"].as_array() {
+            variants
+                .iter()
+                .map(|variant| {
+                    let pointer = variant["$ref"]
+                        .as_str()
+                        .and_then(|r| r.strip_prefix("#/components"))
+                        .expect("event variant component reference");
+                    event_fields(
+                        components
+                            .pointer(pointer)
+                            .expect("registered event variant"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" **or** ")
         } else {
-            &required
+            event_fields(schema)
         };
-        markdown.push_str(&format!("| `{event}` | {fields}"));
-        if event == "agent_failed" {
-            markdown.push_str("; optional: `tool_call_id` (delegated calls only), `resource_exhaustion` (`{resource, used, allowed}`)");
-        } else if event == "llm_call" {
-            markdown.push_str(
-                "; optional: `tokens_total`, `max_tokens_total`, `inference`, `failed_retry_tokens`, `failed_retry_cost_microusd`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`)",
-            );
-        } else if event == "llm_route_failed" {
-            markdown.push_str("; optional: `inference`, `tokens`, `cost_microusd` (settled failed-attempt charge; absent=unpriced), `cost_estimated`");
-        } else if event == "llm_cost_unresolved" {
-            markdown.push_str("; optional: `web_search` (`calls`, `cost_microusd` — null hosted-search liability marker)");
-        } else if event == "llm_memo" {
-            markdown.push_str("; optional: `anthropic_continuation`, `reused_from`");
-        } else if event == "run_finished" {
-            markdown.push_str("; optional: `metrics`");
-        } else if event == "run_error" {
-            markdown.push_str(
-                "; optional: `reason`, `metrics`, `run_reference` (`resource`, `selector_kind`, `selector_value`)",
-            );
-        } else if matches!(event, "run_canceled" | "run_interrupted" | "step_skipped") {
-            markdown.push_str("; optional: `metrics`");
-        }
-        markdown.push_str(" |\n");
+        markdown.push_str(&format!("| `{event}` | {fields} |\n"));
     }
+    markdown.push_str("\n`agent_failed.tool_call_id` identifies a delegated call. `resource_exhaustion` records `resource`, `used` and `allowed`. An absent `llm_route_failed.cost_microusd` means the attempt was not priced. `llm_cost_unresolved.web_search` marks unresolved search liability with null `calls` and `cost_microusd`.\n");
     markdown.push_str(
-        "\n`run_error.run_reference` is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.\n",
+        "\n`run_error.run_reference` (`resource`, `selector_kind`, `selector_value`) is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.\n",
     );
     markdown.push_str(
         "\nStored `run_queued` and `run_started` identities use the current journal schema and always carry `elapsed_budget_mode`; runtime folding refuses older qcg-owned identity formats. Before installing, convert supported older journals with `qcg runs migrate-step-budget` as described in [operations](operations.md#pre-install-run-journal-conversion). Engine-written `run_started` and `run_resumed` events always carry `step_budget_baseline` version 1: `used` is total consumed steps at the boundary and `charged` is the cumulative charge-ledger count. Missing or unsupported baselines and mismatches with folded usage or charges prevent execution.\n",
