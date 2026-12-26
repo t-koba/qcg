@@ -947,7 +947,7 @@ it.each(["settled", "open", "before marker", "repeat", "slow", "marker", "reopen
   },
 );
 
-it.each(["partial EOF", "timeout", "refusal", "network error"])(
+it.each(["partial EOF", "malformed JSON", "missing cursor", "timeout", "refusal", "network error"])(
   "resumes an incomplete terminal log only on request after %s", async (stop) => {
     vi.useFakeTimers();
     const store = new RunStore();
@@ -955,10 +955,13 @@ it.each(["partial EOF", "timeout", "refusal", "network error"])(
     store.applySnapshot(snapshot(2, "succeeded"));
     store.errorText = "unrelated";
     const frame = (seq: number) => `data: {"seq":${seq},"kind":"detail"}\n\n`;
-    const partial = stop === "partial EOF";
+    const broken = stop === "malformed JSON" ? "{" : stop === "missing cursor" ? '{"kind":"detail"}' : null;
+    const partial = stop === "partial EOF" || broken !== null;
     const events = vi.fn();
-    if (partial) events.mockResolvedValueOnce(new Response(frame(1)));
-    else if (stop === "timeout") events.mockResolvedValueOnce(new Response(new ReadableStream()));
+    if (partial) {
+      const tail = broken ? `data: ${broken}\n\n${frame(2)}` : "";
+      events.mockResolvedValueOnce(new Response(frame(1) + tail));
+    } else if (stop === "timeout") events.mockResolvedValueOnce(new Response(new ReadableStream()));
     else events.mockRejectedValueOnce(stop === "refusal" ? { status: 403 } : new TypeError());
     store.api.events = events.mockResolvedValueOnce(new Response((partial ? "" : frame(1)) + frame(2)));
     store.ensureSubscribed("test");

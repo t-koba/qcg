@@ -1047,10 +1047,17 @@ export class RunStore {
                     owesReplay = !interrupted && (isActive(tab.runState) || !replay);
                     break read;
                   }
+                  if (event.kind !== "shutdown" && (typeof event.kind !== "string" || !event.kind ||
+                      !Number.isSafeInteger(event.seq) || event.seq <= 0)) {
+                    interrupted = true;
+                    break read;
+                  }
                   this.#applyEvent(runId, event);
                   if (source.deadline !== undefined && tab.lastStreamSeq >= tab.lastSnapshotSeq) break read;
                 } catch {
-                  if (runId === this.currentRun) this.errorText = "The server sent an invalid run event.";
+                  // A later frame must not move the replay cursor past a broken record.
+                  interrupted = true;
+                  break read;
                 }
               }
             }
