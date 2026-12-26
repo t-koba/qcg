@@ -17,7 +17,10 @@ reject out-of-range JSON integers instead of rounding them. Persisted model
 state with an invalid number is refused on read. Run recovery also rejects
 out-of-range numbers in journal events and rebuilds unusable state caches from
 the journal. MCP tool results with out-of-range numbers are likewise refused
-instead of being rounded. A matching `{"text":"42"}` response now keeps its
+instead of being rounded.
+MCP discovery journals a canonical digest of each server's listed
+tools, so a server whose definitions change between runs leaves a
+visible drift record. A matching `{"text":"42"}` response now keeps its
 string instead of being reinterpreted as the number `42`.
 Tool argument checks no longer format
 private argument values into discarded diagnostics.
