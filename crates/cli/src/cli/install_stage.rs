@@ -335,19 +335,13 @@ async fn stage_resolved_package(
     keys: &[crate::registry::TrustedKey],
 ) -> Result<StagedInstall> {
     crate::registry::verify_package(&resolved.entry, keys)?;
-    let public_key = resolved.entry.key_id.as_ref().and_then(|key_id| {
-        keys.iter()
-            .find(|key| &key.id == key_id)
-            .map(|key| hex::encode(&key.public_key))
-    });
+    // The row signature authenticates registry metadata, not archive bytes.
+    // The authenticated SHA-256 binds those bytes; the manifest identity is
+    // checked below after staging.
     let staged = stage_install_source(
         &resolved.entry.url,
         Some(&resolved.entry.sha256),
-        resolved
-            .entry
-            .signature
-            .as_deref()
-            .zip(public_key.as_deref()),
+        None,
         config.limits,
         &config.runtime.operational_limits,
     )

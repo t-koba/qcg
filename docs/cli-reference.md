@@ -182,7 +182,8 @@ JSON event output go to stdout.
   registry. Index rows may carry an Ed25519 `signature` with `key_id`;
   signed rows verify against `$DATA_HOME/trusted-keys.toml` (entries with an
   `expires` timestamp stop verifying after it), while unsigned rows rely on
-  index transport plus the entry `sha256` checked at install.
+  index transport. In either case, install checks archive bytes against the
+  row's `sha256`.
 - `qcg uninstall <id> [--generators-dir dir] [--yes]` removes one installed
   generator ID after checking that the ID is a safe relative path.
 - `qcg skill validate <path> [--library] [--json]` validates an Agent Skills

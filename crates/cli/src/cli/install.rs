@@ -2290,6 +2290,96 @@ on_indeterminate = "fail"
     }
 
     #[tokio::test]
+    async fn signed_registry_row_installs_archive_verified_by_its_digest() {
+        if env_process::isolated() {
+            return;
+        }
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+        let (root, _temp_guard) = test_dir("signed-registry-install");
+        let home = root.join("home");
+        let registry_dir = root.join("registry");
+        let generators = root.join("generators");
+        let source = root.join("signed-src");
+        std::fs::create_dir_all(&home).expect("home dir should be created");
+        std::fs::create_dir_all(&registry_dir).expect("registry dir should be created");
+        let _env = set_registry_home(&home).await;
+        let limits = service::PackageLimits::default();
+        write_packable_source(
+            &source,
+            "[generator]\nid = \"signed-e2e\"\nname = \"Signed E2E\"\nversion = \"1.0.0\"\n",
+        );
+        let archive = registry_dir.join("signed-e2e.pkg");
+        crate::cli::package_cmd::package(
+            &source,
+            &archive,
+            &limits,
+            &policy::OperationalLimits::default(),
+        )
+        .expect("archive should pack");
+        let mut entry = crate::registry::IndexPackage {
+            id: "signed-e2e".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            url: file_url(&archive),
+            sha256: hex::encode(Sha256::digest(
+                std::fs::read(&archive).expect("archive should read"),
+            )),
+            signature: None,
+            key_id: None,
+        };
+        let keypair = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .expect("test registry key should generate");
+        let keypair =
+            Ed25519KeyPair::from_pkcs8(keypair.as_ref()).expect("test registry key should parse");
+        entry.signature = Some(hex::encode(
+            keypair.sign(crate::registry::signature_payload(&entry).as_bytes()),
+        ));
+        entry.key_id = Some("test-release".into());
+        std::fs::write(
+            home.join("trusted-keys.toml"),
+            format!(
+                "[[keys]]\nid = \"test-release\"\npublic_key = \"{}\"\n",
+                hex::encode(keypair.public_key().as_ref())
+            ),
+        )
+        .expect("trusted key should write");
+        std::fs::write(
+            registry_dir.join("index.toml"),
+            format!(
+                "[[packages]]\nid = \"{}\"\nversion = \"{}\"\nurl = \"{}\"\nsha256 = \"{}\"\nsignature = \"{}\"\nkey_id = \"{}\"\n",
+                entry.id,
+                entry.version,
+                entry.url,
+                entry.sha256,
+                entry.signature.as_deref().expect("signed row"),
+                entry.key_id.as_deref().expect("key id"),
+            ),
+        )
+        .expect("signed index should write");
+        let mut registries = crate::registry::RegistryConfig::default();
+        registries
+            .registries
+            .insert("test".into(), file_url(&registry_dir.join("index.toml")));
+        crate::registry::save_registries(&home, &registries).expect("registry config should save");
+
+        let installed = install(
+            test_runtime(),
+            "signed-e2e@^1",
+            &generators,
+            true,
+            false,
+            test_verification(),
+            &limits,
+        )
+        .await
+        .expect("a valid row signature and matching archive digest should install");
+        assert_eq!(installed, "signed-e2e");
+        assert_verified_package(&generators.join("signed-e2e"), "signed-e2e", "1.0.0");
+    }
+
+    #[tokio::test]
     async fn registry_diamond_stages_shared_dependency_once() {
         if env_process::isolated() {
             return;
