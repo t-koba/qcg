@@ -228,6 +228,20 @@ pub(crate) async fn install(
     verification: InstallVerification<'_>,
     limits: &service::PackageLimits,
 ) -> Result<String> {
+    if verification.signature.is_some() != verification.public_key.is_some() {
+        anyhow::bail!("--signature and --public-key must be supplied together");
+    }
+    let registry_source = match crate::registry::split_id_source(source) {
+        Some(registry_source) if !path_exists(Utf8Path::new(source))? => Some(registry_source),
+        _ => None,
+    };
+    if registry_source.is_some()
+        && (verification.sha256.is_some() || verification.signature.is_some())
+    {
+        anyhow::bail!(
+            "direct archive verification options (--sha256, --signature, --public-key) cannot be used with registry package sources; registry entries use their configured digest and trusted-key policy"
+        );
+    }
     reap_stale_install_tmps(generators_dir, &runtime.operational_limits)?;
     let config = InstallConfig {
         runtime,
@@ -236,9 +250,7 @@ pub(crate) async fn install(
         force,
         limits,
     };
-    if let Some((id, requirement)) = crate::registry::split_id_source(source)
-        && !path_exists(Utf8Path::new(source))?
-    {
+    if let Some((id, requirement)) = registry_source {
         let requirement = semver::VersionReq::parse(&requirement)
             .with_context(|| format!("version requirement `{requirement}` is invalid"))?;
         ensure_safe_install_id(&id)?;
@@ -252,9 +264,6 @@ pub(crate) async fn install(
         .await;
     }
     let remote = source.starts_with("http://") || source.starts_with("https://");
-    if verification.signature.is_some() != verification.public_key.is_some() {
-        anyhow::bail!("--signature and --public-key must be supplied together");
-    }
     if remote && verification.sha256.is_none() && verification.signature.is_none() {
         anyhow::bail!(
             "remote installs require --sha256 or an Ed25519 --signature with --public-key"
@@ -1692,6 +1701,62 @@ version = "{version}"
         assert!(generators.join("a/qcg.toml").exists());
         // No backup or temp residue after replace installs.
         assert_no_install_residue(&generators);
+    }
+
+    #[tokio::test]
+    async fn registry_sources_refuse_direct_archive_verification_options_before_reuse() {
+        let (root, _temp_guard) = test_dir("registry-verification-flags");
+        let generators = root.join("generators");
+        write_installed_version(&generators.join("pin-test"), "pin-test", "1.0.0", "");
+        let limits = service::PackageLimits::default();
+
+        // A satisfied installed registry package must not bypass an explicit
+        // caller pin by taking the reuse path.
+        let digest_error = install(
+            test_runtime(),
+            "pin-test@^1",
+            &generators,
+            true,
+            false,
+            InstallVerification {
+                sha256: Some(&"0".repeat(64)),
+                signature: None,
+                public_key: None,
+            },
+            &limits,
+        )
+        .await
+        .expect_err("registry source must refuse direct digest pin");
+        assert!(
+            digest_error
+                .to_string()
+                .contains("cannot be used with registry package sources"),
+            "expected explicit unsupported-option refusal, got: {digest_error}"
+        );
+
+        // A new registry id must refuse before trying to load/resolve any
+        // configured registry; the direct pair is not an alternate trust path.
+        let signature_error = install(
+            test_runtime(),
+            "missing-pin-test@^1",
+            &generators,
+            true,
+            false,
+            InstallVerification {
+                sha256: None,
+                signature: Some("00"),
+                public_key: Some("00"),
+            },
+            &limits,
+        )
+        .await
+        .expect_err("registry source must refuse direct signature pin");
+        assert!(
+            signature_error
+                .to_string()
+                .contains("cannot be used with registry package sources"),
+            "expected explicit unsupported-option refusal, got: {signature_error}"
+        );
     }
 
     #[tokio::test]

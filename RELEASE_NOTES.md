@@ -3,7 +3,10 @@
 ## Generation and deployment
 
 Contracts can replace shipped fill/agent guardrails and schema-retry prompts.
-Deployment policy can tune bounded file operations, anchored reads, run labels,
+Registry installs refuse direct archive-verification flags instead of silently
+ignoring an operator's requested digest or signature; registry packages use the
+configured index digest and trusted-key policy. Deployment policy can tune
+bounded file operations, anchored reads, run labels,
 structured command results and interactive inputs; contract limits remain within
 deployment ceilings. Resolved registry limits govern contract validation,
 execution, run reads, package verification and uninstall; independent runtimes

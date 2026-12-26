@@ -159,9 +159,11 @@ JSON event output go to stdout.
 - `qcg install <path-or-url> [--sha256 HEX] [--signature HEX --public-key HEX]
   [--generators-dir dir] [--yes] [--force]` verifies, stages, validates,
   summarizes permissions, and installs a package. Remote packages must be
-  pinned by SHA-256 or verified by an Ed25519 signature. A bare
-  `<id>[@version-requirement]` instead installs from configured registries
-  (see below), including `[dependencies]` recursively. Package limits come
+  pinned by SHA-256 or verified by an Ed25519 signature. These direct archive
+  verification flags apply only to local/remote archive sources and are refused
+  for `<id>[@version-requirement]` registry sources: registry packages use the
+  index digest and configured trusted-key policy instead. Registry installs
+  include `[dependencies]` recursively (see below). Package limits come
   from `[operational_limits]` in `providers.toml`: `package_max_entries`
   (default 1000), `package_max_bytes` (default 10 MiB expanded),
   `package_max_metadata_bytes` (default: no cap), and
