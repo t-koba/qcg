@@ -795,7 +795,9 @@ impl HttpProvider {
             && let Err(message) = model::validate_json_number_tokens(&body)
         {
             let mut error = LlmError::invalid_response(self.message(message));
-            error.failed_usage = crate::anthropic::response_usage(&value["usage"]).ok();
+            error.failed_usage = crate::anthropic::response_usage(&value["usage"])
+                .ok()
+                .map(Box::new);
             return Err(error);
         }
         Ok((value, credential))
