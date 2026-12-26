@@ -9,7 +9,7 @@ use engine::{
 };
 use jsonschema::error::ValidationErrorKind;
 use llm::{ChatContent, ChatMessage, StopReason};
-use policy::{MAX_JSON_SCHEMA_BYTES, validate_bounded_json_schema};
+use policy::{MAX_JSON_SCHEMA_BYTES, SchemaValidator};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 use std::io::Read;
@@ -383,10 +383,16 @@ pub(crate) fn resolve_workspace_read(
     Ok(full_path)
 }
 
+#[derive(Debug)]
+pub(crate) struct ResponseSchema {
+    pub(crate) document: Value,
+    pub(crate) validator: SchemaValidator,
+}
+
 pub(crate) fn load_schema(
     ctx: &StepContext<'_>,
     node: &NodeDef,
-) -> Result<Option<Value>, StepError> {
+) -> Result<Option<ResponseSchema>, StepError> {
     let params = llm_params(node)?;
     let Some(schema) = &params.schema else {
         return Ok(None);
@@ -454,7 +460,7 @@ pub(crate) fn load_response_schema(
     contract: &Contract,
     node: &NodeDef,
     path: &str,
-) -> Result<Value, StepError> {
+) -> Result<ResponseSchema, StepError> {
     load_package_schema(contract, &node.id, path, "LLM response schema")
 }
 
@@ -463,7 +469,7 @@ pub(crate) fn load_package_schema(
     node_id: &str,
     path: &str,
     label: &str,
-) -> Result<Value, StepError> {
+) -> Result<ResponseSchema, StepError> {
     // Neither path errors nor parser diagnostics may expose package contents.
     let fail = |reason: &str| StepError::failed(node_id, format!("{label} {reason}"));
     let schema_path = contract
@@ -478,10 +484,14 @@ pub(crate) fn load_package_schema(
             fail("could not be read")
         }
     })?;
-    let schema = contract::parse_json_guarded(&source)
+    let document = contract::parse_json_guarded(&source)
         .map_err(|_| fail("is not valid JSON within the supported numeric range"))?;
-    validate_bounded_json_schema(&schema).map_err(|_| fail("is invalid or unsafe"))?;
-    Ok(schema)
+    let validator =
+        policy::compile_bounded_validator(&document).map_err(|_| fail("is invalid or unsafe"))?;
+    Ok(ResponseSchema {
+        document,
+        validator,
+    })
 }
 
 pub(crate) fn append_declared_context(
@@ -938,10 +948,13 @@ pub(crate) fn structured_resource_selector(
 /// JSON in markdown fences or add prose before and after the payload, so the
 /// parser tries the raw text first and then falls back to extracting the
 /// fenced block or any balanced object or array region.
-pub(crate) fn parse_llm_json(text: &str) -> Result<Value, String> {
+pub(crate) fn parse_llm_json(
+    text: &str,
+    validator: Option<&SchemaValidator>,
+) -> Result<Value, String> {
     let trimmed = text.trim();
     if let Some(value) = parse_raw_json_value(trimmed)? {
-        return unwrap_text_wrapped(value);
+        return unwrap_text_wrapped(value, validator);
     }
     if trimmed.starts_with("```") {
         let without_first_fence = trimmed
@@ -953,21 +966,25 @@ pub(crate) fn parse_llm_json(text: &str) -> Result<Value, String> {
             None => without_first_fence,
         };
         if let Some(value) = parse_raw_json_value(body.trim())? {
-            return Ok(value);
+            // Without a schema, the explicit fence identifies the payload.
+            if validator.is_none() {
+                return Ok(value);
+            }
+            return unwrap_text_wrapped(value, validator);
         }
     }
     // Prose before/after the payload is handled by the balanced candidate
     // scanner below.
     for (start, end) in balanced_json_candidates(trimmed) {
         if let Some(value) = parse_raw_json_value(&trimmed[start..=end])? {
-            return unwrap_text_wrapped(value);
+            return unwrap_text_wrapped(value, validator);
         }
     }
     Err("LLM response did not contain a JSON value".into())
 }
 
 fn parse_raw_json_value(text: &str) -> Result<Option<Value>, String> {
-    let Ok(raw) = serde_json::from_str::<Box<RawValue>>(text) else {
+    let Ok(raw) = serde_json::from_str::<&RawValue>(text) else {
         return Ok(None);
     };
     validate_json_number_tokens(raw.get())?;
@@ -976,7 +993,7 @@ fn parse_raw_json_value(text: &str) -> Result<Option<Value>, String> {
         .map_err(|error| format!("invalid JSON: {error}"))
 }
 
-pub(crate) fn balanced_json_candidates(text: &str) -> Vec<(usize, usize)> {
+fn balanced_json_candidates(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut stack: Vec<(usize, u8)> = Vec::new();
     let mut candidates = Vec::new();
@@ -1065,14 +1082,10 @@ const MAX_SAFE_SCHEMA_VIOLATIONS: usize = 8;
 const MAX_SAFE_SCHEMA_PATH_BYTES: usize = 128;
 
 pub(crate) fn safe_schema_validation_error(
-    schema: &Value,
+    validator: &SchemaValidator,
     value: &Value,
     label: &str,
 ) -> Option<String> {
-    let validator = match policy::compile_bounded_validator(schema) {
-        Ok(validator) => validator,
-        Err(_) => return Some(format!("{label} did not satisfy its output schema")),
-    };
     let mut details = Vec::new();
     let mut omitted = false;
     for error in validator
@@ -1148,14 +1161,13 @@ fn safe_schema_text(text: &str, path: bool) -> String {
 }
 
 pub(crate) fn parse_agent_final(
-    _node_id: &str,
     text: &str,
-    schema: Option<&Value>,
+    schema: Option<&SchemaValidator>,
 ) -> Result<Value, String> {
     if text.trim().is_empty() {
         return Err("LLM agent final response was empty".into());
     }
-    let parsed = parse_llm_json(text);
+    let parsed = parse_llm_json(text, schema);
     let value = match (parsed, schema) {
         (Ok(value), _) => value,
         (Err(_), Some(_)) => {
@@ -1199,10 +1211,13 @@ pub(crate) fn append_agent_validation_retry(
 
 /// Unwraps a single-key `{"text": "<json string>"}` response wrapper. Some
 /// models echo the runtime output shape instead of the bare payload.
-pub(crate) fn unwrap_text_wrapped(value: Value) -> Result<Value, String> {
+fn unwrap_text_wrapped(value: Value, validator: Option<&SchemaValidator>) -> Result<Value, String> {
     if let Value::Object(map) = &value
         && map.len() == 1
         && let Some(Value::String(inner)) = map.get("text")
+        // A contract can itself require {"text": "..."}. Never reinterpret
+        // a matching string as a number, an object or a control message.
+        && !validator.is_some_and(|schema| schema.is_valid(&value))
         && let Some(nested) = parse_raw_json_value(inner)?
     {
         return Ok(nested);

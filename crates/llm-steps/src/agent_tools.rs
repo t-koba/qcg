@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 use crate::agent::agent_command_allowed;
-use crate::prompting::load_package_schema;
+use crate::prompting::{ResponseSchema, load_package_schema};
 use crate::request_policy::{effective_request_policy, llm_params};
 use crate::routes::validate_route_sequence;
 use crate::search::validate_web_search_tool;
@@ -508,7 +508,7 @@ pub(crate) fn load_agent_output_schema(
     node_id: &str,
     agent_name: &str,
     path: &str,
-) -> Result<Value, StepError> {
+) -> Result<ResponseSchema, StepError> {
     load_package_schema(
         contract,
         node_id,

@@ -297,7 +297,7 @@ impl StepExecutor for LlmAgentStep {
                 AgentModelTurn {
                     number: turn,
                     messages: &messages,
-                    response_schema: response_schema.as_ref(),
+                    response_schema: response_schema.as_ref().map(|s| &s.document),
                     pending: &mut pending_opt,
                     prompt: &prompt_text,
                     local,
@@ -317,7 +317,7 @@ impl StepExecutor for LlmAgentStep {
                     calls: &tool_calls,
                     stop,
                     provider_state: &mut next_provider_state,
-                    response_schema: response_schema.as_ref(),
+                    response_schema: response_schema.as_ref().map(|s| &s.validator),
                     messages: &mut messages,
                     params: &params,
                     state: &mut state,
@@ -509,7 +509,7 @@ struct AgentRunSetup {
     prompt_text: String,
     pending: Option<Vec<PendingSkillRead>>,
     params: LlmParams,
-    response_schema: Option<Value>,
+    response_schema: Option<crate::prompting::ResponseSchema>,
     max_turns: usize,
     max_tokens_total: u64,
     max_tool_calls_total: usize,
@@ -747,7 +747,7 @@ struct AgentReply<'a> {
     calls: &'a [ChatToolCall],
     stop: llm::StopReason,
     provider_state: &'a mut Option<Value>,
-    response_schema: Option<&'a Value>,
+    response_schema: Option<&'a policy::SchemaValidator>,
     messages: &'a mut Vec<ChatMessage>,
     params: &'a LlmParams,
     state: &'a mut AgentLoopState,
@@ -817,7 +817,7 @@ async fn handle_agent_reply(
         return Err(error);
     }
     if tool_calls.is_empty() {
-        let value = match parse_agent_final(&node.id, text, response_schema) {
+        let value = match parse_agent_final(text, response_schema) {
             Ok(value) => value,
             Err(error) => {
                 record_llm_validation_failure(ctx, node, turn, &error)?;

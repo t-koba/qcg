@@ -117,6 +117,7 @@ impl StepExecutor for LlmFillStep {
         node: &NodeDef,
     ) -> Result<StepOutcome, StepError> {
         let schema = load_schema(ctx, node)?;
+        let validator = schema.as_ref().map(|s| &s.validator);
         let rendered = render_prompt(ctx, node)?;
         let base_text = rendered.text;
         let mut pending_opt = Some(rendered.pending);
@@ -143,7 +144,7 @@ impl StepExecutor for LlmFillStep {
                 ctx,
                 node,
                 &self.runtime,
-                schema.clone(),
+                schema.as_ref().map(|s| s.document.clone()),
                 crate::prompting::RenderedPrompt {
                     text: prompt,
                     pending,
@@ -165,7 +166,7 @@ impl StepExecutor for LlmFillStep {
                 ));
             }
             let text = completion.text;
-            let value = match parse_llm_json(&text) {
+            let value = match parse_llm_json(&text, validator) {
                 Ok(value) => value,
                 Err(error) => {
                     let message = format!("LLM response was not JSON: {error}");
@@ -183,7 +184,7 @@ impl StepExecutor for LlmFillStep {
                     });
                 }
             };
-            if let Some(schema) = &schema
+            if let Some(schema) = validator
                 && let Some(message) = safe_schema_validation_error(schema, &value, "LLM response")
             {
                 record_llm_validation_failure(ctx, node, attempt, &message)?;

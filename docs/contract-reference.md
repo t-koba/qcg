@@ -1102,6 +1102,10 @@ response's usage; a call admitted below the limit can still exceed it.
 
 The response `schema` parameter is available only on `llm.fill` and
 `llm.agent`; the other LLM steps reject it rather than silently ignoring it.
+For these steps and specialist `output_schema`, a JSON object such as
+`{"text":"42"}` that satisfies the schema is kept intact. Otherwise, QCG can
+recover JSON encoded inside a single `text` field, including in fenced
+responses. The recovered value must still satisfy the declared schema.
 
 `foreach`
 : Iterate over an array or object at `items` and execute the named `subflow`

@@ -213,7 +213,7 @@ impl LlmRepairStep {
         )
         .await?;
         let text = response_text(response.content)?;
-        let value = parse_llm_json(&text).map_err(|error| {
+        let value = parse_llm_json(&text, None).map_err(|error| {
             StepError::failed(
                 &node.id,
                 format!("repair patch output was not JSON: {error}"),

@@ -146,7 +146,7 @@ pub(crate) async fn execute_specialist_agent(
             services.runtime,
             messages.clone(),
             MessageRequestOptions {
-                response_schema: output_schema.clone(),
+                response_schema: output_schema.as_ref().map(|s| s.document.clone()),
                 tools: &tool_specs,
                 model,
                 policy: Some(&invocation_policy),
@@ -220,7 +220,8 @@ pub(crate) async fn execute_specialist_agent(
         if tool_calls.is_empty() {
             let text = text_parts.join("\n");
             scan_llm_text(ctx, node, &text)?;
-            let value = match parse_agent_final(&node.id, &text, output_schema.as_ref()) {
+            let value = match parse_agent_final(&text, output_schema.as_ref().map(|s| &s.validator))
+            {
                 Ok(value) => value,
                 Err(error) => {
                     record_llm_validation_failure(ctx, node, turn, &error)?;

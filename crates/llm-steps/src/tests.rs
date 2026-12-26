@@ -610,30 +610,31 @@ impl Drop for TempRoot {
 #[test]
 fn parse_llm_json_extracts_the_first_supported_value_without_echoing_input() {
     let noisy = "Here is the design:\n\n{ \"package\": {\"manifest\": {}}, \"note\": \"has } brace in string\" }\n\nHope that helps!";
-    let value = parse_llm_json(noisy).expect("balanced object should parse");
+    let value = parse_llm_json(noisy, None).expect("balanced object should parse");
     assert!(value["package"]["manifest"].is_object());
     assert_eq!(value["note"], "has } brace in string");
     let sentinel = "SENTINEL_PROVIDER_OUTPUT_SECRET";
-    let error = parse_llm_json(sentinel).expect_err("plain text must not parse as JSON");
+    let error = parse_llm_json(sentinel, None).expect_err("plain text must not parse as JSON");
     assert!(error.contains("did not contain a JSON value"), "{error}");
     assert!(!error.contains(sentinel), "provider output leaked: {error}");
     let two = "{\"a\":1} trailing {\"b\":2}";
-    let value = parse_llm_json(two).expect("first object should parse");
+    let value = parse_llm_json(two, None).expect("first object should parse");
     assert_eq!(value["a"], 1);
 
     let noisy = "The draft was {not valid JSON}; the final answer is [1, {\"ok\": true}].";
-    let value = parse_llm_json(noisy).expect("later balanced array should parse");
+    let value = parse_llm_json(noisy, None).expect("later balanced array should parse");
     assert_eq!(value, json!([1, { "ok": true }]));
     let inner = r#"{"package":{"manifest":{},"sources":{}}}"#;
     let wrapped = format!(r#"{{"text": {}}}"#, serde_json::to_string(inner).unwrap());
-    let value = parse_llm_json(&wrapped).expect("text wrapper should unwrap");
+    let value = parse_llm_json(&wrapped, None).expect("text wrapper should unwrap");
     assert!(value["package"]["manifest"].is_object());
 
     // {"answer": "..."} - single key but not "text" - must not be unwrapped.
-    let value = parse_llm_json(r#"{"answer":"42"}"#).expect("should parse");
+    let value = parse_llm_json(r#"{"answer":"42"}"#, None).expect("should parse");
     assert_eq!(value["answer"], "42");
     let noisy = r#"final JSON: {"value":18446744073709551616}."#;
-    let error = parse_llm_json(noisy).expect_err("out-of-range candidate must not be rounded");
+    let error =
+        parse_llm_json(noisy, None).expect_err("out-of-range candidate must not be rounded");
     assert!(
         error.contains("numbers must be integers"),
         "unexpected error: {error}"
@@ -641,7 +642,8 @@ fn parse_llm_json_extracts_the_first_supported_value_without_echoing_input() {
 
     let inner = r#"{"value":18446744073709551616}"#;
     let wrapped = format!(r#"{{"text":{}}}"#, serde_json::to_string(inner).unwrap());
-    let error = parse_llm_json(&wrapped).expect_err("wrapped unsupported integer must be rejected");
+    let error =
+        parse_llm_json(&wrapped, None).expect_err("wrapped unsupported integer must be rejected");
     assert!(
         error.contains("numbers must be integers"),
         "unexpected error: {error}"
@@ -675,19 +677,24 @@ fn agent_final_schema_is_locally_enforced_after_robust_json_parsing() {
             "sources": { "type": "array", "items": { "type": "string" } }
         }
     });
-    let valid = parse_agent_final(
-        "research",
-        "```json\n{\"summary\":\"done\",\"sources\":[\"https://example.test\"]}\n```",
-        Some(&schema),
-    )
-    .expect("fenced JSON should be parsed and validated");
-    assert_eq!(valid["summary"], "done");
-    let error = parse_agent_final(
-        "research",
-        "{\"summary\":\"missing sources\"}",
-        Some(&schema),
-    )
-    .expect_err("missing required output must fail");
+    let text_schema =
+        policy::compile_bounded_validator(&json!({"type":"object", "required":["text"]})).unwrap();
+    let literal = json!({"text":"18446744073709551617"});
+    assert_eq!(
+        parse_agent_final(&literal.to_string(), Some(&text_schema)).unwrap(),
+        literal
+    );
+    let schema = policy::compile_bounded_validator(&schema).unwrap();
+    let expected = json!({"summary":"done", "sources":["https://example.test"]});
+    let wrapped = json!({"text": expected.to_string()});
+    for payload in [&expected, &wrapped] {
+        assert_eq!(
+            parse_agent_final(&format!("```json\n{payload}\n```"), Some(&schema)).unwrap(),
+            expected
+        );
+    }
+    let error = parse_agent_final("{\"summary\":\"missing sources\"}", Some(&schema))
+        .expect_err("missing required output must fail");
     assert!(error.contains("schema path /required"), "{error}");
     assert!(
         error.contains("missing required property `sources`"),
@@ -701,8 +708,8 @@ fn agent_final_schema_is_locally_enforced_after_robust_json_parsing() {
     let secret = "SENTINEL_PROVIDER_RESPONSE_SECRET";
     let response = json!({"summary": secret, "sources": secret});
     let response_text = serde_json::to_string(&response).unwrap();
-    let error = parse_agent_final("research", &response_text, Some(&schema))
-        .expect_err("invalid field type must fail");
+    let error =
+        parse_agent_final(&response_text, Some(&schema)).expect_err("invalid field type must fail");
     assert!(
         error.contains("schema path /properties/sources/type"),
         "{error}"
@@ -724,7 +731,6 @@ fn agent_final_schema_is_locally_enforced_after_robust_json_parsing() {
 
     let unknown_field = "SENTINEL_UNTRUSTED_FIELD";
     let error = parse_agent_final(
-        "research",
         &format!(r#"{{"summary":"{secret}","sources":[],"{unknown_field}":"{secret}"}}"#),
         Some(&schema),
     )
@@ -752,10 +758,10 @@ fn agent_final_schema_is_locally_enforced_after_robust_json_parsing() {
         "{fill_error}"
     );
 
-    let error = parse_agent_final("research", secret, Some(&schema))
+    let error = parse_agent_final(secret, Some(&schema))
         .expect_err("plain text must fail when a schema is required");
     assert!(!error.contains(secret), "provider output leaked: {error}");
-    assert!(parse_agent_final("research", "plain text", None).is_ok());
+    assert!(parse_agent_final("plain text", None).is_ok());
 }
 
 #[test]
@@ -1742,10 +1748,11 @@ capabilities = { json_schema = true, json_schema_string_length = true }
         for (mode, expected) in [(Auto, NativeStrict), (NativeCompatible, NativeCompatible)] {
             assert_eq!(resolve(mode, &schema).unwrap(), expected);
         }
+        let validator = policy::compile_bounded_validator(&schema).unwrap();
         for (name, valid) in [("猫", false), ("猫🌿", true), ("猫🌿木", false)] {
             let response = json!({"name":name}).to_string();
             assert_eq!(
-                parse_agent_final("test", &response, Some(&schema)).is_ok(),
+                parse_agent_final(&response, Some(&validator)).is_ok(),
                 valid
             );
         }
