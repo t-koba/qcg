@@ -70,7 +70,7 @@ fn resync_durable_state(
     let cache = match read_state_file(state_path, limits.max_state_bytes) {
         Ok(bytes) => {
             ensure_supported_state_schema(&bytes)?;
-            serde_json::from_slice::<crate::RunState>(&bytes).ok()
+            model::parse_json_guarded::<crate::RunState>(&bytes).ok()
         }
         Err(error @ JournalError::LimitExceeded { .. }) => return Err(error),
         Err(_) => None,
@@ -1483,6 +1483,28 @@ mod tests {
                 if message.as_str() == "invalid child reset overlay evidence"),
             "the durable reset evidence decides: {error}"
         );
+    }
+
+    #[test]
+    fn state_cache_with_rounded_json_number_is_recomputed_from_journal() {
+        let (_dir, path) = marker_fail_dir("state-number-guard");
+        {
+            let journal = JournalWriter::create(&path, "state-number-guard", false, None)
+                .expect("journal should open");
+            start_run(&journal);
+            let state_path = path.with_file_name("state.json");
+            let state = journal.state();
+            let bytes = serde_json::to_vec(&state).expect("state should serialize");
+            let text = String::from_utf8(bytes).expect("state JSON should be UTF-8");
+            let forged = text.replace("\"inputs\":{}", "\"inputs\":{\"n\":18446744073709551616}");
+            assert_ne!(forged, text, "state fixture must contain its inputs field");
+            std::fs::write(state_path, forged).expect("forged cache should be written");
+        }
+        let state_path = path.with_file_name("state.json");
+        let (state, _) =
+            super::resync_durable_state(&path, &state_path, JournalLimits::default(), 1)
+                .expect("an unusable cache is recomputed from the durable journal");
+        assert_eq!(state.inputs, Some(std::collections::BTreeMap::new()));
     }
 
     #[test]

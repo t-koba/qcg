@@ -940,6 +940,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
+    fn journal_reader_rejects_rounded_numbers_but_preserves_numeric_strings() {
+        let (dir, path) = test_journal_paths("guarded-json-numbers");
+        std::fs::write(
+            &path,
+            b"{\"t\":\"audit_degraded\",\"seq\":1,\"value\":{\"n\":18446744073709551616}}\n",
+        )
+        .unwrap();
+        let error = read_journal_values(&path, JournalLimits::default())
+            .expect_err("an oversized integer must not round while reading a journal");
+        assert!(
+            matches!(&error, JournalError::InvalidLine { .. })
+                && error.to_string().contains("numbers must be integers"),
+            "the reader should reject the raw numeric token: {error}"
+        );
+
+        std::fs::write(
+            &path,
+            b"{\"t\":\"audit_degraded\",\"seq\":1,\"value\":{\"n\":\"18446744073709551616\"}}\n",
+        )
+        .unwrap();
+        let scan = read_journal_values(&path, JournalLimits::default())
+            .expect("numeric-looking strings remain text");
+        assert_eq!(scan.events[0]["value"]["n"], "18446744073709551616");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tail_reader_rejects_rounded_sequences_and_skips_only_a_torn_tail() {
+        let (dir, path) = test_journal_paths("guarded-tail-seq");
+        std::fs::write(&path, b"{\"seq\":1}\n{\"seq\":18446744073709551616}\n").unwrap();
+        let error = read_last_seq_from_file_tail(&path, JournalLimits::default())
+            .expect_err("an out-of-range seq must not be ignored");
+        assert!(error.to_string().contains("numbers must be integers"));
+
+        std::fs::write(&path, b"{\"seq\":1}\n{\"seq\":2").expect("torn tail should be written");
+        assert_eq!(
+            read_last_seq_from_file_tail(&path, JournalLimits::default())
+                .expect("only an unterminated tail is skipped"),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn cache_creation_counter_is_optional_but_malformed_values_fail_closed() {
         let (dir, path) = test_journal_paths("cache-creation-counter");
         let writer = JournalWriter::create(&path, "cache-creation-counter", false, None)

@@ -153,7 +153,7 @@ pub(super) fn read_journal_file(
                 limit,
             });
         }
-        let event = match serde_json::from_slice::<Value>(body) {
+        let event = match model::parse_json_guarded::<Value>(body) {
             Ok(event) => event,
             Err(source) if !has_newline && source.is_eof() && reader.fill_buf()?.is_empty() => {
                 break;

@@ -58,18 +58,26 @@ fn read_tail(journal_path: &Utf8Path, limits: JournalLimits) -> Result<u64, Jour
             None => slice = &[][..],
         }
     }
+    let has_torn_tail = slice.last() != Some(&b'\n');
+    let mut lines = slice.split(|byte| *byte == b'\n').peekable();
     let mut last_seq = 0_u64;
-    for line in slice.split(|byte| *byte == b'\n') {
+    while let Some(line) = lines.next() {
         if line.is_empty() {
             continue;
         }
-        // Ignore the torn tail: it has no trailing newline in the file.
-        // The caller repairs it under the same lock before assigning seq.
-        if let Ok(value) = serde_json::from_slice::<Value>(line)
-            && let Some(seq) = value.get("seq").and_then(Value::as_u64)
-        {
-            last_seq = last_seq.max(seq);
+        // Ignore only the unterminated final fragment. Complete records must
+        // keep exact numeric values and carry a usable sequence, or tail-based
+        // seq assignment could silently reuse durable history.
+        if has_torn_tail && lines.peek().is_none() {
+            continue;
         }
+        let value = model::parse_json_guarded::<Value>(line).map_err(|error| {
+            JournalError::InvalidEvent(format!("journal tail contains invalid event JSON: {error}"))
+        })?;
+        let seq = value.get("seq").and_then(Value::as_u64).ok_or_else(|| {
+            JournalError::InvalidEvent("journal tail event has no usable seq".into())
+        })?;
+        last_seq = last_seq.max(seq);
     }
     if start > 0 && last_seq == 0 {
         // The truncated window yielded no seq: either the final line
