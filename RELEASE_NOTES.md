@@ -18,9 +18,11 @@ override shipped authentication settings while issuer-anchored HTTPS discovery
 and request validation remain enforced. Requests fail closed when a selected
 provider cannot honor declared transport or request controls. Chat Completions
 now accepts null usage breakdowns from servers such as vLLM without treating
-unreported cache usage as zero. Cost reports
-include failed attempts and flag missing token prices even when other
-parts of the same call have a positive charge.
+unreported cache usage as zero.
+
+Cost reports include failed attempts and flag missing token prices even when
+other parts of the same call have a positive charge. A free call no longer
+masks a later estimate for the same model.
 Known usage from failed streaming retries is charged once at each attempt's
 pricing tier, included in run budgets and cost reports, and preserved on replay.
 Responses streams retain reported token charges even when the terminal

@@ -733,18 +733,16 @@ async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
             &contract.root,
             &contract.sha256,
         );
+        let call = |input: u64, output: u64, cost: u64| {
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "max_tokens": 16,
+                "tokens": {"input": input, "output": output, "cached_input": 0, "cache_creation_input": 0},
+                "cost_microusd": cost})
+        };
         // A known free output on this model cannot mask a later estimate.
-        journal
-            .event(
-                "llm_call",
-                json!({"node":"generate", "provider":"provider", "model":"model",
-            "max_tokens":16, "tokens":{"input":0,"output":1}, "cost_microusd":0}),
-            )
-            .unwrap();
-        let mut call = json!({"node": "generate", "provider": "provider", "model": "model",
-            "max_tokens": 16,
-            "tokens": {"input": 100, "output": 0, "cached_input": 0, "cache_creation_input": 0},
-            "cost_microusd": if estimated { 200_u64 } else { 100_u64 }});
+        journal.event("llm_call", call(0, 1, 0)).unwrap();
+        let settled = if estimated { 200 } else { 100 };
+        let mut call = call(100, 0, settled);
         if estimated {
             call["tokens"]["cache_creation_input_omitted"] = json!(true);
             call["cost_estimated"] = json!(true);
@@ -752,7 +750,6 @@ async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
         journal.event("llm_call", call).unwrap();
         // Terminal metrics are what the writer embeds from the folded
         // budget: the conservative figure, exactly as a live run settles it.
-        let settled = if estimated { 200_u64 } else { 100_u64 };
         journal
             .event(
                 "run_finished",
