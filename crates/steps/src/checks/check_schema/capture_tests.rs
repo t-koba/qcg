@@ -1,6 +1,5 @@
 use super::*;
 use crate::common::{json_test_helpers::Harness, test_helpers::package_node};
-use engine::{ContinuationReadCoverage, ContinuationSafety, StepRegistry};
 
 fn node() -> NodeDef {
     package_node(
@@ -74,23 +73,6 @@ async fn exact_source_and_schema_bytes_change_independently() {
             assert_eq!(identity(a) != identity(b), kind == changed);
         }
     }
-    let mut registry = StepRegistry::new();
-    registry.register(CheckSchemaStep);
-    assert_eq!(
-        registry.continuation_safety(&node),
-        ContinuationSafety::ReadOnly
-    );
-    #[cfg(unix)]
-    assert_eq!(
-        registry.continuation_read_coverage(&node),
-        ContinuationReadCoverage::Complete
-    );
-    #[cfg(not(unix))]
-    assert_eq!(
-        registry.continuation_read_coverage(&node),
-        ContinuationReadCoverage::Unsupported
-    );
-    assert_eq!(CheckSchemaStep.continuation_semantics_version(), Some("1"));
 }
 
 #[tokio::test]

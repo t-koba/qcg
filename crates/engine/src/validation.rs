@@ -34,7 +34,7 @@ pub fn validate_json_schema_findings(
         if findings.len() < MAX_SCHEMA_FINDINGS_COUNT {
             let finding = error_finding(
                 format!("{}: {error}", error.schema_path()),
-                &join_instance_location(location, &error.instance_path().to_string()),
+                &join_instance_location(location, value, error.instance_path().as_str()),
             );
             let next = bytes + size(&finding);
             if next <= MAX_SCHEMA_FINDINGS_BYTES {
@@ -89,21 +89,36 @@ fn truncate_utf8(value: &str, limit: usize) -> String {
     bounded
 }
 
-fn join_instance_location(base: &str, pointer: &str) -> String {
-    if pointer.is_empty() {
-        return base.to_string();
-    }
+// JSON Pointer tokens alone cannot distinguish the member "0" from
+// array index 0. Follow the instance as we render each selector.
+fn join_instance_location(base: &str, mut value: &Value, pointer: &str) -> String {
     let mut location = base.to_string();
-    for component in pointer.split('/').skip(1) {
-        let component = component.replace("~1", "/").replace("~0", "~");
-        if component.bytes().all(|byte| byte.is_ascii_digit()) {
+    for token in pointer.split('/').skip(1) {
+        if value.is_array()
+            && let Ok(index) = token.parse::<usize>()
+        {
             location.push('[');
-            location.push_str(&component);
+            location.push_str(token);
             location.push(']');
-        } else {
-            location.push('.');
-            location.push_str(&component);
+            value = &value[index];
+            continue;
         }
+        let key = token.replace("~1", "/").replace("~0", "~");
+        if matches!(
+            key.as_bytes().first(),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_')
+        ) && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            location.push('.');
+            location.push_str(&key);
+        } else {
+            location.push('[');
+            location.push_str(&serde_json::to_string(&key).expect("JSON string"));
+            location.push(']');
+        }
+        value = &value[&key];
     }
     location
 }
@@ -132,12 +147,19 @@ mod tests {
         let schema = json!({
             "type": "object",
             "properties": {
-                "count": { "type": "integer" }
+                "rows": { "type": "array", "items": {
+                    "properties": { "0": { "properties": {
+                        "a.b/~": { "type": "integer" }
+                    } } }
+                } }
             }
         });
-        let value = json!({ "count": "three" });
+        let value = json!({ "rows": [{ "0": { "a.b/~": "three" } }] });
         let findings = validate_json_schema_findings(&schema, &value, "$");
-        assert_eq!(findings[0].location.as_deref(), Some("$.count"));
+        assert_eq!(
+            findings[0].location.as_deref(),
+            Some(r#"$.rows[0]["0"]["a.b/~"]"#)
+        );
     }
 }
 

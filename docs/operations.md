@@ -908,6 +908,13 @@ evidence. Private line/stream/count bounds reuse the configured journal limits
 byte bound. Trace I/O or bound failures disable further evidence writes for
 that writer without changing ordinary success/failure results. Historical
 records remain bound to their outcomes until the run metadata is deleted.
+
+`check.schema` findings identify the input location from `$`. For example,
+`$.rows[0]["0"]["a.b"]` refers to the first row, then the member named `0`,
+then the single member named `a.b`. Locations and messages are shortened
+at 1,024 bytes each. If more than 64 findings or 32 KiB of compact JSON
+would be needed, the last finding reports the truncation.
+
 For `check.format` and `check.schema`, the trace records the normalized
 portable run-workspace-relative source path and SHA-256 of the exact bytes read
 through the gateway's opened handle and passed to the parser. `check.schema`
@@ -923,7 +930,7 @@ registry entry's type ID, semantics-version token, effect safety and read
 coverage. V1/v2 evidence cannot establish this proof. Attestations share the
 recorder's existing byte bound; conflicting declarations invalidate the owner.
 `check.format` declares read-only safety and complete coverage with semantics
-version `1`. `check.schema` declares read-only safety and semantics version `1`,
+version `1`. `check.schema` declares read-only safety and semantics version `2`,
 but complete coverage only on Unix; it is unsupported for this diagnostic on
 non-Unix targets. `llm.generate` declares settled-metered safety and complete
 coverage: its fully journaled provider charge is not read-only and may be
@@ -939,7 +946,7 @@ runtime-read coverage. A settled-metered declaration grants no preservation by
 itself: the plan must also prove settled accounting and that every charged
 owner's outcome is preserved. A nonmissing exact match between the captured and
 current registry attestations is required. `check.format` and Unix
-`check.schema` supply these with semantics token `1`.
+`check.schema` supply these with semantics tokens `1` and `2` respectively.
 Executor authors must change their token when execution or read-capture semantics
 change. Missing/empty tokens, unknown executors and mismatched attestations fail
 closed, even with complete coverage; custom executors default to unsupported.

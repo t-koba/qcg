@@ -36,7 +36,7 @@ impl StepExecutor for CheckSchemaStep {
     engine::parallel_step_traits!();
 
     fn continuation_semantics_version(&self) -> Option<&'static str> {
-        Some("1")
+        Some("2")
     }
 
     fn continuation_safety(&self, _node: &NodeDef) -> engine::ContinuationSafety {
@@ -208,7 +208,7 @@ mod tests {
         let mut registry = engine::StepRegistry::new();
         registry.register(CheckSchemaStep);
 
-        assert_eq!(CheckSchemaStep.continuation_semantics_version(), Some("1"));
+        assert_eq!(CheckSchemaStep.continuation_semantics_version(), Some("2"));
         assert_eq!(
             registry.continuation_safety(&node),
             engine::ContinuationSafety::ReadOnly
