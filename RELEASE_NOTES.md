@@ -25,7 +25,8 @@ the retry is refused when it would exceed the configured cap.
 Once known usage reaches `max_tokens_total`, qcg stops further model turns,
 streaming retries, fallbacks and paused-turn continuations. Valid replies at
 equality remain accepted; explicit flow retries start fresh step allowances.
-Call events show cumulative step usage including known failed attempts.
+`llm_call` reports cumulative step usage (`tokens_total`) including known
+failed attempts alongside the configured limit (`max_tokens_total`).
 Step annotations can no longer overwrite provider or usage fields.
 `runs compare` verifies recorded generator packages before reporting. OTLP
 traces go to the configured endpoint without following redirects.

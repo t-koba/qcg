@@ -271,7 +271,7 @@ pub fn run_event_reference_markdown() -> String {
             markdown.push_str("; optional: `tool_call_id` (delegated calls only), `resource_exhaustion` (`{resource, used, allowed}`)");
         } else if event == "llm_call" {
             markdown.push_str(
-                "; optional: `inference`, `failed_retry_tokens`, `failed_retry_cost_microusd`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`)",
+                "; optional: `tokens_total`, `max_tokens_total`, `inference`, `failed_retry_tokens`, `failed_retry_cost_microusd`, `cost_estimated`, `web_search` (`calls`, `cost_microusd`, `events`, `citations`)",
             );
         } else if event == "llm_route_failed" {
             markdown.push_str("; optional: `inference`, `tokens`, `cost_microusd` (settled failed-attempt charge; absent=unpriced), `cost_estimated`");
