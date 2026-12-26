@@ -37,7 +37,7 @@ impl LlmProvider for ContextExhaustedProvider {
     async fn stream(
         &self,
         request: ChatRequest,
-        events: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
+        events: &mut llm::ChatStream,
     ) -> Result<(), LlmError> {
         events
             .send(llm::ChatStreamEvent::Completed {

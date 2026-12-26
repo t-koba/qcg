@@ -49,11 +49,7 @@ impl LlmProvider for OmittedFailedStreamProvider {
     async fn complete(&self, _: ChatRequest) -> Result<ChatResponse, LlmError> {
         unreachable!("omitted failure fixture streams");
     }
-    async fn stream(
-        &self,
-        _: ChatRequest,
-        _: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
-    ) -> Result<(), LlmError> {
+    async fn stream(&self, _: ChatRequest, _: &mut llm::ChatStream) -> Result<(), LlmError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(LlmError {
             message: "transport unavailable".into(),

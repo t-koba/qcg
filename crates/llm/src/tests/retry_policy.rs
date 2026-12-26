@@ -355,11 +355,7 @@ impl LlmProvider for PolicyProvider {
         self.fail()?;
         Ok(serde_json::from_value(decision_fixture_answer(&req.model)).unwrap())
     }
-    async fn stream(
-        &self,
-        _: ChatRequest,
-        tx: mpsc::Sender<ChatStreamEvent>,
-    ) -> Result<(), LlmError> {
+    async fn stream(&self, _: ChatRequest, tx: &mut crate::ChatStream) -> Result<(), LlmError> {
         if self.emit {
             tx.send(ChatStreamEvent::TextDelta {
                 text: "visible".into(),
@@ -492,7 +488,7 @@ async fn stream_uses_policy_bounds_and_never_retries_or_falls_back_after_emissio
         let request = stream_request("policy");
         let (tx, mut rx) = mpsc::channel(8);
         let error = router
-            .stream_observed(request, tx, observer)
+            .stream_observed(request, &mut tx.into(), observer)
             .await
             .unwrap_err();
         assert_eq!(calls(&provider), if emit { 1 } else { 3 });
@@ -512,7 +508,12 @@ async fn stream_uses_policy_bounds_and_never_retries_or_falls_back_after_emissio
         setup(RetryPolicy::default(), 10, LlmErrorKind::Other, false);
     let request = stream_request("policy");
     let (tx, _) = mpsc::channel(8);
-    assert!(router.stream_observed(request, tx, observer).await.is_err());
+    assert!(
+        router
+            .stream_observed(request, &mut tx.into(), observer)
+            .await
+            .is_err()
+    );
     assert_eq!(
         calls(&provider),
         1,
@@ -530,7 +531,10 @@ async fn successful_stream_retry_reports_the_recovered_attempt() {
     );
     let request = stream_request("policy");
     let (tx, mut rx) = mpsc::channel(8);
-    router.stream_observed(request, tx, observer).await.unwrap();
+    router
+        .stream_observed(request, &mut tx.into(), observer)
+        .await
+        .unwrap();
     assert_eq!(calls(&provider), 2);
     assert!(
         matches!(rx.recv().await, Some(ChatStreamEvent::TextDelta { text }) if text == "recovered"),

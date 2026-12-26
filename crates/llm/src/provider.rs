@@ -32,6 +32,35 @@ fn is_anthropic_version(version: &str) -> bool {
     version.len() == 10 && chrono::NaiveDate::parse_from_str(version, "%Y-%m-%d").is_ok()
 }
 
+/// One bounded delivery path per streamed invocation. The router retains
+/// emission evidence across attempts without relaying or buffering events.
+/// A provider borrows the sink only for the lifetime of its attempt; it
+/// cannot send from a detached task after returning or timing out.
+pub struct ChatStream {
+    sender: mpsc::Sender<ChatStreamEvent>,
+    pub(crate) emitted: bool,
+}
+
+impl From<mpsc::Sender<ChatStreamEvent>> for ChatStream {
+    fn from(sender: mpsc::Sender<ChatStreamEvent>) -> Self {
+        Self {
+            sender,
+            emitted: false,
+        }
+    }
+}
+
+impl ChatStream {
+    pub async fn send(&mut self, event: ChatStreamEvent) -> Result<(), LlmError> {
+        self.sender
+            .send(event)
+            .await
+            .map_err(|_| LlmError::new("LLM stream receiver closed"))?;
+        self.emitted = true;
+        Ok(())
+    }
+}
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
@@ -113,7 +142,7 @@ pub trait LlmProvider: Send + Sync {
     async fn stream_observed(
         &self,
         req: ChatRequest,
-        events: mpsc::Sender<ChatStreamEvent>,
+        events: &mut ChatStream,
         _admission: crate::RetryAdmission<'_>,
     ) -> Result<(), LlmError> {
         self.stream(req, events).await
@@ -156,24 +185,16 @@ pub trait LlmProvider: Send + Sync {
 
     async fn complete(&self, req: ChatRequest) -> Result<ChatResponse, LlmError>;
 
-    async fn stream(
-        &self,
-        req: ChatRequest,
-        events: mpsc::Sender<ChatStreamEvent>,
-    ) -> Result<(), LlmError> {
+    async fn stream(&self, req: ChatRequest, events: &mut ChatStream) -> Result<(), LlmError> {
         let response = self.complete(req).await?;
         for content in &response.content {
             if let ChatContent::Text(text) = content {
                 events
                     .send(ChatStreamEvent::TextDelta { text: text.clone() })
-                    .await
-                    .map_err(|_| LlmError::new("LLM stream receiver closed"))?;
+                    .await?;
             }
         }
-        events
-            .send(ChatStreamEvent::Completed { response })
-            .await
-            .map_err(|_| LlmError::new("LLM stream receiver closed"))
+        events.send(ChatStreamEvent::Completed { response }).await
     }
 }
 

@@ -1106,8 +1106,9 @@ and rate-limit/empty-response floor too. Cancellation drops attempts/backoff;
 a canceled call never retries or falls back. Circuit-open errors cannot be
 same-route retried. Application/configuration errors (`other`) and partial-stream
 failures cannot be made recoverable by a rule. No policy can retry or fall back
-after a stream event is forwarded, even when secret filtering has withheld the
-delta from the journal. A declared fallback receives the unchanged request:
+after a provider sends an event into the gateway's bounded stream, even when
+secret filtering has withheld the delta from the journal. Providers borrow
+`ChatStream` for one attempt; returning or timing out ends their access. A declared fallback receives the unchanged request:
 qcg rechecks the actual model's capabilities (including seed, effort, tools,
 structured output, streaming and media) and the provider's API-specific checks;
 it never silently removes an unsupported parameter.

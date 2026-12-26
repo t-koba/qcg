@@ -1079,7 +1079,7 @@ impl llm::LlmProvider for TransportFailProvider {
     async fn stream(
         &self,
         request: llm::ChatRequest,
-        events: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
+        events: &mut llm::ChatStream,
     ) -> Result<(), llm::LlmError> {
         if self.send_delta {
             events

@@ -1,7 +1,7 @@
 use super::*;
 use llm::{RequestDispatch, RetryPolicy, TransportFacts, TransportPhase};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use tokio::time::Duration;
 
 struct TransportProvider {
@@ -108,11 +108,7 @@ impl LlmProvider for TransportProvider {
         self.fail()?;
         Ok(Self::response())
     }
-    async fn stream(
-        &self,
-        _: ChatRequest,
-        tx: mpsc::Sender<llm::ChatStreamEvent>,
-    ) -> Result<(), LlmError> {
+    async fn stream(&self, _: ChatRequest, tx: &mut llm::ChatStream) -> Result<(), LlmError> {
         if self.emit {
             tx.send(llm::ChatStreamEvent::TextDelta {
                 text: "visible".into(),

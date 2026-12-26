@@ -160,7 +160,7 @@ mod tests {
         async fn stream(
             &self,
             _req: ChatRequest,
-            events: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
+            events: &mut llm::ChatStream,
         ) -> Result<(), LlmError> {
             // Each fragment alone bypasses per-delta secret checks, while the
             // concatenation reconstructs the registered secret value.
@@ -169,8 +169,7 @@ mod tests {
                     .send(llm::ChatStreamEvent::TextDelta {
                         text: fragment.into(),
                     })
-                    .await
-                    .map_err(|_| LlmError::new("LLM stream receiver closed"))?;
+                    .await?;
             }
             events
                 .send(llm::ChatStreamEvent::Completed {
@@ -182,8 +181,7 @@ mod tests {
                         web_search: None,
                     },
                 })
-                .await
-                .map_err(|_| LlmError::new("LLM stream receiver closed"))?;
+                .await?;
             Ok(())
         }
     }
@@ -211,15 +209,14 @@ mod tests {
         async fn stream(
             &self,
             _req: ChatRequest,
-            events: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
+            events: &mut llm::ChatStream,
         ) -> Result<(), LlmError> {
             for fragment in ["hello ", "wo", "rld"] {
                 events
                     .send(llm::ChatStreamEvent::TextDelta {
                         text: fragment.into(),
                     })
-                    .await
-                    .map_err(|_| LlmError::new("LLM stream receiver closed"))?;
+                    .await?;
             }
             events
                 .send(llm::ChatStreamEvent::Completed {
@@ -231,8 +228,7 @@ mod tests {
                         web_search: None,
                     },
                 })
-                .await
-                .map_err(|_| LlmError::new("LLM stream receiver closed"))?;
+                .await?;
             Ok(())
         }
     }
@@ -893,7 +889,7 @@ mod tests {
         async fn stream(
             &self,
             _: ChatRequest,
-            events: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
+            events: &mut llm::ChatStream,
         ) -> Result<(), LlmError> {
             if self.send_delta {
                 events

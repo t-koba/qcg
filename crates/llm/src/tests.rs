@@ -2582,7 +2582,7 @@ api_key_env = "QCG_ANONYMOUS_TEST_MISSING_KEY"
         assert!(error.message.contains("QCG_ANONYMOUS_TEST_MISSING_KEY"));
         let result = if streaming {
             let (events, mut receiver) = mpsc::channel(8);
-            let result = router.stream(request, events).await;
+            let result = router.stream(request, &mut events.into()).await;
             if status == 200 {
                 assert!(result.is_ok(), "{result:?}");
                 assert!(

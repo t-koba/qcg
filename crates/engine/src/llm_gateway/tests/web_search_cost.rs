@@ -11,7 +11,6 @@ enum StreamTerminal {
     #[default]
     End,
     Retryable,
-    ChannelEnd,
     Cancel,
 }
 
@@ -28,6 +27,14 @@ struct SearchProvider {
     omit_completion: bool,
     stream_terminal: StreamTerminal,
     cancellation: CancellationToken,
+}
+
+impl SearchProvider {
+    fn routed(self: &Arc<Self>) -> Arc<dyn LlmProvider> {
+        let mut router = llm::LlmRouter::parse_text("").unwrap();
+        router.register(self.clone());
+        Arc::new(router)
+    }
 }
 
 #[async_trait]
@@ -100,7 +107,7 @@ impl LlmProvider for SearchProvider {
     async fn stream(
         &self,
         request: ChatRequest,
-        events: tokio::sync::mpsc::Sender<llm::ChatStreamEvent>,
+        events: &mut llm::ChatStream,
     ) -> Result<(), LlmError> {
         let response = self.complete(request).await?;
         let deltas: &[&str] = if self.reject_delta {
@@ -113,8 +120,7 @@ impl LlmProvider for SearchProvider {
                 .send(llm::ChatStreamEvent::TextDelta {
                     text: (*text).into(),
                 })
-                .await
-                .map_err(|_| LlmError::new("closed"))?;
+                .await?;
         }
         // Do not yield between deltas and completion: cancellation may race
         // with these buffered events before the gateway observes rejection.
@@ -123,14 +129,12 @@ impl LlmProvider for SearchProvider {
                 .send(llm::ChatStreamEvent::Completed {
                     response: response.clone(),
                 })
-                .await
-                .map_err(|_| LlmError::new("closed"))?;
+                .await?;
             if self.reject_delta {
                 // A queued duplicate must not charge usage twice.
                 events
                     .send(llm::ChatStreamEvent::Completed { response })
-                    .await
-                    .map_err(|_| LlmError::new("closed"))?;
+                    .await?;
             }
         }
         match self.stream_terminal {
@@ -141,10 +145,6 @@ impl LlmProvider for SearchProvider {
                     kind: llm::LlmErrorKind::HttpStatus(503),
                     ..Default::default()
                 });
-            }
-            StreamTerminal::ChannelEnd => {
-                drop(events);
-                return std::future::pending().await;
             }
             StreamTerminal::Cancel => {
                 self.cancellation.cancel();
@@ -288,10 +288,9 @@ fn anthropic_gateway<'a>(
     search_gateway(provider, secrets, journal, cost_budget(None, true)).with_reuse(true, reuse, dir)
 }
 
-const TERMINALS: [StreamTerminal; 4] = [
+const TERMINALS: [StreamTerminal; 3] = [
     StreamTerminal::End,
     StreamTerminal::Retryable,
-    StreamTerminal::ChannelEnd,
     StreamTerminal::Cancel,
 ];
 
@@ -619,8 +618,10 @@ async fn rejected_delta_drains_completion_and_accounts_once_without_publication(
                 stream_terminal: terminal,
                 ..Default::default()
             });
+            // Exercise cancellation through the router: a provider may
+            // enqueue its completion and cancel in the same poll.
             let mut gateway = search_gateway(
-                provider.clone(),
+                provider.routed(),
                 &secrets,
                 &journal,
                 cost_budget(None, true),
@@ -699,14 +700,12 @@ async fn rejected_delta_without_completion_records_search_liability_and_blocks_r
                 stream_terminal: terminal,
                 ..Default::default()
             });
-            let routed: Arc<dyn LlmProvider> = if matches!(terminal, StreamTerminal::Retryable) {
-                let mut router = llm::LlmRouter::parse_text("").unwrap();
-                router.register(provider.clone());
-                Arc::new(router)
-            } else {
-                provider.clone()
-            };
-            let mut gateway = search_gateway(routed, &secrets, &journal, cost_budget(None, true));
+            let mut gateway = search_gateway(
+                provider.routed(),
+                &secrets,
+                &journal,
+                cost_budget(None, true),
+            );
             gateway.cancellation = provider.cancellation.clone();
             let mut request = search_request();
             request.stream = true;

@@ -1312,9 +1312,11 @@ impl<'a> LlmGateway<'a> {
         let provider_id = request.provider.clone();
         let model_id = request.model.clone();
         let (events, mut receiver) = tokio::sync::mpsc::channel(LLM_STREAM_CHANNEL_CAPACITY);
+        let mut events = events.into();
         let stream = self.run_chat_transport(
             guarded_search,
-            self.provider.stream_observed(request, events, observer),
+            self.provider
+                .stream_observed(request, &mut events, observer),
         );
         tokio::pin!(stream);
         let record = |event, acc: &mut StreamAccumulator| {
@@ -1324,15 +1326,11 @@ impl<'a> LlmGateway<'a> {
             tokio::select! {
                 biased;
                 result = &mut stream => break result,
-                event = receiver.recv() => match event {
-                    Some(event) => record(event, acc)?,
-                    None => break Ok(()),
-                }
+                Some(event) = receiver.recv() => record(event, acc)?,
             }
         };
         // A completion can already be buffered when cancellation or a
         // terminal failure wins. Settle it before surfacing a rejection.
-        receiver.close();
         while let Ok(event) = receiver.try_recv() {
             record(event, acc)?;
         }

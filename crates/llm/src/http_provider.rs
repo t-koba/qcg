@@ -775,7 +775,7 @@ impl HttpProvider {
         &self,
         payload: Value,
         req: &ChatRequest,
-        events: mpsc::Sender<ChatStreamEvent>,
+        events: &mut crate::ChatStream,
     ) -> Result<(), LlmError> {
         let provider_web_search = req.provider_web_search.is_some();
         let (response, credential) = self.send_request(payload, &req.model).await?;
@@ -871,7 +871,7 @@ impl HttpProvider {
                     usage = accumulator.reported_usage();
                 }
                 let completed = ingested?;
-                self.forward_gated_text(&mut gate_rx, &mut credential_gate, &events)
+                self.forward_gated_text(&mut gate_rx, &mut credential_gate, events)
                     .await?;
                 if let Some(response) = completed {
                     break response;
@@ -894,11 +894,8 @@ impl HttpProvider {
                     self.message("stream contained its configured credential"),
                 ));
             }
-            self.flush_gate_tail(&mut credential_gate, &events).await?;
-            events
-                .send(ChatStreamEvent::Completed { response })
-                .await
-                .map_err(|_| LlmError::new("LLM stream receiver closed"))
+            self.flush_gate_tail(&mut credential_gate, events).await?;
+            events.send(ChatStreamEvent::Completed { response }).await
         }
         .await
         .map_err(|mut error| {
@@ -914,7 +911,7 @@ impl HttpProvider {
         &self,
         gate_rx: &mut mpsc::Receiver<ChatStreamEvent>,
         gate: &mut crate::text_gate::SensitiveTextGate,
-        events: &mpsc::Sender<ChatStreamEvent>,
+        events: &mut crate::ChatStream,
     ) -> Result<(), LlmError> {
         while let Ok(event) = gate_rx.try_recv() {
             let event = match event {
@@ -929,10 +926,7 @@ impl HttpProvider {
                 }
                 other => other,
             };
-            events
-                .send(event)
-                .await
-                .map_err(|_| LlmError::new("LLM stream receiver closed"))?;
+            events.send(event).await?;
         }
         Ok(())
     }
@@ -943,7 +937,7 @@ impl HttpProvider {
     async fn flush_gate_tail(
         &self,
         gate: &mut crate::text_gate::SensitiveTextGate,
-        events: &mpsc::Sender<ChatStreamEvent>,
+        events: &mut crate::ChatStream,
     ) -> Result<(), LlmError> {
         // `finish` consumes; rebuild an empty gate in its place.
         let gate = std::mem::replace(gate, crate::text_gate::SensitiveTextGate::new(None));
@@ -953,8 +947,7 @@ impl HttpProvider {
         if !tail.is_empty() {
             events
                 .send(ChatStreamEvent::TextDelta { text: tail })
-                .await
-                .map_err(|_| LlmError::new("LLM stream receiver closed"))?;
+                .await?;
         }
         Ok(())
     }
@@ -1093,7 +1086,7 @@ impl LlmProvider for HttpProvider {
     async fn stream(
         &self,
         mut req: ChatRequest,
-        events: mpsc::Sender<ChatStreamEvent>,
+        events: &mut crate::ChatStream,
     ) -> Result<(), LlmError> {
         let mut payload = self.prepare_request(&mut req)?;
         payload["stream"] = Value::Bool(true);
@@ -1301,7 +1294,7 @@ mod loopback_stream_tests {
         let (events, mut receiver) = mpsc::channel(16);
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            provider.stream(sample_stream_request(), events),
+            provider.stream(sample_stream_request(), &mut events.into()),
         )
         .await;
         // Release even on timeout, before any assertions can panic. Joining is
@@ -1602,7 +1595,9 @@ mod loopback_stream_tests {
         ]);
         let provider = loopback_provider(base_url, "TEST_LOOPBACK_CRED_SPLIT");
         let (events, mut receiver) = mpsc::channel(16);
-        let result = provider.stream(sample_stream_request(), events).await;
+        let result = provider
+            .stream(sample_stream_request(), &mut events.into())
+            .await;
         let (published, completed) = collect_text(&mut receiver);
         let _ = server.join();
         // SAFETY: the start-of-test ENV_LOCK guard is still held.
@@ -1666,7 +1661,7 @@ mod loopback_stream_tests {
         let provider = loopback_provider(base_url, "TEST_LOOPBACK_CRED_CLEAN");
         let (events, mut receiver) = mpsc::channel(16);
         provider
-            .stream(sample_stream_request(), events)
+            .stream(sample_stream_request(), &mut events.into())
             .await
             .expect("clean stream should succeed");
         let (published, completed) = collect_text(&mut receiver);

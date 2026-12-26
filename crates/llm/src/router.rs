@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 
 use crate::catalog::CatalogService;
@@ -14,9 +12,7 @@ use crate::provider::{
     FakeLlmProvider, LlmProvider, LlmRuntime, ModelPricing, ModelSelection, ProvidersFile,
 };
 use crate::search::SearchRuntime;
-use crate::types::{
-    Capabilities, ChatRequest, ChatResponse, ChatStreamEvent, LlmError, LlmErrorKind,
-};
+use crate::types::{Capabilities, ChatRequest, ChatResponse, LlmError, LlmErrorKind};
 use crate::{RetryAction, RetryAdmission};
 
 #[derive(Debug, thiserror::Error)]
@@ -396,7 +392,7 @@ impl LlmProvider for LlmRouter {
     async fn stream(
         &self,
         req: ChatRequest,
-        events: mpsc::Sender<ChatStreamEvent>,
+        events: &mut crate::ChatStream,
     ) -> Result<(), LlmError> {
         self.stream_observed(req, events, Arc::new(|_, _| true))
             .await
@@ -405,7 +401,7 @@ impl LlmProvider for LlmRouter {
     async fn stream_observed(
         &self,
         req: ChatRequest,
-        events: mpsc::Sender<ChatStreamEvent>,
+        events: &mut crate::ChatStream,
         observer: RetryAdmission<'_>,
     ) -> Result<(), LlmError> {
         let provider = self.providers.get(&req.provider).ok_or_else(|| {
@@ -417,26 +413,12 @@ impl LlmProvider for LlmRouter {
         let mut attempt = 1_usize;
         let mut retries = RetryState::new(provider.as_ref(), observer, attempts, true);
         loop {
-            // Proxy the provider's events so a failure BEFORE the first
-            // forwarded event can be retried without the consumer observing
-            // anything. Once an event is forwarded a retry is refused: two
-            // model responses interleaved would corrupt the output.
-            let delivered = Arc::new(AtomicBool::new(false));
-            let (proxy_tx, mut proxy_rx) = mpsc::channel(STREAM_PROXY_CAPACITY);
-            let forward_events = events.clone();
-            let forward_delivered = Arc::clone(&delivered);
-            let forwarder = tokio::spawn(async move {
-                while let Some(event) = proxy_rx.recv().await {
-                    forward_delivered.store(true, Ordering::SeqCst);
-                    if forward_events.send(event).await.is_err() {
-                        break;
-                    }
-                }
-            });
+            // Never suspend between a provider failure and its observation:
+            // cancellation must not discard usage while joining a relay.
             let result = timed_request(
                 provider.timeout_seconds(),
                 guarded,
-                provider.stream(req.clone(), proxy_tx),
+                provider.stream(req.clone(), events),
                 || {
                     format!(
                         "LLM provider `{}` stream timed out after {} seconds",
@@ -446,24 +428,15 @@ impl LlmProvider for LlmRouter {
                 },
             )
             .await;
-            // The provider dropped its sender when it returned, so the
-            // forwarder drains and exits; join before any retry so events
-            // from a superseded attempt can never interleave.
-            let _ = forwarder.await;
             let error = match result {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            let emitted = delivered.load(Ordering::SeqCst);
-            retries.wait(error, attempt, emitted, true).await?;
+            retries.wait(error, attempt, events.emitted, true).await?;
             attempt += 1;
         }
     }
 }
-
-/// Buffer between the provider's stream and the consumer while a
-/// pre-first-delta retry is still possible.
-const STREAM_PROXY_CAPACITY: usize = 64;
 
 fn read_registry_text(path: &Utf8Path) -> Result<String, RegistryError> {
     let read_error = |source| RegistryError::Read {
@@ -586,8 +559,7 @@ async fn timed_request<T>(
         })?
 }
 
-// One policy observation and provenance owner for each invocation. Streaming
-// still forwards and joins its proxy before presenting a failure here.
+// One policy observation and provenance owner for each invocation.
 struct RetryState<'a> {
     provider: &'a dyn LlmProvider,
     observer: RetryAdmission<'a>,

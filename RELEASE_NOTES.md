@@ -36,6 +36,8 @@ Each fallback must fit the budget at its own rates, even when the previous
 route reported no usage. `fallback_taken` means the next route was selected,
 not that a request was sent. Canceling before a chat request starts now
 prevents dispatch without recording a possible hosted search charge.
+Streaming replies go straight to the gateway, so cancellation no longer
+loses a completed reply's usage while the router forwards it.
 When a parallel step aborts another chat, known charges still count, but
 its unused reservation no longer blocks a retry.
 Step annotations can no longer overwrite provider or usage fields.
