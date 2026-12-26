@@ -1010,13 +1010,8 @@ impl ReadStore {
             {
                 continue;
             }
-            // Retained for pricing coverage: billed-but-zero charges
-            // (unknown, never free) and conservatively settled cache-split
-            // estimates (exact-or-higher, never exact). One representative
-            // per provider/model bounds retention; any single retained
-            // estimate degrades `run_cost_metrics.priced`, and any billed
-            // call the contract cannot price degrades it through
-            // `pricing_covered`.
+            // A billed zero needs a contract lookup. Keep estimates distinct:
+            // an earlier exact zero on the same model cannot stand in for one.
             let coverage_relevant = match &event.data {
                 api::RunEventData::LlmCall(call)
                     if (call.tokens.input.saturating_add(call.tokens.output) > 0
@@ -1025,7 +1020,7 @@ impl ReadStore {
                 {
                     !view.events.iter().any(|prior| {
                         matches!(&prior.data,
-                        api::RunEventData::LlmCall(old) if old.provider == call.provider && old.model == call.model)
+                        api::RunEventData::LlmCall(old) if old.provider == call.provider && old.model == call.model && old.cost_estimated == call.cost_estimated)
                     })
                 }
                 api::RunEventData::LlmRouteFailed(failed)

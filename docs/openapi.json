@@ -1693,7 +1693,7 @@
           },
           "cost_estimated": {
             "default": false,
-            "description": "True when the settled charge priced an omitted cache split at the\ndearest candidate rate: the total is a conservative estimate that is\nexact-or-higher, never an exact metering. Absent on historical\nrecords, which are exact.",
+            "description": "True when token pricing is incomplete or estimated, including retries.\nMissing rates can understate spend; cache estimates can overstate it.",
             "type": "boolean"
           },
           "cost_microusd": {
@@ -2424,7 +2424,7 @@
           },
           "cost_estimated": {
             "default": false,
-            "description": "True when the settled charge priced an omitted cache split at the\ndearest candidate rate: the total is a conservative estimate that is\nexact-or-higher, never an exact metering. Absent on historical\nrecords, which are exact.",
+            "description": "True when token pricing is incomplete or estimated, including retries.\nMissing rates can understate spend; cache estimates can overstate it.",
             "type": "boolean"
           },
           "cost_microusd": {

@@ -723,7 +723,7 @@ async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
         &root,
         "cache-fixture",
         "Cache Fixture",
-        "input_cost_per_million_usd = 1.0\noutput_cost_per_million_usd = 1.0\ncache_read_input_cost_per_million_usd = 1.0\ncache_creation_input_cost_per_million_usd = 2.0",
+        "input_cost_per_million_usd = 1.0\noutput_cost_per_million_usd = 0.0\ncache_read_input_cost_per_million_usd = 1.0\ncache_creation_input_cost_per_million_usd = 2.0",
     );
     for (id, estimated) in [("cache-estimated", true), ("cache-exact", false)] {
         let journal = create_journal(&root, id);
@@ -733,6 +733,14 @@ async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
             &contract.root,
             &contract.sha256,
         );
+        // A known free output on this model cannot mask a later estimate.
+        journal
+            .event(
+                "llm_call",
+                json!({"node":"generate", "provider":"provider", "model":"model",
+            "max_tokens":16, "tokens":{"input":0,"output":1}, "cost_microusd":0}),
+            )
+            .unwrap();
         let mut call = json!({"node": "generate", "provider": "provider", "model": "model",
             "max_tokens": 16,
             "tokens": {"input": 100, "output": 0, "cached_input": 0, "cache_creation_input": 0},
@@ -749,7 +757,7 @@ async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
             .event(
                 "run_finished",
                 json!({"status": "success", "metrics": {
-                    "llm_calls": 1, "tokens_input": 100, "cost_microusd": settled,
+                    "llm_calls": 2, "tokens_output": 1, "tokens_input": 100, "cost_microusd": settled,
                 }}),
             )
             .unwrap();

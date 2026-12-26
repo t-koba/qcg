@@ -1444,8 +1444,6 @@ pub(crate) fn show_costs(
             let unpriced_call = search.is_some_and(|usage| usage.cost_microusd.is_none())
                 || (retry_billed && data.failed_retry_cost_microusd.is_none())
                 || (billed && cost == 0 && pricing.is_none())
-                // A conservatively settled cache split is exact-or-higher,
-                // so it joins the same not-exact signal via the existing flag.
                 || data.cost_estimated;
             unpriced |= unpriced_call;
             if !by_model {

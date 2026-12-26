@@ -4,7 +4,7 @@ use llm::{CacheRetention, PromptCacheRetention, TokenUsage};
 
 use super::types::LlmGateway;
 
-/// A settled charge plus whether it is a conservative estimate. When the
+/// A settled charge plus whether any billed share lacks exact pricing. When the
 /// provider omitted a cache split, the unattributed residual inside
 /// `usage.input` could be billed at any candidate rate (the ordinary
 /// input rate or the omitted split's own rate), so the residual settles
@@ -184,7 +184,7 @@ impl<'a> LlmGateway<'a> {
             }
             return Ok(SettledCost {
                 microusd: 0,
-                estimated: false,
+                estimated: usage.input > 0 || usage.output > 0,
             });
         };
         // The tier is decided by whole prompt input (ordinary plus the
@@ -304,11 +304,15 @@ impl<'a> LlmGateway<'a> {
                 .or(base.cache_creation)
                 .is_some()
         };
-        let estimated = (residual > 0
-            && ((usage.cached_input_omitted
-                && (read != input || input_unconfigured || !read_configured))
-                || (usage.cache_creation_input_omitted
-                    && (creation != input || input_unconfigured || !creation_configured))))
+        let residual_inexact = input_unconfigured
+            || (usage.cached_input_omitted && (read != input || !read_configured))
+            || (usage.cache_creation_input_omitted && (creation != input || !creation_configured));
+        // Optional pricing keeps the priced subtotal. A configured zero is
+        // exact; a missing rate on a billed share is not.
+        let estimated = (usage.output > 0 && rates.output.is_none())
+            || (cached_billed > 0 && rates.cache_read.is_none())
+            || (creation_billed > 0 && rates.cache_creation.is_none())
+            || (residual > 0 && residual_inexact)
             // Without a TTL multiplier the fallback write price may differ
             // from the provider's actual TTL charge: any billed creation
             // share (explicit or omitted inside a non-empty residual) stays

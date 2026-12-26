@@ -251,11 +251,12 @@ fn tier_without_base_output_pricing() -> ModelRef {
     }
 }
 
-fn journal_has_llm_call(dir: &camino::Utf8Path) -> bool {
+fn journal_call(dir: &camino::Utf8Path) -> Option<serde_json::Value> {
     std::fs::read_to_string(dir.join("journal.jsonl"))
         .unwrap()
         .lines()
-        .any(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["t"] == "llm_call")
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["t"] == "llm_call")
 }
 
 #[tokio::test]
@@ -291,7 +292,7 @@ async fn missing_base_output_is_refused_before_dispatch() {
     );
     assert_eq!(tier_call_count(&provider), 0);
     assert_eq!(journal.state().budget.llm_calls, 0);
-    assert!(!journal_has_llm_call(&dir));
+    assert!(journal_call(&dir).is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -328,7 +329,7 @@ async fn explicit_zero_output_counts_as_configured() {
     // Below the threshold the base row prices the request: 100 input
     // tokens at 2 plus 10 output tokens at the preserved zero.
     assert_eq!(journal.state().budget.cost_microusd, 200);
-    assert!(journal_has_llm_call(&dir));
+    assert!(journal_call(&dir).is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -362,7 +363,7 @@ async fn complete_tiered_pricing_still_admits_and_settles() {
     assert_eq!(tier_call_count(&provider), 1);
     // Below the threshold the base row prices the request at 2/3.
     assert_eq!(journal.state().budget.cost_microusd, 100 * 2 + 10 * 3);
-    assert!(journal_has_llm_call(&dir));
+    assert!(journal_call(&dir).is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -394,6 +395,9 @@ async fn optional_pricing_without_output_still_dispatches_when_uncapped() {
         .await
         .expect("uncapped optional pricing keeps the tier-maximum admission");
     assert_eq!(tier_call_count(&provider), 1);
+    let call = journal_call(&dir).unwrap();
+    assert_eq!(call["cost_microusd"], 200);
+    assert_eq!(call["cost_estimated"], true);
     assert_eq!(journal.state().budget.llm_calls, 1);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -435,7 +439,7 @@ async fn capped_optional_pricing_without_output_is_refused_before_dispatch() {
     );
     assert_eq!(tier_call_count(&provider), 0);
     assert_eq!(journal.state().budget.llm_calls, 0);
-    assert!(!journal_has_llm_call(&dir));
+    assert!(journal_call(&dir).is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -469,6 +473,6 @@ async fn capped_optional_pricing_with_complete_rows_still_dispatches() {
     assert_eq!(tier_call_count(&provider), 1);
     // Below the threshold the base row prices the request at 2/3.
     assert_eq!(journal.state().budget.cost_microusd, 100 * 2 + 10 * 3);
-    assert!(journal_has_llm_call(&dir));
+    assert!(journal_call(&dir).is_some());
     let _ = std::fs::remove_dir_all(dir);
 }

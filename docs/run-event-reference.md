@@ -304,7 +304,7 @@ context tier; `failed_retry_cost_microusd` is the sum of those settled charges
 and is absent when no retry usage is known or its price cannot be established.
 `cost_microusd` remains the successful response charge, while run budgets and
 `runs costs` include both fields. `cost_estimated` is true if either settled
-portion is conservative. `tokens` still describes only the successful attempt;
+portion is partial or estimated. `tokens` still describes only the successful attempt;
 `failed_retry_tokens` remains separate for attribution and trace projection.
 If known retry token totals overflow the journal's u64 counters, the gateway
 records an `llm_cost_unresolved` liability with `retry_usage_unrepresentable`
@@ -364,7 +364,7 @@ A provider that omits a cache split leaves its share inside the unattributed
 residual, which settles at the dearest configured candidate rate (the ordinary input rate
 or the omitted split's own rate), so the journaled charge stays conservative
 with respect to configured prices.
-Such a settlement sets `cost_estimated` exactly when the non-zero residual contains
+This cache uncertainty sets `cost_estimated` when the non-zero residual contains
 an omitted share and that share's candidate differs from the ordinary input rate
 in either direction or any candidate rate for that share is unconfigured under
 optional pricing (an inherited ordinary fallback counts as unconfigured, so the
@@ -461,5 +461,7 @@ priced at the base row. Admission reservations cannot prove which tier a
 request reaches, so they reserve at the dearest rate any tier on the row
 names.
 
-Calls without resolvable pricing contribute `0` unless a cost budget forces an
-error, so totals mixing priced and unpriced calls may understate spend.
+With optional pricing, a missing rate for billed tokens sets `cost_estimated`
+even if other tokens have a known positive charge. Only the priced portion
+contributes to the total, so it may understate spend. An explicit zero rate
+is a known price. A cost cap requires complete pricing before dispatch.

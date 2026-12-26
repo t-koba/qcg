@@ -876,9 +876,6 @@ impl<'a> LlmGateway<'a> {
             "stop_reason": response.stop,
             "cost_microusd": settled.microusd,
         });
-        // A conservative settlement is replay-visible as an estimate: the
-        // journaled figure is exact-or-higher, never an exact metering.
-        // Absent on exact calls so older journals keep decoding as exact.
         if settled.estimated || retry_cost_estimated {
             event["cost_estimated"] = json!(true);
         }
@@ -1071,9 +1068,6 @@ impl<'a> LlmGateway<'a> {
         let mut unrepresentable_tokens: Option<TokenUsage> = None;
         if let Some(tokens) = &error.stream_usage {
             let aggregate: TokenUsage = (**tokens).clone();
-            // A conservative per-attempt settlement marks the failed charge
-            // estimated exactly like the success path: the journaled figure
-            // is exact-or-higher, never an exact metering.
             let mut estimated = false;
             let priced: Option<u64> = if attempt_usages.is_empty() {
                 match self.cost_microusd(

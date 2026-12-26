@@ -565,10 +565,8 @@ type QcgModel64 = {
      */
     cache_write_policy?: QcgModel17 | null;
     /**
-     * True when the settled charge priced an omitted cache split at the
-     * dearest candidate rate: the total is a conservative estimate that is
-     * exact-or-higher, never an exact metering. Absent on historical
-     * records, which are exact.
+     * True when token pricing is incomplete or estimated, including retries.
+     * Missing rates can understate spend; cache estimates can overstate it.
      */
     cost_estimated: boolean;
     /**
@@ -825,10 +823,8 @@ type QcgModel77 = {
 type QcgModel78 = {
     attempt: number;
     /**
-     * True when the settled charge priced an omitted cache split at the
-     * dearest candidate rate: the total is a conservative estimate that is
-     * exact-or-higher, never an exact metering. Absent on historical
-     * records, which are exact.
+     * True when token pricing is incomplete or estimated, including retries.
+     * Missing rates can understate spend; cache estimates can overstate it.
      */
     cost_estimated: boolean;
     /**
