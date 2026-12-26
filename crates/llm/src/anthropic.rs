@@ -271,7 +271,7 @@ pub(crate) fn parse_blocks(
         LlmError::invalid_response("Anthropic response did not include content array")
     })?;
     let mut content = Vec::new();
-    let mut structured = false;
+    let mut structured = None;
     let mut web_search = opted_in.then(|| ProviderWebSearchOutcome {
         calls,
         ..Default::default()
@@ -315,11 +315,24 @@ pub(crate) fn parse_blocks(
                 let name = block["name"].as_str().ok_or_else(|| {
                     LlmError::invalid_response("Anthropic tool_use did not include name")
                 })?;
-                let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                if name == "response" {
-                    structured = true;
-                    content.push(ChatContent::Text(args.to_string()));
+                if name == "response" && stop != StopReason::ModelContextWindowExceeded {
+                    let input = block
+                        .get("input")
+                        .filter(|input| input.is_object())
+                        .ok_or_else(|| {
+                            LlmError::invalid_response(
+                                "Anthropic response tool requires an input object",
+                            )
+                        })?;
+                    if structured.replace(input).is_some() {
+                        return Err(LlmError::invalid_response(
+                            "Anthropic returned multiple response tool calls",
+                        ));
+                    }
+                } else if name == "response" {
+                    content.push(ChatContent::Text(block["input"].to_string()));
                 } else {
+                    let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
                     content.push(ChatContent::ToolCall {
                         id: id.into(),
                         name: name.into(),
@@ -343,12 +356,26 @@ pub(crate) fn parse_blocks(
     let local_call = content
         .iter()
         .any(|item| matches!(item, ChatContent::ToolCall { .. }));
+    // The reserved tool is the final answer, not another text fragment.
+    // Commentary before it must not win JSON extraction or replace its input.
+    if let Some(input) = structured {
+        if stop != StopReason::ToolUse || local_call || opted_in {
+            return Err(LlmError::invalid_response(
+                "Anthropic response tool requires tool_use stop_reason and no other tools",
+            ));
+        }
+        return Ok(ChatResponse::new(
+            vec![ChatContent::Text(input.to_string())],
+            usage,
+            StopReason::EndTurn,
+        ));
+    }
     if opted_in && stop == StopReason::ToolUse && !local_call {
         return Err(LlmError::invalid_response(
             "Anthropic tool_use stop_reason requires a client tool call",
         ));
     }
-    if stop == StopReason::PauseTurn && (!opted_in || local_call || structured) {
+    if stop == StopReason::PauseTurn && (!opted_in || local_call) {
         return Err(LlmError::invalid_response(
             "Anthropic pause_turn is only supported for hosted search without client tool calls",
         ));
@@ -358,12 +385,7 @@ pub(crate) fn parse_blocks(
             "Anthropic response did not include text or tool calls",
         ));
     }
-    if stop != StopReason::ModelContextWindowExceeded && structured && local_call {
-        return Err(LlmError::invalid_response(
-            "Anthropic response mixed response with external tool calls",
-        ));
-    }
-    let mut response = ChatResponse::new(content, usage, structured_stop(stop, structured)?);
+    let mut response = ChatResponse::new(content, usage, stop);
     response.web_search = web_search;
     if opted_in {
         response.provider_state = Some(blocks);
@@ -495,20 +517,6 @@ pub(crate) fn parse_stop_reason(reason: &str) -> Result<StopReason, LlmError> {
             "Anthropic response returned an unknown stop_reason",
         )),
     }
-}
-
-fn structured_stop(stop: StopReason, structured_response: bool) -> Result<StopReason, LlmError> {
-    let stop = if structured_response && stop != StopReason::ModelContextWindowExceeded {
-        if stop != StopReason::ToolUse {
-            return Err(LlmError::invalid_response(
-                "Anthropic response returned response without tool_use stop_reason",
-            ));
-        }
-        StopReason::EndTurn
-    } else {
-        stop
-    };
-    Ok(stop)
 }
 
 impl ChatResponse {

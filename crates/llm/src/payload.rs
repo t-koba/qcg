@@ -199,7 +199,8 @@ pub(crate) fn anthropic_payload(
     if let (Some(search), Some(search_uses)) = (&req.provider_web_search, search_uses) {
         tools.push(crate::anthropic::tool(search, search_uses));
     }
-    if let Some((schema, _)) = native_response_schema(req) {
+    let response_schema = native_response_schema(req);
+    if let Some((schema, _)) = response_schema {
         tools.push(json!({
             "name": "response",
             "description": "Return the final structured response.",
@@ -245,21 +246,19 @@ pub(crate) fn anthropic_payload(
     }
     if !tools.is_empty() {
         payload["tools"] = Value::Array(tools);
-        payload["tool_choice"] = match req.tool_choice.as_ref().unwrap_or(&ToolChoice::auto()) {
-            ToolChoice::Mode(ToolChoiceMode::None) => json!({ "type": "none" }),
-            ToolChoice::Mode(ToolChoiceMode::Auto) => json!({ "type": "auto" }),
-            ToolChoice::Mode(ToolChoiceMode::Required) => json!({ "type": "any" }),
-            ToolChoice::Tool { tool } => json!({ "type": "tool", "name": tool }),
+        payload["tool_choice"] = if response_schema.is_some() {
+            json!({ "type": "tool", "name": "response" })
+        } else {
+            match req.tool_choice.as_ref().unwrap_or(&ToolChoice::auto()) {
+                ToolChoice::Mode(ToolChoiceMode::None) => json!({ "type": "none" }),
+                ToolChoice::Mode(ToolChoiceMode::Auto) => json!({ "type": "auto" }),
+                ToolChoice::Mode(ToolChoiceMode::Required) => json!({ "type": "any" }),
+                ToolChoice::Tool { tool } => json!({ "type": "tool", "name": tool }),
+            }
         };
-        if req.parallel_tool_calls == Some(false) {
+        if response_schema.is_some() || req.parallel_tool_calls == Some(false) {
             payload["tool_choice"]["disable_parallel_tool_use"] = json!(true);
         }
-    }
-    if payload["tools"]
-        .as_array()
-        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "response"))
-    {
-        payload["tool_choice"] = json!({ "type": "tool", "name": "response" });
     }
     payload
 }

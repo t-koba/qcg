@@ -1016,29 +1016,31 @@ fn anthropic_response_schema_tool_is_forced_and_text_on_both_paths() {
             .any(|tool| tool["name"] == "response")
     );
 
-    let content = json!([{
-        "type": "tool_use",
-        "id": "toolu_schema",
-        "name": "response",
-        "input": { "title": "structured" }
-    }]);
-    let direct = parse_anthropic_response(json!({
-        "content": content.clone(),
-        "stop_reason": "tool_use",
-        "usage": { "input_tokens": 8, "output_tokens": 3 }
-    }))
-    .expect("response should parse");
-    assert!(
-        matches!(&direct.content[0], ChatContent::Text(text) if text == "{\"title\":\"structured\"}")
-    );
-    assert_eq!(direct.stop, StopReason::EndTurn);
-
-    let streamed = anthropic_stream_turn(content, "tool_use", json!({ "input_tokens": 8 }), 3)
-        .expect("stream should finish");
-    assert_eq!(streamed.stop, StopReason::EndTurn);
-    assert!(
-        matches!(&streamed.content[0], ChatContent::Text(text) if text == "{\"title\":\"structured\"}")
-    );
+    assert_eq!(payload["tool_choice"]["disable_parallel_tool_use"], true);
+    let answer = json!({"type":"tool_use", "id":"toolu_schema", "name":"response", "input":{"title":"structured"}});
+    let direct = |content: &Value| {
+        parse_anthropic_response(json!({
+            "content": content, "stop_reason":"tool_use",
+            "usage":{"input_tokens":8,"output_tokens":3}
+        }))
+    };
+    let stream = |content| anthropic_stream_turn(content, "tool_use", json!({"input_tokens":8}), 3);
+    let content = json!([{"type":"text","text":"draft"}, answer]);
+    for response in [direct(&content), stream(content)] {
+        let response = response.unwrap();
+        assert_eq!(response.stop, StopReason::EndTurn);
+        assert!(
+            matches!(response.content.as_slice(), [ChatContent::Text(text)] if text == r#"{"title":"structured"}"#)
+        );
+    }
+    for name in ["response", "external"] {
+        let mixed = json!([answer, {"type":"tool_use", "id":"other", "name":name, "input":{}}]);
+        assert!(direct(&mixed).is_err());
+        assert!(stream(mixed).is_err());
+    }
+    let missing = json!([{"type":"tool_use", "id":"other", "name":"response"}]);
+    assert!(direct(&missing).is_err());
+    assert!(stream(missing).is_err());
 }
 
 #[test]

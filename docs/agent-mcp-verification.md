@@ -31,7 +31,7 @@ layer below must pass independently before the feature is considered working.
 | Local validation | The complete supported JSON Schema dialect is compiled once per validation operation and reports every violation, including references, combinators, strings, numbers, arrays, and closed objects. Provider-native compatibility is a separate transport decision and never weakens local validation. | `engine` validation tests and response-schema step validation |
 | OpenAI Chat | Tool call IDs, arguments, finish reasons, streaming deltas, and usage are normalized. | `llm` Chat request/response and stream tests |
 | OpenAI Responses | Provider state is preserved across tool continuations and validated as an array. | `llm` Responses tests and agent checkpoint path |
-| Anthropic Messages | The internal structured-response tool becomes final text and cannot be mixed with external calls; streaming and non-streaming paths agree. | `anthropic_schema_tool_is_text_on_both_paths` |
+| Anthropic Messages | Only the single structured-response tool input becomes final text, not accompanying commentary. Duplicate or mixed calls fail on both paths. | `anthropic_response_schema_tool_is_forced_and_text_on_both_paths` |
 | Cancellation and limits | Requests have timeouts, bounded bodies, cancellation, and token accounting. | provider transport and engine gateway tests |
 
 ## MCP discovery and call contract

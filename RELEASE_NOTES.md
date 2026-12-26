@@ -20,6 +20,9 @@ private argument values into discarded diagnostics.
 
 ## Providers and accounting
 
+Anthropic structured responses use the single `response` tool input rather
+than accompanying prose. Missing inputs and competing calls are rejected.
+
 The provider registry owns per-model capabilities and pricing, Anthropic API
 versions, prompt-cache settings and subscription-auth policy. Deployments can
 override shipped authentication settings while issuer-anchored HTTPS discovery
