@@ -211,10 +211,14 @@ fn write_journal_identity(journal: &camino::Utf8Path, package_sha256: Option<&st
 }
 
 fn started_record(run_id: &str, seq: u64) -> String {
+    started_record_at(run_id, seq, "2026-10-02T00:00:00Z")
+}
+
+fn started_record_at(run_id: &str, seq: u64, ts: &str) -> String {
     serde_json::json!({
         "t": "run_started",
         "seq": seq,
-        "ts": "2026-10-02T00:00:00Z",
+        "ts": ts,
         "run_id": run_id,
         "trace_id": api::trace_id_for_run(run_id),
         "span_id": api::span_id_for_seq(seq),
@@ -1460,10 +1464,14 @@ async fn shutdown_drain_serves_history_and_ends_bundle_and_zip_streams() {
 }
 
 fn write_started_journal(runs: &camino::Utf8Path, run_id: &str) -> Vec<u8> {
+    write_started_journal_at(runs, run_id, "2026-10-02T00:00:00Z")
+}
+
+fn write_started_journal_at(runs: &camino::Utf8Path, run_id: &str, ts: &str) -> Vec<u8> {
     let meta = runs.join(run_id).join("meta");
     std::fs::create_dir_all(&meta).unwrap();
     write_journal_identity(&meta.join("journal.jsonl"), None);
-    let journal = format!("{}\n", started_record(run_id, 1)).into_bytes();
+    let journal = format!("{}\n", started_record_at(run_id, 1, ts)).into_bytes();
     std::fs::write(meta.join("journal.jsonl"), &journal).unwrap();
     journal
 }
@@ -2155,7 +2163,12 @@ async fn buffered_run_views_share_budget_until_response_bytes_drop() {
     let run_dir = runs.join("budget-run");
     std::fs::create_dir_all(run_dir.join("meta")).unwrap();
     std::fs::create_dir_all(run_dir.join("workspace")).unwrap();
-    write_started_journal(&runs, "budget-run");
+    // A far-future start pins the live snapshot's synthesized duration
+    // at zero (live metrics clamp negative elapsed time). With a past
+    // start, a whole-second boundary can fall between the oracle
+    // snapshot computed below and the handler bodies compared with it
+    // byte-for-byte, changing duration_ms by exactly one second.
+    write_started_journal_at(&runs, "budget-run", "9999-01-01T00:00:00Z");
     std::fs::write(run_dir.join("workspace/a.bin"), b"data").unwrap();
     let artifact = artifact_for(b"data");
     std::fs::write(
