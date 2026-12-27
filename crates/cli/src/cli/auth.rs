@@ -59,14 +59,14 @@ trait Store {
     fn forget_registration(&self) -> Result<()>;
 }
 struct Keyring {
-    credentials: keyring::Entry,
-    registration: keyring::Entry,
+    credentials: credential_store::Entry,
+    registration: credential_store::Entry,
 }
 impl Keyring {
     fn open(account: &str) -> Result<Self> {
         Ok(Self {
-            credentials: keyring::Entry::new(SERVICE, account).map_err(|_| failure())?,
-            registration: keyring::Entry::new(SERVICE, &format!("{account}-registration"))
+            credentials: credential_store::Entry::new(SERVICE, account).map_err(|_| failure())?,
+            registration: credential_store::Entry::new(SERVICE, &format!("{account}-registration"))
                 .map_err(|_| failure())?,
         })
     }
@@ -78,7 +78,7 @@ impl Store for Keyring {
                 .map(Some)
                 .map_err(|_| failure()),
             Ok(_) => Err(failure()),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(credential_store::Error::NoEntry) => Ok(None),
             Err(_) => Err(failure()),
         }
     }
@@ -91,7 +91,7 @@ impl Store for Keyring {
     }
     fn clear(&self) -> Result<()> {
         match self.credentials.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(credential_store::Error::NoEntry) => Ok(()),
             Err(_) => Err(failure()),
         }
     }
@@ -101,7 +101,7 @@ impl Store for Keyring {
                 .map(Some)
                 .map_err(|_| failure()),
             Ok(_) => Err(failure()),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(credential_store::Error::NoEntry) => Ok(None),
             Err(_) => Err(failure()),
         }
     }
@@ -114,7 +114,7 @@ impl Store for Keyring {
     }
     fn forget_registration(&self) -> Result<()> {
         match self.registration.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(credential_store::Error::NoEntry) => Ok(()),
             Err(_) => Err(failure()),
         }
     }
@@ -168,7 +168,7 @@ async fn lock(dir: &Path, key: &str) -> Result<File> {
 }
 async fn host_id(dir: &Path) -> Result<String> {
     let _lock = lock(dir, "host").await?;
-    let entry = keyring::Entry::new(SERVICE, "host").map_err(|_| failure())?;
+    let entry = credential_store::Entry::new(SERVICE, "host").map_err(|_| failure())?;
     match entry.get_secret() {
         Ok(bytes) => {
             let id = String::from_utf8(bytes).map_err(|_| failure())?;
@@ -178,7 +178,7 @@ async fn host_id(dir: &Path) -> Result<String> {
             }
             Ok(id)
         }
-        Err(keyring::Error::NoEntry) => {
+        Err(credential_store::Error::NoEntry) => {
             let id = uuid::Uuid::now_v7().to_string();
             entry.set_secret(id.as_bytes()).map_err(|_| failure())?;
             Ok(id)

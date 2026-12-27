@@ -22,7 +22,7 @@ test-probe = []
 # Keeping mcp-oauth out of this feature lets --no-default-features stay a
 # no-OAuth build while test features are unified for normal test builds.
 test-support = ["dep:axum"]
-mcp-oauth = ["dep:async-trait", "dep:keyring", "dep:oauth2", "rmcp/auth"]
+mcp-oauth = ["dep:async-trait", "dep:credential-store", "dep:oauth2", "rmcp/auth"]
 mcp-test-server = [
     "rmcp/server",
     "rmcp/transport-io",
@@ -35,7 +35,7 @@ async-trait = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
-keyring = { workspace = true, optional = true }
+credential-store = { workspace = true, optional = true }
 libc.workspace = true
 oauth2 = { workspace = true, optional = true }
 pin-project-lite.workspace = true

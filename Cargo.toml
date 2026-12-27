@@ -3,6 +3,7 @@ members = [
   "crates/dev-dependencies",
   "crates/model",
   "crates/container",
+  "crates/credential-store",
   "crates/contract",
   "crates/expr-wasm",
   "crates/engine",
@@ -50,7 +51,7 @@ hex = "0.4"
 http = "1"
 jiff = "0.2"
 jsonschema = { version = "0.58", default-features = false }
-keyring = "4.1.6"
+credential-store = { path = "crates/credential-store" }
 libc = "0.2"
 minijinja = { version = "2", features = ["loader", "json", "fuel"] }
 mime = "0.3"

@@ -45,6 +45,8 @@ and request validation remain enforced. Requests fail closed when a selected
 provider cannot honor declared transport or request controls. Chat Completions
 now accepts null usage breakdowns from servers such as vLLM without treating
 unreported cache usage as zero.
+Linux OS-keyring credentials continue using the Secret Service through the
+patched zbus D-Bus client.
 
 Run budgets, replay and cost reports count known chat usage once at each
 attempt's pricing tier, including rejected replies and failed Responses

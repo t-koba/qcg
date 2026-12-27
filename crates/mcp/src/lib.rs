@@ -1080,7 +1080,7 @@ mod tests {
         // Entry-creation (open) failures must stay distinct from operation
         // failures, and only operation-phase NoEntry is a clean miss.
         for context in ["open", "load", "clear", "save"] {
-            let message = match keyring_store_error(context, keyring::Error::NoEntry) {
+            let message = match keyring_store_error(context, credential_store::Error::NoEntry) {
                 rmcp::transport::auth::AuthError::CredentialStoreError(message) => message,
                 other => panic!("{context} must use CredentialStoreError: {other:?}"),
             };
@@ -1088,19 +1088,19 @@ mod tests {
         }
         // Operation-phase mapping is the shipped mapping under test.
         assert!(
-            decode_load_result(Err(keyring::Error::NoEntry))
+            decode_load_result(Err(credential_store::Error::NoEntry))
                 .expect("access-phase NoEntry must be clean")
                 .is_none()
         );
-        assert!(decode_clear_result(Err(keyring::Error::NoEntry)).is_ok());
+        assert!(decode_clear_result(Err(credential_store::Error::NoEntry)).is_ok());
         for (context, failed) in [
             (
                 "load",
-                decode_load_result(Err(keyring::Error::NoDefaultStore)).map(|_| ()),
+                decode_load_result(Err(credential_store::Error::NoDefaultStore)).map(|_| ()),
             ),
             (
                 "clear",
-                decode_clear_result(Err(keyring::Error::NoDefaultStore)),
+                decode_clear_result(Err(credential_store::Error::NoDefaultStore)),
             ),
         ] {
             let message = match failed.expect_err("store failure must stay an error") {
@@ -1117,7 +1117,10 @@ mod tests {
     fn keyring_unavailable_stays_actionable_while_protocol_errors_stay_opaque() {
         // NoDefaultStore is the headless failure: no unlocked default
         // collection exists, so the store is unavailable (not a clean miss).
-        let surfaced = auth_error(keyring_store_error("open", keyring::Error::NoDefaultStore));
+        let surfaced = auth_error(keyring_store_error(
+            "open",
+            credential_store::Error::NoDefaultStore,
+        ));
         let rendered = surfaced.to_string();
         assert!(rendered.contains("OS keyring unavailable"), "{surfaced:?}");
         assert!(rendered.contains("oauth_store"), "{surfaced:?}");

@@ -448,7 +448,10 @@ impl KeyringCredentialStore {
     }
 }
 #[cfg(feature = "mcp-oauth")]
-pub(crate) fn keyring_store_error(context: &'static str, error: keyring::Error) -> AuthError {
+pub(crate) fn keyring_store_error(
+    context: &'static str,
+    error: credential_store::Error,
+) -> AuthError {
     // Keyring errors carry no tokens; keep the prefix stable for `auth_error`.
     AuthError::CredentialStoreError(format!(
         "OS keyring unavailable ({context}): {error}; authorize from the loopback Connections panel on a host with an unlocked OS keyring, or set oauth_store=\"memory\" for ephemeral process-local credentials"
@@ -456,20 +459,22 @@ pub(crate) fn keyring_store_error(context: &'static str, error: keyring::Error) 
 }
 #[cfg(feature = "mcp-oauth")]
 pub(crate) fn decode_load_result(
-    secret: Result<Vec<u8>, keyring::Error>,
+    secret: Result<Vec<u8>, credential_store::Error>,
 ) -> Result<Option<StoredCredentials>, AuthError> {
     match secret {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| AuthError::InternalError(error.to_string())),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(credential_store::Error::NoEntry) => Ok(None),
         Err(error) => Err(keyring_store_error("load", error)),
     }
 }
 #[cfg(feature = "mcp-oauth")]
-pub(crate) fn decode_clear_result(result: Result<(), keyring::Error>) -> Result<(), AuthError> {
+pub(crate) fn decode_clear_result(
+    result: Result<(), credential_store::Error>,
+) -> Result<(), AuthError> {
     match result {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(credential_store::Error::NoEntry) => Ok(()),
         Err(error) => Err(keyring_store_error("clear", error)),
     }
 }
@@ -479,7 +484,7 @@ impl CredentialStore for KeyringCredentialStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
         let account = self.account.clone();
         tokio::task::spawn_blocking(move || {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
+            let entry = credential_store::Entry::new(KEYRING_SERVICE, &account)
                 .map_err(|error| keyring_store_error("open", error))?;
             decode_load_result(entry.get_secret())
         })
@@ -491,7 +496,7 @@ impl CredentialStore for KeyringCredentialStore {
         let secret = serde_json::to_vec(&credentials)
             .map_err(|error| AuthError::InternalError(error.to_string()))?;
         tokio::task::spawn_blocking(move || {
-            keyring::Entry::new(KEYRING_SERVICE, &account)
+            credential_store::Entry::new(KEYRING_SERVICE, &account)
                 .and_then(|entry| entry.set_secret(&secret))
                 .map_err(|error| keyring_store_error("save", error))
         })
@@ -501,7 +506,7 @@ impl CredentialStore for KeyringCredentialStore {
     async fn clear(&self) -> Result<(), AuthError> {
         let account = self.account.clone();
         tokio::task::spawn_blocking(move || {
-            let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
+            let entry = credential_store::Entry::new(KEYRING_SERVICE, &account)
                 .map_err(|error| keyring_store_error("open", error))?;
             decode_clear_result(entry.delete_credential())
         })
