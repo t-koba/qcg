@@ -6,8 +6,9 @@ Contracts can replace shipped fill/agent guardrails and schema-retry prompts.
 Registry installs refuse direct archive-verification flags instead of silently
 ignoring an operator's requested digest or signature; registry packages use the
 configured index digest and trusted-key policy. Signed registry rows authenticate
-index metadata while the row digest verifies the archive bytes. Deployment
-policy can tune
+index metadata while the row digest verifies the archive bytes. The contract
+reference now states capped-tier pricing requirements once, separately from
+cache-rate rules. Deployment policy can tune
 bounded file operations, anchored reads, run labels,
 structured command results and interactive inputs; contract limits remain within
 deployment ceilings. Resolved registry limits govern contract validation,
