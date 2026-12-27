@@ -900,10 +900,9 @@ mod tests {
 
     #[tokio::test]
     async fn transport_errors_redact_the_configured_endpoint() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        let endpoint = Url::parse(&format!("http://{address}/private-tenant-canary/mcp")).unwrap();
+        // Port 0 can never be claimed by a listener, so the closed endpoint
+        // does not race parallel ephemeral fixtures.
+        let endpoint = Url::parse("http://127.0.0.1:0/private-tenant-canary/mcp").unwrap();
 
         let error = reqwest::Client::new()
             .get(endpoint.as_str())

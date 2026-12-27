@@ -531,12 +531,11 @@ fn transport_message(error: &McpError) -> Option<&str> {
 
 #[tokio::test]
 async fn refused_loopback_connection_stays_a_transport_error() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // Port 0 can never be claimed by a listener, so the closed endpoint
+    // does not race parallel ephemeral fixtures.
     let runtime = McpRuntime::from_specs(vec![spec(
         "connection-refused",
-        &format!("http://{address}/mcp"),
+        "http://127.0.0.1:0/mcp",
     )])
     .unwrap();
     let access = access();
