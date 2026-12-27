@@ -533,11 +533,8 @@ fn transport_message(error: &McpError) -> Option<&str> {
 async fn refused_loopback_connection_stays_a_transport_error() {
     // Port 0 can never be claimed by a listener, so the closed endpoint
     // does not race parallel ephemeral fixtures.
-    let runtime = McpRuntime::from_specs(vec![spec(
-        "connection-refused",
-        "http://127.0.0.1:0/mcp",
-    )])
-    .unwrap();
+    let runtime =
+        McpRuntime::from_specs(vec![spec("connection-refused", "http://127.0.0.1:0/mcp")]).unwrap();
     let access = access();
     let error = match runtime
         .connect("connection-refused", &access, CancellationToken::new())
