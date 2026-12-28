@@ -571,7 +571,7 @@ fn evaluate_assertions(
                     operational_limits,
                 )
                 .and_then(|bytes| {
-                    serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())
+                    model::parse_json_guarded::<Value>(&bytes).map_err(|error| error.to_string())
                 }) {
                     Ok(value) => validator.validate(&value).err().map(|error| {
                         format!(
@@ -723,6 +723,55 @@ mod tests {
         )
         .expect("a wrong path should be an assertion failure");
         assert_eq!(failures.len(), 1);
+    }
+
+    #[test]
+    fn artifact_json_schema_rejects_unsupported_numbers_before_validation() {
+        // This integer rounds to the schema constant as f64 if parsed directly
+        // into Value, so it must fail before JSON Schema sees the artifact.
+        let root =
+            std::env::temp_dir().join(format!("qcg-eval-artifact-number-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).expect("artifact directory should create");
+        let content = b"18446744073709551617";
+        std::fs::write(root.join("out.json"), content).expect("artifact should write");
+        let manifest = OutputManifest {
+            artifacts: vec![model::OutputArtifact {
+                path: "out.json".into(),
+                sha256: String::new(),
+                bytes: content.len() as u64,
+                label: "out.json".into(),
+                required: true,
+                mime: Some("application/json".into()),
+                description: String::new(),
+                preview: model::ArtifactPreview::None,
+            }],
+        };
+        let assertions = [EvalAssertion::ArtifactJsonSchema {
+            path: "out.json".into(),
+            schema: serde_json::json!({"const": 18446744073709551616.0}),
+        }];
+        let failures = evaluate_assertions(
+            &assertions,
+            Utf8Path::from_path(&root).expect("temp path should be UTF-8"),
+            &manifest,
+            &RuntimeLimits::default(),
+            &policy::OperationalLimits::default(),
+            &[],
+        )
+        .expect("valid schema should evaluate");
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(
+            failures.len(),
+            1,
+            "unsupported integer must fail the assertion"
+        );
+        assert!(
+            failures[0].contains("could not be parsed as JSON")
+                && failures[0].contains("numbers must be integers"),
+            "failure should identify the unsupported JSON number: {}",
+            failures[0]
+        );
     }
 
     #[test]

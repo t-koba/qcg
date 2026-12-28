@@ -18,8 +18,9 @@ tool grants and budgets continue to govern validation and execution.
 `check.schema` compiles the schema once per read, shows all 64 findings
 when they fit the byte budget and marks incomplete reports. Locations
 distinguish array indices from numeric keys and quote names such as `a.b`.
-LLM tool arguments, response schemas, specialist output schemas and WASM
-expression contexts reject out-of-range JSON integers instead of rounding them.
+LLM tool arguments, response schemas, specialist output schemas, WASM
+expression contexts and `qcg eval` artifact schema checks reject out-of-range
+JSON integers instead of rounding them.
 Persisted model state, journal replay, tail-sequence recovery, service event
 streams, run-view reads and cancellation controls apply the same exact
 JSON-number boundary.
