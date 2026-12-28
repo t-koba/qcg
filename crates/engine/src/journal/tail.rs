@@ -220,7 +220,7 @@ fn read_single_line_seq(
     file.seek(std::io::SeekFrom::Start(start))?;
     let mut line = vec![0_u8; line_len as usize];
     file.read_exact(&mut line)?;
-    let value: Value = serde_json::from_slice(&line)
+    let value: Value = model::parse_json_guarded(&line)
         .map_err(|_| JournalError::InvalidEvent("journal final line is not JSON".into()))?;
     value
         .get("seq")
@@ -241,7 +241,7 @@ fn state_json_seq_floor(
     let state_path = journal_path.with_file_name("state.json");
     match read_state_file(&state_path, max_state_bytes).at("read_state", &state_path) {
         Ok(bytes) => {
-            let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            let value: Value = model::parse_json_guarded(&bytes).map_err(|error| {
                 JournalError::InvalidEvent(format!(
                     "state.json is corrupt and cannot bound the journal tail: {error}"
                 ))
@@ -389,10 +389,10 @@ fn repair_tail_at(path: &Utf8Path, tail: &[u8], tail_start: u64) -> Result<(), J
         truncate_to(path, tail_start)?;
         return Ok(());
     }
-    match serde_json::from_slice::<serde_json::Value>(tail) {
+    match model::parse_json_guarded::<serde_json::Value>(tail) {
         Ok(_) => {
-            // Complete JSON without its newline: commit it so the event is
-            // preserved with the same semantics as a clean shutdown.
+            // Complete supported JSON without its newline: commit it so the
+            // event is preserved with the same semantics as a clean shutdown.
             let file = OpenOptions::new().append(true).open(path)?;
             use std::io::Write as _;
             let mut file = file;
@@ -400,13 +400,17 @@ fn repair_tail_at(path: &Utf8Path, tail: &[u8], tail_start: u64) -> Result<(), J
             file.sync_data()?;
             Ok(())
         }
-        Err(_) => {
-            // Torn JSON, partial UTF-8, or over-long fragment: drop only the
-            // trailing fragment so prior newline-terminated events survive
-            // and the next append does not fuse lines.
+        Err(error) if error.is_syntax() || error.is_eof() => {
+            // Torn JSON or partial UTF-8: drop only the trailing fragment so
+            // prior newline-terminated events survive and the next append
+            // does not fuse lines. Other errors (including unsupported JSON
+            // numbers) fail closed without changing durable bytes.
             truncate_to(path, tail_start)?;
             Ok(())
         }
+        Err(error) => Err(JournalError::InvalidEvent(format!(
+            "journal tail contains unsupported JSON: {error}"
+        ))),
     }
 }
 

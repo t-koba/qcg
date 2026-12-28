@@ -1376,6 +1376,14 @@ mod tests {
         .expect("journal event should parse")
     }
 
+    fn unsupported_integer_record(padding_bytes: usize) -> Vec<u8> {
+        format!(
+            r#"{{"seq":2,"unsupported":18446744073709551616,"padding":"{}"}}"#,
+            "x".repeat(padding_bytes)
+        )
+        .into_bytes()
+    }
+
     fn start_run(journal: &JournalWriter) {
         journal
             .event(
@@ -1609,6 +1617,75 @@ mod tests {
         drop(
             JournalWriter::create_with_limits(&path, "state-cache-run", false, None, maximum)
                 .expect("an existing cache is valid at the maximum state limit"),
+        );
+    }
+
+    #[test]
+    fn recovery_tail_sequence_fallback_rejects_unsupported_numbers() {
+        let (_dir, path) = marker_fail_dir("unsupported-huge-tail");
+        let mut original = unsupported_integer_record(1_100 * 1024);
+        original.push(b'\n');
+        assert!(original.len() > 1024 * 1024 + 4 * 1024);
+        std::fs::write(&path, &original).expect("large final event should be written");
+
+        let limits = JournalLimits {
+            max_event_bytes: Some(2 * 1024 * 1024),
+            scan_window_bytes: Some(4 * 1024),
+            ..JournalLimits::default()
+        };
+        assert!(matches!(
+            super::read_last_seq_from_file_tail(&path, limits),
+            Err(crate::JournalError::InvalidEvent(_))
+        ));
+        assert_eq!(
+            std::fs::read(&path).expect("journal should remain readable"),
+            original,
+            "tail-seq fallback must not normalize unsupported durable bytes"
+        );
+    }
+
+    #[test]
+    fn recovery_state_floor_rejects_unsupported_numbers() {
+        let (_dir, path) = marker_fail_dir("unsupported-state-floor");
+        let state_path = path.with_file_name("state.json");
+        let original = br#"{"last_seq":18446744073709551616}"#;
+        std::fs::write(&state_path, original).expect("state cache should be written");
+
+        assert!(matches!(
+            super::read_last_seq_from_tail(&path, JournalLimits::default()),
+            Err(crate::JournalError::InvalidEvent(_))
+        ));
+        assert_eq!(
+            std::fs::read(&state_path).expect("state cache should remain readable"),
+            original
+        );
+    }
+
+    #[test]
+    fn recovery_still_truncates_a_genuinely_torn_json_tail() {
+        let (_dir, path) = marker_fail_dir("genuinely-torn-tail");
+        let original = b"{\"seq\":1}\n{\"seq\":2,";
+        std::fs::write(&path, original).expect("torn journal should be written");
+
+        super::repair_truncated_tail_locked(&path, JournalLimits::default())
+            .expect("a syntactically incomplete crash tail should be dropped");
+        assert_eq!(
+            std::fs::read(&path).expect("repaired journal should remain readable"),
+            b"{\"seq\":1}\n"
+        );
+    }
+
+    #[test]
+    fn open_refuses_unsupported_unterminated_json_without_changing_it() {
+        let (_dir, path) = marker_fail_dir("unsupported-unterminated-tail");
+        let original = unsupported_integer_record(0);
+        std::fs::write(&path, &original).expect("unterminated event should be written");
+
+        assert!(JournalWriter::create(&path, "unsupported-tail", false, None).is_err());
+        assert_eq!(
+            std::fs::read(&path).expect("journal should remain readable"),
+            original,
+            "open must reject unsupported JSON before appending a repair newline"
         );
     }
 
