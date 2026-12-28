@@ -1042,6 +1042,7 @@ name = "expr-wasm"
 version = "0.1.0"
 dependencies = [
  "contract",
+ "model",
  "serde",
  "serde_json",
  "wasm-bindgen",

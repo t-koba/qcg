@@ -50,7 +50,7 @@ fn eval_bool_json_inner(expr: &str, context_json: &str) -> Result<bool, String> 
         ));
     }
     validate_json_depth(context_json)?;
-    let value: Value = serde_json::from_str(context_json)
+    let value: Value = model::parse_json_guarded(context_json.as_bytes())
         .map_err(|error| format!("invalid expression context JSON: {error}"))?;
     validate_json_nodes(&value)?;
     let context: EvalContext = serde_json::from_value(value)
@@ -219,6 +219,14 @@ mod tests {
     fn eval_bool_json_reports_invalid_context() {
         let error = eval_bool_json_inner("true", "{").expect_err("invalid JSON should fail");
         assert!(error.contains("invalid expression context JSON"));
+    }
+
+    #[test]
+    fn eval_bool_json_rejects_unsupported_context_integers() {
+        let context = r#"{"inputs":{"value":18446744073709551616}}"#;
+        let error = eval_bool_json_inner("inputs.value > 0", context)
+            .expect_err("out-of-range integer must not round into the expression context");
+        assert!(error.contains("numbers must be integers"));
     }
 
     #[test]

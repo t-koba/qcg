@@ -18,10 +18,11 @@ tool grants and budgets continue to govern validation and execution.
 `check.schema` compiles the schema once per read, shows all 64 findings
 when they fit the byte budget and marks incomplete reports. Locations
 distinguish array indices from numeric keys and quote names such as `a.b`.
-LLM tool arguments, response schemas and specialist output schemas now
-reject out-of-range JSON integers instead of rounding them. Persisted model
-state, journal replay, tail-sequence recovery, service event streams, run-view
-reads and cancellation controls apply the same exact JSON-number boundary.
+LLM tool arguments, response schemas, specialist output schemas and WASM
+expression contexts reject out-of-range JSON integers instead of rounding them.
+Persisted model state, journal replay, tail-sequence recovery, service event
+streams, run-view reads and cancellation controls apply the same exact
+JSON-number boundary.
 Complete unsupported journal records are refused without altering durable bytes;
 genuinely torn tails still repair. Invalid cancellation controls are discarded
 rather than honored, and unusable state caches rebuild from the journal. MCP
