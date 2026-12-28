@@ -113,7 +113,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "contract",
- "dev-dependencies",
  "model",
  "policy",
  "schemars 1.2.2",
@@ -560,7 +559,6 @@ name = "container"
 version = "0.1.0"
 dependencies = [
  "contract",
- "dev-dependencies",
  "getrandom 0.4.3",
  "policy",
  "serde",
@@ -578,7 +576,6 @@ name = "contract"
 version = "0.1.0"
 dependencies = [
  "camino",
- "dev-dependencies",
  "hex",
  "mime",
  "model",
@@ -854,7 +851,6 @@ dependencies = [
  "toml_datetime",
  "toml_parser",
  "tower",
- "tower-http",
  "tracing-core",
  "unicode-normalization",
  "url",
@@ -1046,7 +1042,6 @@ name = "expr-wasm"
 version = "0.1.0"
 dependencies = [
  "contract",
- "dev-dependencies",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -1090,7 +1085,6 @@ name = "files"
 version = "0.1.0"
 dependencies = [
  "camino",
- "dev-dependencies",
  "hex",
  "libc",
  "policy",
@@ -2144,7 +2138,6 @@ name = "model"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "dev-dependencies",
  "policy",
  "schemars 1.2.2",
  "serde",
@@ -2485,7 +2478,6 @@ name = "policy"
 version = "0.1.0"
 dependencies = [
  "camino",
- "dev-dependencies",
  "jsonschema",
  "libc",
  "schemars 1.2.2",

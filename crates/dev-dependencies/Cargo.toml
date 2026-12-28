@@ -52,7 +52,6 @@ ignored = [
     "toml_datetime",
     "toml_parser",
     "tower",
-    "tower-http",
     "tracing-core",
     "unicode-normalization",
     "url",
@@ -60,15 +59,16 @@ ignored = [
     "winnow",
 ]
 
-# Dev-only feature unification. Every workspace member uses this crate as a
-# dev-dependency, so all test builds select the same features for the shared
-# third-party dependencies and can reuse each other's compiled artifacts.
-# Each entry lists the features enabled anywhere in the workspace, so a
-# targeted build of any package selects exactly this superset; a dependency
-# added to the workspace with new features belongs here too.
+# Dev-only feature unification for the runtime and transport test graph.
+# Packages that exercise those stacks use this crate so targeted test builds
+# select a consistent third-party feature superset and reuse compiled artifacts.
+# Focused packages (api, container, contract, expr-wasm, files, model and
+# policy) omit it so targeted tests do not inherit unrelated network and server
+# dependencies. Add a feature here only when a consuming test graph
+# needs it; keep the shipped dependency features unchanged.
 # Workspace crates' own test-only features (engine, service, mcp, llm, steps)
 # are unified by their members' dev-dependency edges and self dev-edges, not
-# here: listing them here would pull them into every member's test graph and,
+# here: listing them here would pull them into every consumer's test graph and,
 # through service/llm/steps, re-enable mcp's default mcp-oauth under
 # --no-default-features.
 # It must never become a normal dependency: shipped binary features would
@@ -86,7 +86,6 @@ process-wrap = { version = "11.0.0", features = ["creation-flags", "default", "j
 quote = { version = "1", features = ["default", "proc-macro"] }
 reqwest = { workspace = true, features = ["json", "rustls", "stream"] }
 rmcp = { workspace = true, features = [
-    "auth",
     "base64",
     "client",
     "client-side-sse",
@@ -134,7 +133,6 @@ tokio = { workspace = true, features = [
 tokio-stream = { workspace = true, features = ["default", "sync", "time", "tokio-util"] }
 tokio-util = { workspace = true, features = ["codec", "default", "io", "libc"] }
 tower = { workspace = true, features = ["futures-core", "futures-util", "log", "make", "pin-project-lite", "retry", "sync_wrapper", "timeout", "tokio", "tracing", "util"] }
-tower-http = { workspace = true, features = ["cors", "default", "follow-redirect", "futures-util", "tower"] }
 url = { workspace = true, features = ["default", "serde", "std"] }
 uuid = { workspace = true, features = ["default", "rng", "serde", "std", "v4", "v7"] }
 

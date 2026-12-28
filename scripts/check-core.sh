@@ -175,10 +175,16 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 # which assertions register. The Linux-only additions below exercise real
 # transports.
 qcg_test_time "default workspace" cargo test --workspace --locked
+# The shared dev-dependency feature superset intentionally widens test graphs,
+# so these non-test library checks verify the actual feature-off production
+# graphs: no MCP OAuth and no server CORS. The tests below still exercise their
+# no-default test behavior, but cannot establish those dependency boundaries.
+env CARGO_BUILD_WARNINGS=deny cargo check -p mcp --no-default-features --lib --locked
+env CARGO_BUILD_WARNINGS=deny cargo check -p server --no-default-features --lib --locked
 # Compile and run feature-off variants on every OS. MCP covers the no-OAuth
 # configuration; server covers the no-CORS build (identical test names do not
 # imply identical compile-gated branches). Cargo 1.97+ denies local lint warnings
-# without RUSTFLAGS cache churn; scope it to these feature-off variants.
+# without RUSTFLAGS cache churn; scope it to these feature-off test variants.
 # Separate compilation from the post-build test invocation budget. The
 # feature-off rebuild is otherwise charged to the MCP test budget while the
 # default-feature workspace build leaves a distinct target set behind.

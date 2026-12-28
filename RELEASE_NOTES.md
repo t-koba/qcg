@@ -97,4 +97,6 @@ adds missing Ready publication identities and upgrades its index without
 renewing TTL. Older unsupported records are not silently adopted. The HTTP
 API is documented by
 [OpenAPI](docs/openapi.json); the unused generated TypeScript and Python SDKs
-are no longer shipped.
+are no longer shipped. Feature-off MCP and server builds check their normal
+dependency graphs, while targeted package tests avoid unrelated runtime and
+server dependencies.
