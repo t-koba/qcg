@@ -433,6 +433,25 @@ fn stable_cancel_mailbox_reuses_exact_identity_and_refuses_damage() {
         .collect();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["requester"], "original");
+
+    let mut unsupported_number = original.clone();
+    assert_eq!(unsupported_number.pop(), Some(b'}'));
+    unsupported_number.extend_from_slice(b",\"unsupported\":18446744073709551616}");
+    std::fs::write(&path, &unsupported_number).unwrap();
+    assert!(
+        request_remote_cancel_with_id(
+            &run_dir,
+            "run-1",
+            "retry",
+            &operation,
+            engine::JournalLimits::default(),
+            None,
+            false
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), unsupported_number);
+
     for field in ["op", "run_id", "operation_id"] {
         let mut damaged: Value = serde_json::from_slice(&original).unwrap();
         damaged[field] = "mismatch".into();

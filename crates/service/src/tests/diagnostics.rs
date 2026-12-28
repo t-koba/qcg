@@ -1050,6 +1050,16 @@ fn cancel_malformed_and_nonfile_reaps_carry_cause() {
     let operation_id = uuid::Uuid::now_v7().to_string();
     let unparseable = control.join(format!("cancel-{operation_id}.json"));
     std::fs::write(unparseable.as_std_path(), b"{not json").expect("damage should plant");
+    // A complete number outside the supported JSON range is unparseable too,
+    // even though the ordinary control identity fields all match.
+    let unsupported_id = uuid::Uuid::now_v7().to_string();
+    let unsupported = control.join(format!("cancel-{unsupported_id}.json"));
+    let unsupported_json = format!(
+        r#"{{"op":"cancel","operation_id":"{unsupported_id}","run_id":"{}","requester":"test","ts":"2026-01-01T00:00:00Z","extra":18446744073709551616}}"#,
+        run_dir.file_name().unwrap()
+    );
+    std::fs::write(unsupported.as_std_path(), unsupported_json)
+        .expect("unsupported-number control should plant");
     // Non-file temp squatting on a temp name: removed as a directory.
     let nonfile_temp = control.join(".cancel-stale.tmp");
     std::fs::create_dir(nonfile_temp.as_std_path()).expect("non-file temp should plant");
@@ -1060,6 +1070,10 @@ fn cancel_malformed_and_nonfile_reaps_carry_cause() {
     let pending = list_pending_cancel_controls(&run_dir).expect("damage must not fail the scan");
     assert!(pending.is_empty(), "damage must never list as pending");
     assert!(!unparseable.exists(), "unparseable control must be reaped");
+    assert!(
+        !unsupported.exists(),
+        "unsupported-number control must be reaped"
+    );
     assert!(!nonfile_temp.exists(), "non-file temp must be reaped");
 
     let events = collected.0.lock().unwrap().join("\n");

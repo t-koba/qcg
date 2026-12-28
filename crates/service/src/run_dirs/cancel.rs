@@ -538,7 +538,7 @@ fn matching_cancel_control(
     }
     let mut bytes = Vec::new();
     existing.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-    let control: Value = serde_json::from_slice(&bytes)?;
+    let control: Value = model::parse_json_guarded(&bytes)?;
     if bytes.len() > 64 * 1024
         || control["op"] != "cancel"
         || control["run_id"] != run_id
@@ -1187,7 +1187,7 @@ fn scan_pending_cancel_controls(
             reap_foreign_control_entry(&path, &meta, "oversize");
             continue;
         }
-        let value: Value = match serde_json::from_slice(&bytes) {
+        let value: Value = match model::parse_json_guarded(&bytes) {
             Ok(value) => value,
             Err(_) => {
                 tracing::warn!(
