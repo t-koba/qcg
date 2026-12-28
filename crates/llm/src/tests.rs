@@ -2894,51 +2894,6 @@ async fn cache_policies_the_row_cannot_honor_fail_before_network() {
 }
 
 #[test]
-fn subscription_auth_section_is_strict_and_retains_partial_overrides() {
-    let empty = ProvidersFile::parse("").expect("an empty registry must parse");
-    assert_eq!(empty.subscription_auth, None);
-    let file = ProvidersFile::parse(
-        "[subscription_auth]\nissuer = \"https://issuer.example\"\nresource = \"https://api.example/v1\"\nscopes = [\"custom.read\"]\nclient_id_hint = \"agent\"\n",
-    )
-    .expect("a configured subscription auth section must parse");
-    let overrides = file.subscription_auth.expect("section must be retained");
-    assert_eq!(overrides.issuer.as_deref(), Some("https://issuer.example"));
-    assert_eq!(
-        overrides.resource.as_deref(),
-        Some("https://api.example/v1")
-    );
-    assert_eq!(overrides.scopes.as_deref().unwrap().len(), 1);
-    assert_eq!(overrides.scopes.as_deref().unwrap()[0], "custom.read");
-    assert_eq!(overrides.client_id_hint.as_deref(), Some("agent"));
-    assert_eq!(overrides.registration_client_id, None);
-
-    for (source, expected) in [
-        (
-            "[subscription_auth]\nauthorization_endpoint = \"https://issuer.example/authorize\"\n",
-            "unknown field `authorization_endpoint`",
-        ),
-        (
-            "[subscription_auth]\nissuer = \"http://issuer.example\"\n",
-            "subscription_auth issuer must be an HTTPS URL without credentials, query or fragment",
-        ),
-    ] {
-        let error =
-            ProvidersFile::parse(source).expect_err("refused section must fail the registry");
-        assert!(error.contains(expected), "{error}");
-    }
-
-    let shipped = ProvidersFile::parse(include_str!("../../../providers.toml"))
-        .expect("the shipped registry must parse");
-    policy::SubscriptionAuthConfig::from_complete(
-        shipped
-            .subscription_auth
-            .as_ref()
-            .expect("shipped defaults are in provider data"),
-    )
-    .expect("shipped defaults must be complete and valid");
-}
-
-#[test]
 fn operational_limits_are_strict_and_retained_by_parsed_routers() {
     let file = ProvidersFile::parse(
         "[operational_limits]\nagent_tool_calls = 4\nmax_command_result_files = 32\nmax_interactive_input_bytes = 4096\nforeach_iterations = 12\nforeach_parallelism = 3\npatch_hunks_limit = 12\npatch_bytes_limit = 8192\nretry_backoff_ms = 100\n",

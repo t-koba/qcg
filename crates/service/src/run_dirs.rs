@@ -959,15 +959,6 @@ pub fn resolve_operational_limits(
     llm::LlmRouter::resolve_operational_limits(providers_path).map_err(ServiceError::invalid)
 }
 
-/// Resolves the standalone subscription OIDC inputs for `qcg auth`. Missing
-/// registry means shipped defaults; a present but invalid section refuses the
-/// operation through the registry's strict parser.
-pub fn subscription_auth_config(
-    providers_path: Option<&Utf8Path>,
-) -> Result<policy::SubscriptionAuthConfig, ServiceError> {
-    llm::LlmRouter::subscription_auth_config(providers_path).map_err(ServiceError::invalid)
-}
-
 /// Loads the authoritative provider registry (or built-ins when none is
 /// configured) as one shared runtime with the default container timeouts.
 pub fn load_llm_runtime(

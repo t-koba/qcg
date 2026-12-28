@@ -287,26 +287,6 @@ Fields:
   describe transport mechanisms; generator and node policy never belongs in
   this registry.
 
-## Standalone subscription auth
-
-The same registry carries the OIDC inputs of `qcg auth`, independent of
-generator execution:
-
-```toml
-[subscription_auth]
-issuer = "https://auth.openai.com"
-resource = "https://api.openai.com/v1"
-scopes = ["profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"]
-registration_client_id = "dynamic_agent_client"
-client_id_hint = "qcg"
-```
-
-The shipped `providers.toml` supplies the complete defaults shown here; an
-absent registry uses that table, and omitted keys in a deployment override
-inherit from it. Unknown keys are refused. Only the issuer may select an
-authorization server: its HTTPS origin anchors discovery and every
-token/revocation request, and no endpoint URL is a registry field.
-
 ## Operational limits
 
 The same registry carries deployment ceilings and timeout defaults used across
@@ -388,21 +368,25 @@ for what they count. Separately, `max_command_result_files` limits the `files`
 list in each structured command result (1024 by default); it does not replace
 or change the total run `output_artifact_limit`.
 
-### ChatGPT subscription authentication
+### ChatGPT subscription support
 
-The standalone `qcg auth login`, `qcg auth status`, and `qcg auth logout`
-commands manage Sign in with ChatGPT credentials in the OS keyring; each requires
-`--account <label>`. See the [CLI credential lifecycle](cli-reference.md#chatgpt-subscription-credentials-standalone).
-This is not an inference provider or an eligibility check. The provider schema
-does not accept these credentials. An OpenAI API key is a separate, metered API billing path, not a ChatGPT
-subscription credential. qcg does not send subscription-authenticated
-Responses requests: the SIWC preview route requires `store = false` and
-`stream = true` but does not support `max_output_tokens`, which qcg requires
-to enforce its per-request generation bound. Keep subscription inference
-unavailable until the documented route supports a compatible bound; never
-remove the cap or fall back to a metered key. See OpenAI's [SIWC preview
-limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
-and [API billing](https://openai.com/api/pricing/).
+qcg does not offer Sign in with ChatGPT or ChatGPT-plan inference. The documented
+SIWC Responses route requires `store = false` and `stream = true`, but does not
+accept `max_output_tokens`. qcg requires a positive per-request `max_tokens` and
+sends it using the selected API's output-limit field, so this route cannot
+satisfy qcg's request contract. Aggregate token and cost budgets are separate
+local admission and accounting controls: they can block later work but cannot
+cap an in-flight provider call or guarantee provider charges. An OpenAI API key
+remains an explicit, separate metered route; qcg never substitutes it for a
+subscription credential.
+
+Earlier qcg versions exposed standalone auth commands and could leave entries
+under the OS-keyring service `qcg.chatgpt.oauth`. Remove all entries under that
+service and the obsolete `[subscription_auth]` section from any custom provider
+registry. Local keyring deletion does not revoke a provider-side grant; handle
+remote revocation separately through the provider's account controls, if
+available. See OpenAI's [SIWC preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) and
+[API billing](https://openai.com/api/pricing/).
 
 REST search profiles use the same registry and loading rules as LLM rows:
 

@@ -1158,11 +1158,6 @@ pub struct ProvidersFile {
     /// Optional deployment ceilings for the shared operational limits.
     #[serde(default)]
     pub operational_limits: Option<policy::OperationalLimits>,
-    /// Partial standalone subscription OIDC overrides. Missing fields inherit
-    /// the shipped provider registry; endpoints stay derived from `issuer` by
-    /// issuer-anchored discovery.
-    #[serde(default)]
-    pub subscription_auth: Option<policy::SubscriptionAuthOverrides>,
 }
 
 impl ProvidersFile {
@@ -1184,10 +1179,6 @@ impl ProvidersFile {
         }
         if let Some(limits) = &self.operational_limits {
             limits.validate()?;
-        }
-        if let Some(auth) = &self.subscription_auth {
-            auth.validate()
-                .map_err(|error| format!("invalid providers registry: {error}"))?;
         }
         let mut seen = BTreeMap::new();
         for spec in &self.provider {

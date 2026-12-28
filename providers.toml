@@ -124,20 +124,6 @@
 # package_max_metadata_bytes = 8388608 # explicit only; omitted means no cap
 # package_max_archive_bytes = 16777216 # compressed install-archive transport
 #
-# `[subscription_auth]` supplies the shipped OIDC inputs used by `qcg auth`
-# (standalone subscription credentials). Deployment registries may override any
-# key; omitted keys inherit this table. `issuer` anchors discovery and every
-# OAuth HTTP request: endpoints are discovered under its HTTPS origin, never
-# from `resource`. `client_id_hint` is the `agent_name_hint` sent during first
-# registration; `registration_client_id` is the registration client id.
-# Unknown keys, non-HTTPS URLs and empty or oversized values refuse parsing.
-# No security check is configurable.
-[subscription_auth]
-issuer = "https://auth.openai.com"
-resource = "https://api.openai.com/v1"
-scopes = ["profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"]
-registration_client_id = "dynamic_agent_client"
-client_id_hint = "qcg"
 #
 # `[public_mcp_server.<id>]` rows use the same fields as `[[mcp_server]]`
 # plus `enabled = false` to disable one profile. Only the reserved ids

@@ -161,26 +161,6 @@ impl LlmRouter {
         Self::from_str_at(&text, path)
     }
 
-    /// Resolves standalone subscription OIDC inputs from provider registry
-    /// data. Missing fields inherit the complete shipped `[subscription_auth]`
-    /// table; parsing applies no operational limits and builds no runtime.
-    pub fn subscription_auth_config(
-        explicit: Option<&Utf8Path>,
-    ) -> Result<policy::SubscriptionAuthConfig, RegistryError> {
-        let defaults = shipped_subscription_auth_config()?;
-        let Some(path) = optional_registry_path(explicit)? else {
-            return Ok(defaults);
-        };
-        let text = read_registry_text(&path)?;
-        let file = ProvidersFile::parse(&text).map_err(|message| RegistryError::Parse {
-            path: path.clone(),
-            message,
-        })?;
-        let overrides = file.subscription_auth.unwrap_or_default();
-        policy::SubscriptionAuthConfig::with_overrides(&defaults, &overrides)
-            .map_err(|message| RegistryError::Invalid { message })
-    }
-
     pub fn parse_text(text: &str) -> Result<Self, RegistryError> {
         Self::from_str_at(text, Utf8Path::new("<memory>"))
     }
@@ -455,41 +435,6 @@ fn read_registry_text(path: &Utf8Path) -> Result<String, RegistryError> {
     String::from_utf8(bytes).map_err(|error| RegistryError::Invalid {
         message: format!("providers registry `{path}` is not valid UTF-8: {error}"),
     })
-}
-
-const SHIPPED_PROVIDER_REGISTRY: &str = include_str!("../../../providers.toml");
-
-fn shipped_subscription_auth_config() -> Result<policy::SubscriptionAuthConfig, RegistryError> {
-    let file = ProvidersFile::parse(SHIPPED_PROVIDER_REGISTRY)
-        .map_err(|message| RegistryError::Invalid { message })?;
-    let overrides = file
-        .subscription_auth
-        .ok_or_else(|| RegistryError::Invalid {
-            message: "shipped providers registry has no `[subscription_auth]` table".into(),
-        })?;
-    policy::SubscriptionAuthConfig::from_complete(&overrides)
-        .map_err(|message| RegistryError::Invalid { message })
-}
-
-/// Same resolution as `load_optional`, without loading an LLM runtime.
-fn optional_registry_path(
-    explicit: Option<&Utf8Path>,
-) -> Result<Option<Utf8PathBuf>, RegistryError> {
-    if let Some(path) = explicit {
-        return Ok(Some(path.to_owned()));
-    }
-    if let Some(env_path) = std::env::var_os("PROVIDERS") {
-        let path =
-            Utf8PathBuf::from_path_buf(std::path::PathBuf::from(&env_path)).map_err(|_| {
-                RegistryError::Invalid {
-                    message: format!("`PROVIDERS` is not valid UTF-8: {env_path:?}"),
-                }
-            })?;
-        return Ok(Some(path));
-    }
-    Ok(candidate_paths(false)
-        .into_iter()
-        .find(|path| path.is_file()))
 }
 
 fn candidate_paths(include_env: bool) -> Vec<Utf8PathBuf> {

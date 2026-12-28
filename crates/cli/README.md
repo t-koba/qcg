@@ -36,25 +36,3 @@ Initial endpoint support is unchanged: registry indexes use `file://` or
 exports use the operator-supplied endpoint. These transport defaults do not
 change the run's HTTP-step policies; install archive defaults come from the
 service's package-limit policy.
-
-## Standalone subscription authentication
-
-`src/cli/auth.rs` and its private `auth/oauth.rs` adapter own the ChatGPT
-credential lifecycle. They are deliberately separate from the general CLI HTTP
-client and from API-key provider routing. OAuth HTTP uses reqwest 0.13 through
-openidconnect 4.0.1's HTTP interface (no library-default HTTP client), with a
-30-second request timeout, no redirects, same-issuer-origin endpoints and a
-256 KiB response-body bound enforced on advertised and streamed bytes.
-Callback requests have an 8 KiB bound and a five-second read timeout.
-`providers.toml` carries the shipped `[subscription_auth]` table. Deployments
-can override its issuer, resource, scopes, registration client id and client-id
-hint; an absent section or omitted key inherits the shipped table. Endpoint URLs
-remain discovered under the issuer's HTTPS origin.
-Callback `iss` values, when supplied, are checked against the same issuer.
-
-See [CLI authentication](../../docs/cli-reference.md#chatgpt-subscription-credentials-standalone)
-for explicit account selection, keyring persistence, callback, refresh and logout
-behavior. `cargo test -p cli --bin qcg cli::auth --locked --offline` uses only
-loopback protocol mocks, a memory credential store and a bounded subprocess
-helper that proves the cross-process lock. No tests contact OpenAI, use real
-credentials or establish subscription eligibility.

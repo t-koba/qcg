@@ -1034,7 +1034,12 @@ For `llm.fill`, `llm.choose`, agents and specialists, `max_tokens_total`
 counts known input and output usage within a node attempt or specialist
 invocation. Once spent, it also blocks a chat retry, fallback or paused
 turn continuation inside the same completion. It does not predict the next
-response's usage; a call admitted below the limit can still exceed it.
+response's usage; a call admitted below the limit can still exceed it. This
+local cumulative allowance is distinct from the required positive per-request
+`[llm].max_tokens` output limit, which qcg maps to the selected API's output
+limit field. Aggregate token and cost budgets cannot cap an already-dispatched
+call or guarantee provider charges; a route that cannot accept the per-request
+limit cannot satisfy qcg's generation contract.
 
 `llm.fill`
 : Produce JSON and validate it against `schema`. On success, optionally write

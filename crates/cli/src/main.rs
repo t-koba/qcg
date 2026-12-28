@@ -226,9 +226,6 @@ async fn run_async() -> Result<std::process::ExitCode> {
     let providers_path = cli.providers.clone();
 
     match cli.command {
-        Command::Auth { command } => {
-            cli::auth::run(command, providers_path.as_deref()).await?;
-        }
         Command::New { path, id, force } => {
             new_generator(&path, id.as_deref(), force)?;
         }

@@ -44,14 +44,15 @@ Anthropic structured responses use the single `response` tool input rather
 than accompanying prose. Missing inputs and competing calls are rejected.
 
 The provider registry owns per-model capabilities and pricing, Anthropic API
-versions, prompt-cache settings and subscription-auth policy. Deployments can
-override shipped authentication settings while issuer-anchored HTTPS discovery
-and request validation remain enforced. Requests fail closed when a selected
-provider cannot honor declared transport or request controls. Sign in with
-ChatGPT host IDs use the documented `urn:uuid:` UUIDv4 form; older raw host-ID
-entries are refused. Remove the `host` item from the `qcg.chatgpt.oauth` OS-keyring
-service and sign in again. Chat Completions now accepts null usage breakdowns
-from servers such as vLLM without treating unreported cache usage as zero.
+versions and prompt-cache settings. Requests fail closed when a selected
+provider cannot honor declared transport or request controls. ChatGPT
+subscription sign-in and inference are not supported because the documented
+route cannot accept qcg's required per-request output limit. If an earlier
+preview stored credentials, remove its `qcg.chatgpt.oauth` entries from your OS
+keyring and remove `[subscription_auth]` from custom provider registries; local
+deletion does not revoke provider-side grants. Chat Completions now accepts
+null usage breakdowns from servers such as vLLM without treating unreported
+cache usage as zero.
 Linux OS-keyring credentials continue using the Secret Service through the
 patched zbus D-Bus client.
 
