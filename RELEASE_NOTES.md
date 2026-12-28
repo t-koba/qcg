@@ -20,11 +20,11 @@ when they fit the byte budget and marks incomplete reports. Locations
 distinguish array indices from numeric keys and quote names such as `a.b`.
 LLM tool arguments, response schemas and specialist output schemas now
 reject out-of-range JSON integers instead of rounding them. Persisted model
-state, journal replay and tail-sequence recovery apply the same exact JSON-number
-boundary. Complete unsupported records are refused without altering durable
-bytes; genuinely torn tails still repair, and unusable state caches rebuild from
-the journal. MCP tool results with out-of-range numbers are likewise refused
-instead of being rounded.
+state, journal replay, tail-sequence recovery, service event streams and run-view
+reads apply the same exact JSON-number boundary. Complete unsupported records
+are refused without altering durable bytes; genuinely torn tails still repair,
+and unusable state caches rebuild from the journal. MCP tool results with
+out-of-range numbers are likewise refused instead of being rounded.
 MCP discovery journals a canonical digest of each server's listed
 tools, so a server whose definitions change between runs leaves a
 visible drift record. A matching `{"text":"42"}` response now keeps its

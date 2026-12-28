@@ -972,7 +972,7 @@ impl ReadStore {
                     "run journal exceeds event count limit".into(),
                 ));
             }
-            let value: Value = match serde_json::from_slice(body) {
+            let value: Value = match model::parse_json_guarded(body) {
                 Ok(value) => value,
                 Err(error) if !has_newline && error.is_eof() && reader.fill_buf()?.is_empty() => {
                     break;
@@ -1950,6 +1950,48 @@ enabled = false"#,
         assert!(!staging.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn read_store_rejects_unsupported_numbers_in_persisted_inputs() {
+        let (directory, writer) = journal();
+        drop(writer);
+        let path = run_meta_dir(&directory).join("journal.jsonl");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let damaged = original.replace(
+            "\"inputs\":{}",
+            "\"inputs\":{\"oversized\":18446744073709551616}",
+        );
+        assert_ne!(damaged, original);
+        std::fs::write(&path, &damaged).unwrap();
+
+        let store = ReadStore::new(1, policy::DEFAULT_READ_CACHE_BYTES);
+        assert!(store.read(&directory).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn canceled_tail_with_unsupported_json_is_preserved() {
+        let (directory, writer) = journal();
+        drop(writer);
+        let path = run_meta_dir(&directory).join("journal.jsonl");
+        let mut original = std::fs::read(&path).unwrap();
+        original
+            .extend_from_slice(b"{\"t\":\"run_canceled\",\"unsupported\":18446744073709551616}\n");
+        std::fs::write(&path, &original).unwrap();
+        let _lock = engine::acquire_journal_read_lock(&path).unwrap();
+
+        assert!(
+            !crate::summaries::truncate_canceled_tail_locked(
+                &path,
+                engine::JournalLimits::default()
+            )
+            .unwrap()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        drop(_lock);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn stored_journal_bounds_refuse_a_fold_or_tail_beyond_them() {
         use std::io::Write;

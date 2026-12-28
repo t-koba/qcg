@@ -169,7 +169,7 @@ impl EventCursor {
                 return Ok(None);
             }
             let mut value: Value =
-                serde_json::from_slice(&line).map_err(|e| at("parse_event", path, e.into()))?;
+                model::parse_json_guarded(&line).map_err(|e| at("parse_event", path, e.into()))?;
             if through_locked.is_some() {
                 validate_metrics_event(&mut value)
             } else {
@@ -1007,6 +1007,27 @@ mod tests {
     }
     fn record(seq: usize) -> Value {
         serde_json::json!({"t":"run_started","seq":seq,"ts":"2026-10-02T00:00:00Z","run_id":"test","trace_id":api::trace_id_for_run("test"),"span_id":api::span_id_for_seq(seq as u64),"generator":"test","generator_path":"test","contract_sha256":"abc","inputs":{},"resource_hashes":[],"step_budget_baseline":api::StepBudgetBaseline::INITIAL, "schema_version":api::JOURNAL_SCHEMA_VERSION, "elapsed_budget_mode":"wall_clock"})
+    }
+    #[test]
+    fn event_reader_rejects_unsupported_numbers_in_persisted_inputs() {
+        let directory = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+            .unwrap()
+            .join(format!("qcg-guarded-event-read-{}", uuid::Uuid::now_v7()));
+        let meta = run_meta_dir(&directory);
+        std::fs::create_dir_all(&meta).unwrap();
+        let journal = meta.join("journal.jsonl");
+        File::create(engine::journal_lock_path(&journal)).unwrap();
+        let line = serde_json::to_string(&record(1)).unwrap().replace(
+            "\"inputs\":{}",
+            "\"inputs\":{\"oversized\":18446744073709551616}",
+        );
+        assert!(line.contains("18446744073709551616"));
+        let original = format!("{line}\n");
+        std::fs::write(&journal, &original).unwrap();
+
+        assert!(EventCursor::default().read(&directory).is_err());
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), original);
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn metrics_validation_ignores_only_route_timing() {

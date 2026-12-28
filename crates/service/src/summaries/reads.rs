@@ -86,7 +86,7 @@ pub(crate) fn truncate_canceled_tail_locked(
             }
             // Unparseable lines count as not-canceled: the probe must never
             // cut past unknown bytes, and the fold fails closed on them.
-            let canceled = serde_json::from_slice::<Value>(line)
+            let canceled = model::parse_json_guarded::<Value>(line)
                 .map(|event| event.get("t").and_then(Value::as_str) == Some("run_canceled"))
                 .unwrap_or(false);
             if !canceled {
@@ -155,7 +155,7 @@ fn truncate_to_last_non_canceled(
             if line.is_empty() {
                 continue;
             }
-            let canceled = serde_json::from_slice::<Value>(line)
+            let canceled = model::parse_json_guarded::<Value>(line)
                 .map(|event| event.get("t").and_then(Value::as_str) == Some("run_canceled"))
                 .unwrap_or(false);
             if !canceled {
