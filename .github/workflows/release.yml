@@ -1,12 +1,10 @@
 name: Release Bundles
 
-# One run per workflow and ref: a request made while a run is in progress
-# waits instead of starting a second full run, and a newer request replaces
-# the waiting one. A run that can still pass is never cancelled
-# (cancel-in-progress: false). The ref keeps release tags, other branches and
-# pull requests in separate groups from development-branch runs.
+# One run per release ref, in a namespace distinct from the reusable CI
+# workflow. A run that can still pass is never cancelled; a newer request
+# replaces only the waiting one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: qcg-release-${{ github.ref }}
   cancel-in-progress: false
 
 on:

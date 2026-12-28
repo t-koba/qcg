@@ -31,6 +31,16 @@ function jobBlock(source, id) {
   return lines.slice(start, end).join("\n");
 }
 
+test("release and reusable CI use distinct concurrency groups per ref", () => {
+  const ciConcurrency = load(ci).concurrency;
+  const releaseConcurrency = load(release).concurrency;
+  assert.equal(ciConcurrency.group, "qcg-ci-${{ github.ref }}");
+  assert.equal(releaseConcurrency.group, "qcg-release-${{ github.ref }}");
+  assert.notEqual(ciConcurrency.group, releaseConcurrency.group);
+  assert.equal(ciConcurrency["cancel-in-progress"], false);
+  assert.equal(releaseConcurrency["cancel-in-progress"], false);
+});
+
 test("tag releases wait for local CI on the same commit before bundle publication", () => {
   const triggers = ci.split(/^jobs:\s*$/m, 1)[0];
   const releaseTriggers = release.split(/^jobs:\s*$/m, 1)[0];
