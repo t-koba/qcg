@@ -1029,7 +1029,7 @@ fn subscription_auth_is_loaded_strictly_from_the_registry() {
 }
 
 #[test]
-fn host_id_uses_documented_uuid4_uri_and_migrates_legacy_values() {
+fn host_id_accepts_only_documented_uuid4_uri_and_reports_recovery() {
     let (created, update) = host_id_value(None).unwrap();
     assert!(update);
     let raw = created.strip_prefix("urn:uuid:").unwrap();
@@ -1040,19 +1040,18 @@ fn host_id_uses_documented_uuid4_uri_and_migrates_legacy_values() {
     assert!(!update);
 
     let legacy_v4 = uuid::Uuid::new_v4().to_string();
-    let (migrated_v4, update) = host_id_value(Some(&legacy_v4)).unwrap();
-    assert_eq!(migrated_v4, format!("urn:uuid:{legacy_v4}"));
-    assert!(update);
-
     let legacy_v7 = uuid::Uuid::now_v7().to_string();
-    let (migrated_v7, update) = host_id_value(Some(&legacy_v7)).unwrap();
-    assert!(update);
-    assert_ne!(migrated_v7, format!("urn:uuid:{legacy_v7}"));
-    assert_eq!(
-        uuid::Uuid::parse_str(migrated_v7.strip_prefix("urn:uuid:").unwrap())
-            .unwrap()
-            .get_version_num(),
-        4
-    );
-    assert!(host_id_value(Some("not-a-uuid")).is_err());
+    let versioned_v7 = format!("urn:uuid:{legacy_v7}");
+    for invalid in [
+        legacy_v4.as_str(),
+        legacy_v7.as_str(),
+        versioned_v7.as_str(),
+        "not-a-uuid",
+    ] {
+        let error = host_id_value(Some(invalid)).unwrap_err().to_string();
+        assert!(error.contains("qcg.chatgpt.oauth"));
+        assert!(error.contains("entry `host`"));
+        assert!(error.contains("remove that entry"));
+        assert!(!error.contains(invalid));
+    }
 }

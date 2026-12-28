@@ -509,8 +509,12 @@ OIDC signature validation and RFC 9207 `iss` checking on both callback paths
 non-HTTPS URLs and unbounded values refuse registry parsing.
 
 Opaque credential records and the stable host ID live only in the OS keyring
-(service `qcg.chatgpt.oauth`). A locked or unavailable keyring fails closed; there
-is no plaintext or in-memory fallback. Non-secret advisory lock files live under
+(service `qcg.chatgpt.oauth`). Host IDs use the canonical `urn:uuid:` UUIDv4
+form; an older or invalid `host` entry is refused with recovery instructions.
+Remove the `host` item from that service in the OS keyring and sign in again.
+`--forget` clears the account/client mapping, not this shared host ID. A locked
+or unavailable keyring fails closed; there is no plaintext or in-memory fallback.
+Non-secret advisory lock files live under
 `$XDG_STATE_HOME/qcg/auth`, defaulting to `$HOME/.local/state/qcg/auth` on Unix,
 and `%LOCALAPPDATA%/qcg/auth` on Windows. All processes using these keyring entries
 must use the same state directory on a filesystem with reliable advisory locks;

@@ -47,9 +47,11 @@ The provider registry owns per-model capabilities and pricing, Anthropic API
 versions, prompt-cache settings and subscription-auth policy. Deployments can
 override shipped authentication settings while issuer-anchored HTTPS discovery
 and request validation remain enforced. Requests fail closed when a selected
-provider cannot honor declared transport or request controls. Chat Completions
-now accepts null usage breakdowns from servers such as vLLM without treating
-unreported cache usage as zero.
+provider cannot honor declared transport or request controls. Sign in with
+ChatGPT host IDs use the documented `urn:uuid:` UUIDv4 form; older raw host-ID
+entries are refused. Remove the `host` item from the `qcg.chatgpt.oauth` OS-keyring
+service and sign in again. Chat Completions now accepts null usage breakdowns
+from servers such as vLLM without treating unreported cache usage as zero.
 Linux OS-keyring credentials continue using the Secret Service through the
 patched zbus D-Bus client.
 

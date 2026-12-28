@@ -166,38 +166,31 @@ async fn lock(dir: &Path, key: &str) -> Result<File> {
     .map_err(|_| anyhow::anyhow!("credential busy; retry later"))??;
     Ok(file)
 }
-fn host_id_value(stored: Option<&str>) -> Result<(String, bool)> {
-    let new_id = || format!("urn:uuid:{}", uuid::Uuid::new_v4());
-    let Some(stored) = stored else {
-        return Ok((new_id(), true));
-    };
-    if let Some(raw) = stored.strip_prefix("urn:uuid:") {
-        let parsed = uuid::Uuid::parse_str(raw).map_err(|_| failure())?;
-        if parsed.to_string() != raw || parsed.get_version_num() != 4 {
-            return Err(failure());
-        }
-        return Ok((stored.to_owned(), false));
-    }
+fn invalid_host_id() -> anyhow::Error {
+    anyhow::anyhow!(
+        "stored host identifier in OS keyring service `{SERVICE}`, entry `host` is not a canonical `urn:uuid:` UUIDv4; remove that entry and sign in again"
+    )
+}
 
-    // Migrate the raw UUID formats written by earlier qcg versions. UUIDv4
-    // keeps its identity; the prior UUIDv7 format must be replaced because the
-    // provider documents UUIDv4, not UUIDv7, for the urn:uuid host-ID form.
-    let parsed = uuid::Uuid::parse_str(stored).map_err(|_| failure())?;
-    if parsed.to_string() != stored {
-        return Err(failure());
+fn host_id_value(stored: Option<&str>) -> Result<(String, bool)> {
+    let Some(stored) = stored else {
+        return Ok((format!("urn:uuid:{}", uuid::Uuid::new_v4()), true));
+    };
+    let Some(raw) = stored.strip_prefix("urn:uuid:") else {
+        return Err(invalid_host_id());
+    };
+    let parsed = uuid::Uuid::parse_str(raw).map_err(|_| invalid_host_id())?;
+    if parsed.to_string() != raw || parsed.get_version_num() != 4 {
+        return Err(invalid_host_id());
     }
-    match parsed.get_version_num() {
-        4 => Ok((format!("urn:uuid:{parsed}"), true)),
-        7 => Ok((new_id(), true)),
-        _ => Err(failure()),
-    }
+    Ok((stored.to_owned(), false))
 }
 
 async fn host_id(dir: &Path) -> Result<String> {
     let _lock = lock(dir, "host").await?;
     let entry = credential_store::Entry::new(SERVICE, "host").map_err(|_| failure())?;
     let stored = match entry.get_secret() {
-        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| failure())?),
+        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| invalid_host_id())?),
         Err(credential_store::Error::NoEntry) => None,
         Err(_) => return Err(failure()),
     };
