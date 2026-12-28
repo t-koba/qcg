@@ -23,6 +23,11 @@ if [[ $all -eq 1 && ${#packages[@]} -gt 0 ]]; then
   echo "--all cannot be combined with package names" >&2
   usage
 fi
+if [[ $all -eq 1 && "${QCG_CAPABILITY_MATRIX_ALLOW_FULL:-}" != "1" ]]; then
+  echo "--all lists every workspace test binary; pass package names for a scoped local check" >&2
+  echo "set QCG_CAPABILITY_MATRIX_ALLOW_FULL=1 for an intentional full-workspace check" >&2
+  exit 2
+fi
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/qcg-test-registry.XXXXXX")"

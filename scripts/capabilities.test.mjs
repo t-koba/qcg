@@ -532,6 +532,22 @@ test("matrix wrapper passes each scoped package to Cargo separately", (t) => {
   assert.match(result.stdout, /mapping passed \(2 references\)/);
   const calls = readFileSync(cargoLog, "utf8");
   assert.match(calls, /<test>\n<--color>\n<never>\n<-p>\n<engine>\n<-p>\n<service>\n<--locked>/);
+
+  const full = spawnSync("bash", [wrapper, "--all"], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      CARGO_ARGS_LOG: cargoLog,
+      CARGO_METADATA_FILE: metadata,
+      CARGO_LISTING_FILE: listing,
+      QCG_CAPABILITY_MATRIX_ALLOW_FULL: "1",
+    },
+  });
+  assert.ifError(full.error);
+  assert.equal(full.status, 0, full.stderr);
+  assert.match(full.stdout, /mapping passed \(2 references\)/);
+  assert.match(readFileSync(cargoLog, "utf8"), /<--workspace>\n<--message-format=json>/);
 });
 
 test("matrix wrapper requires --all or package names", () => {
@@ -541,6 +557,17 @@ test("matrix wrapper requires --all or package names", () => {
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /pass package names for a scoped check or --all/);
   }
+});
+
+test("matrix wrapper refuses an accidental full-workspace listing", () => {
+  const wrapper = fileURLToPath(new URL("check-capability-matrix.sh", import.meta.url));
+  const result = spawnSync("bash", [wrapper, "--all"], {
+    encoding: "utf8",
+    env: { ...process.env, QCG_CAPABILITY_MATRIX_ALLOW_FULL: "" },
+  });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /pass package names for a scoped local check/);
+  assert.match(result.stderr, /QCG_CAPABILITY_MATRIX_ALLOW_FULL=1/);
 });
 
 test("matrix wrapper distinguishes packages across Cargo build configurations", (t) => {
@@ -577,7 +604,12 @@ ${features}
       writeFileSync(join(root, "docs/capability-matrix.md"), `| A | guarantee | ${refs} \`suite::workspace_feature\` |\n`);
       const result = spawnSync("bash", [join(root, "scripts", wrapper), "--all"], {
         encoding: "utf8",
-        env: { ...process.env, CARGO_TARGET_DIR: join(root, target), RUSTFLAGS: flags },
+        env: {
+          ...process.env,
+          CARGO_TARGET_DIR: join(root, target),
+          RUSTFLAGS: flags,
+          QCG_CAPABILITY_MATRIX_ALLOW_FULL: "1",
+        },
       });
       assert.ifError(result.error);
       return result;

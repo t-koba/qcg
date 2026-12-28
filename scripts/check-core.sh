@@ -165,7 +165,7 @@ cargo fmt --all -- --check
 if [ "${QCG_CHECK_GENERATED_DOCS:-true}" != false ]; then
   bash scripts/check-generated-docs.sh
 fi
-bash scripts/check-capability-matrix.sh --all
+QCG_CAPABILITY_MATRIX_ALLOW_FULL=1 bash scripts/check-capability-matrix.sh --all
 python3 scripts/comparison/test_run_cleanup.py
 python3 scripts/test-ci-job-minutes.py
 bash scripts/check-third-party-notices.sh
