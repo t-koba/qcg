@@ -79,7 +79,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
-uuid = { version = "1", features = ["v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 wasm-bindgen = "0.2"
 zip = { version = "9", default-features = false, features = ["jiff-02", "deflate-flate2-zlib-rs"] }
 

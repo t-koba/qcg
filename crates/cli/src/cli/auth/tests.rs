@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 const DEFAULT_ISSUER: &str = "https://auth.openai.com";
 const DEFAULT_RESOURCE: &str = "https://api.openai.com/v1";
 const REGISTRATION: &str = "dynamic_agent_client";
+const HOST_ID: &str = "urn:uuid:00000000-0000-4000-8000-000000000001";
 
 fn shipped_config() -> SubscriptionAuthConfig {
     static CONFIG: OnceLock<SubscriptionAuthConfig> = OnceLock::new();
@@ -261,12 +262,12 @@ async fn registration_callback_pkce_exchange_and_reauthorization() {
     let addr = listener.local_addr().unwrap();
     let redirect = format!("http://{addr}{CALLBACK_PATH}");
     let auth = provider
-        .authorize(REGISTRATION, "stable-host", &redirect)
+        .authorize(REGISTRATION, HOST_ID, &redirect)
         .unwrap();
     let query: std::collections::BTreeMap<_, _> = auth.url.query_pairs().into_owned().collect();
     assert_eq!(query["client_id"], REGISTRATION);
     assert_eq!(query["resource"], DEFAULT_RESOURCE);
-    assert_eq!(query["ext_agent_host_id"], "stable-host");
+    assert_eq!(query["ext_agent_host_id"], HOST_ID);
     assert_eq!(query["agent_name_hint"], "qcg");
     assert_eq!(query["response_type"], "code");
     assert_eq!(query["code_challenge_method"], "S256");
@@ -326,13 +327,13 @@ async fn registration_callback_pkce_exchange_and_reauthorization() {
     assert_eq!(form["redirect_uri"], redirect);
     assert!(form.contains_key("code_verifier"));
     let reauth = provider
-        .authorize(&saved.client_id, "stable-host", &redirect)
+        .authorize(&saved.client_id, HOST_ID, &redirect)
         .unwrap();
     let reauth_query: std::collections::BTreeMap<_, _> =
         reauth.url.query_pairs().into_owned().collect();
     assert_eq!(reauth_query["client_id"], "issued-client");
     assert!(!reauth_query.contains_key("agent_name_hint"));
-    assert_eq!(reauth_query["ext_agent_host_id"], "stable-host");
+    assert_eq!(reauth_query["ext_agent_host_id"], HOST_ID);
     for (selected, issued, expected) in [
         (Some("issued-client"), None, Some("issued-client")),
         (
@@ -884,7 +885,7 @@ async fn configured_subscription_auth_values_are_used_on_the_wire() {
     let provider = Provider::discover(&mock.issuer, &config).await.unwrap();
     let redirect = "http://localhost:1455/auth/callback";
     let auth = provider
-        .authorize(config.registration_client_id(), "stable-host", redirect)
+        .authorize(config.registration_client_id(), HOST_ID, redirect)
         .unwrap();
     let query: std::collections::BTreeMap<_, _> = auth.url.query_pairs().into_owned().collect();
     assert_eq!(query["client_id"], "custom-registration");
@@ -1025,4 +1026,33 @@ fn subscription_auth_is_loaded_strictly_from_the_registry() {
     assert!(issuer.is_none());
     assert!(local_config.is_none());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn host_id_uses_documented_uuid4_uri_and_migrates_legacy_values() {
+    let (created, update) = host_id_value(None).unwrap();
+    assert!(update);
+    let raw = created.strip_prefix("urn:uuid:").unwrap();
+    assert_eq!(uuid::Uuid::parse_str(raw).unwrap().get_version_num(), 4);
+
+    let (same, update) = host_id_value(Some(&created)).unwrap();
+    assert_eq!(same, created);
+    assert!(!update);
+
+    let legacy_v4 = uuid::Uuid::new_v4().to_string();
+    let (migrated_v4, update) = host_id_value(Some(&legacy_v4)).unwrap();
+    assert_eq!(migrated_v4, format!("urn:uuid:{legacy_v4}"));
+    assert!(update);
+
+    let legacy_v7 = uuid::Uuid::now_v7().to_string();
+    let (migrated_v7, update) = host_id_value(Some(&legacy_v7)).unwrap();
+    assert!(update);
+    assert_ne!(migrated_v7, format!("urn:uuid:{legacy_v7}"));
+    assert_eq!(
+        uuid::Uuid::parse_str(migrated_v7.strip_prefix("urn:uuid:").unwrap())
+            .unwrap()
+            .get_version_num(),
+        4
+    );
+    assert!(host_id_value(Some("not-a-uuid")).is_err());
 }

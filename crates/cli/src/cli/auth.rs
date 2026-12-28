@@ -166,25 +166,46 @@ async fn lock(dir: &Path, key: &str) -> Result<File> {
     .map_err(|_| anyhow::anyhow!("credential busy; retry later"))??;
     Ok(file)
 }
+fn host_id_value(stored: Option<&str>) -> Result<(String, bool)> {
+    let new_id = || format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let Some(stored) = stored else {
+        return Ok((new_id(), true));
+    };
+    if let Some(raw) = stored.strip_prefix("urn:uuid:") {
+        let parsed = uuid::Uuid::parse_str(raw).map_err(|_| failure())?;
+        if parsed.to_string() != raw || parsed.get_version_num() != 4 {
+            return Err(failure());
+        }
+        return Ok((stored.to_owned(), false));
+    }
+
+    // Migrate the raw UUID formats written by earlier qcg versions. UUIDv4
+    // keeps its identity; the prior UUIDv7 format must be replaced because the
+    // provider documents UUIDv4, not UUIDv7, for the urn:uuid host-ID form.
+    let parsed = uuid::Uuid::parse_str(stored).map_err(|_| failure())?;
+    if parsed.to_string() != stored {
+        return Err(failure());
+    }
+    match parsed.get_version_num() {
+        4 => Ok((format!("urn:uuid:{parsed}"), true)),
+        7 => Ok((new_id(), true)),
+        _ => Err(failure()),
+    }
+}
+
 async fn host_id(dir: &Path) -> Result<String> {
     let _lock = lock(dir, "host").await?;
     let entry = credential_store::Entry::new(SERVICE, "host").map_err(|_| failure())?;
-    match entry.get_secret() {
-        Ok(bytes) => {
-            let id = String::from_utf8(bytes).map_err(|_| failure())?;
-            let parsed = uuid::Uuid::parse_str(&id).map_err(|_| failure())?;
-            if parsed.to_string() != id {
-                return Err(failure());
-            }
-            Ok(id)
-        }
-        Err(credential_store::Error::NoEntry) => {
-            let id = uuid::Uuid::now_v7().to_string();
-            entry.set_secret(id.as_bytes()).map_err(|_| failure())?;
-            Ok(id)
-        }
-        Err(_) => Err(failure()),
+    let stored = match entry.get_secret() {
+        Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| failure())?),
+        Err(credential_store::Error::NoEntry) => None,
+        Err(_) => return Err(failure()),
+    };
+    let (id, update) = host_id_value(stored.as_deref())?;
+    if update {
+        entry.set_secret(id.as_bytes()).map_err(|_| failure())?;
     }
+    Ok(id)
 }
 fn account_key(label: &str) -> Result<String> {
     if label.is_empty() || label.len() > 128 {
