@@ -21,9 +21,9 @@ distinguish array indices from numeric keys and quote names such as `a.b`.
 LLM tool arguments, response schemas, specialist output schemas, WASM
 expression contexts and `qcg eval` artifact schema checks reject out-of-range
 JSON integers instead of rounding them.
-Persisted model state, journal replay, tail-sequence recovery, service event
-streams, run-view reads and cancellation controls apply the same exact
-JSON-number boundary.
+Persisted model state, journal reads and writes, tail-sequence recovery,
+service event streams, run-view reads and cancellation controls apply the same
+exact JSON-number boundary.
 Complete unsupported journal records are refused without altering durable bytes;
 genuinely torn tails still repair. Invalid cancellation controls are discarded
 rather than honored, and unusable state caches rebuild from the journal. MCP

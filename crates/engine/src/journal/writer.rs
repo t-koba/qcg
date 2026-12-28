@@ -442,7 +442,7 @@ fn ensure_object(value: &mut Value) {
 
 /// Decodes one serialized event payload into an object record.
 fn event_value(payload: &[u8]) -> Result<Value, JournalError> {
-    let mut value = serde_json::from_slice::<Value>(payload)?;
+    let mut value = model::parse_json_guarded::<Value>(payload)?;
     ensure_object(&mut value);
     Ok(value)
 }
@@ -1401,6 +1401,28 @@ mod tests {
                 }),
             )
             .expect("run_started should append");
+    }
+
+    #[test]
+    fn journal_writer_rejects_unrepresentable_integer_payloads() {
+        let (_dir, path) = marker_fail_dir("unrepresentable-event-number");
+        let journal = JournalWriter::create(&path, "number-run", false, None).unwrap();
+        start_run(&journal);
+        let payload = serde_json::value::RawValue::from_string(
+            r#"{"node":"test","status":"success","output":18446744073709551617,"files":[]}"#
+                .to_string(),
+        )
+        .expect("raw JSON should be valid");
+        let before = std::fs::metadata(&path).unwrap().len();
+
+        journal
+            .durable_event("step_finished", payload)
+            .expect_err("writer must refuse to round unsupported event integers");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            before,
+            "an unsupported event must not be appended"
+        );
     }
 
     #[test]
