@@ -302,6 +302,7 @@ max_run_labels = 32
 max_run_label_bytes = 256
 max_command_result_files = 1024 # files in one structured command result
 max_interactive_input_bytes = 65536 # bytes in one ask_user response line
+max_expression_expansion_bytes = 16777216 # cumulative bytes per expression evaluation
 web_search_results = 20
 foreach_iterations = 10000 # per foreach node
 foreach_parallelism = 256 # per foreach node
@@ -340,7 +341,11 @@ deployment ceiling is the effective default. `anchored_read_lines_limit` is a
 deployment-only ceiling for the per-call `limit` on the `read_anchored` step and
 agent `fs.read` tool; an omitted limit defaults to 200 lines or the lower ceiling.
 `max_interactive_input_bytes` bounds one free-form `ask_user` response line; its
-64 KiB default preserves the current input behavior. The existing
+64 KiB default preserves the current input behavior. `max_expression_expansion_bytes`
+sets the cumulative logical materialization budget per expression evaluation; its
+16 MiB default bounds generated UTF-8 strings, collection slots and cloned values.
+Exceeding it fails evaluation without truncating a result; it is not an RSS limit.
+The existing
 `[runtime].file_input_limit_bytes` remains an independent byte bound.
 The skill library ceiling differs: it
 bounds the entries actually scanned, not the declared `max_entries`, so a

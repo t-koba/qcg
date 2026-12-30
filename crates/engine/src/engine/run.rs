@@ -615,6 +615,13 @@ impl Engine {
             } else {
                 ValueBag::with_inputs(materialized_inputs)
             };
+            vars.set_expression_expansion_limit_bytes(
+                context
+                    .contract
+                    .operational_limits
+                    .max_expression_expansion_bytes,
+            )
+            .map_err(EngineError::Failed)?;
             vars.read_recorder().set_byte_limit(
                 context
                     .contract

@@ -83,7 +83,9 @@ impl Manifest {
         // Only files in active stages count; inactive stages never materialize.
         let mut file_inputs = 0_usize;
         for stage in &self.inputs.stages {
-            let bag = crate::ValueBag::with_inputs(values.clone());
+            let mut bag = crate::ValueBag::with_inputs(values.clone());
+            bag.set_expression_expansion_limit_bytes(limits.max_expression_expansion_bytes)
+                .map_err(ContractError::Invalid)?;
             if !bag.eval_bool(stage.when.as_ref()).map_err(|error| {
                 ContractError::Invalid(format!(
                     "invalid stage `{}` when expression: {error}",

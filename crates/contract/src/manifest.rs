@@ -428,6 +428,31 @@ version = "0.1.0"
         assert_eq!(resolved.get("name"), Some(&Value::String("alpha".into())));
     }
     #[test]
+    fn input_stage_conditions_use_the_deployment_expression_budget() {
+        let mut manifest = manifest_with_field(InputField {
+            id: "unused".into(),
+            ..input_field_defaults()
+        });
+        manifest.inputs.stages[0].when = Some(crate::Expr(
+            "len(replace(inputs.text, 'x', inputs.label)) > 0".into(),
+        ));
+        let limits = policy::OperationalLimits {
+            max_expression_expansion_bytes: 4096,
+            ..policy::OperationalLimits::default()
+        };
+        let error = manifest
+            .resolve_inputs_with_operational_limits(
+                BTreeMap::from([
+                    ("text".into(), Value::String("x".repeat(1024))),
+                    ("label".into(), Value::String("y".repeat(1024))),
+                ]),
+                &limits,
+            )
+            .expect_err("input conditions must respect the deployment budget");
+        assert!(error.to_string().contains("max_expression_expansion_bytes"));
+    }
+
+    #[test]
     fn input_schema_validates_defaults_and_resolved_values() {
         let manifest = manifest_with_field(InputField {
             id: "count".into(),

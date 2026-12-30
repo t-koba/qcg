@@ -811,6 +811,13 @@ array indices (`inputs.sites.0`). Missing paths read as `null`. Operators are
 expression such as `sort(inputs.tags)`. Unknown functions and type mismatches
 are explicit errors.
 
+Each expression evaluation has a cumulative logical materialization budget set
+by `[operational_limits].max_expression_expansion_bytes` in `providers.toml`
+(16 MiB by default). It covers generated UTF-8 strings, collection slots and
+cloned values, including intermediate function results. Exceeding the budget is
+an evaluation error, not truncation; the budget is a logical bound, not an RSS
+guarantee.
+
 Equality is one relation everywhere: numbers compare by numeric value
 across integer and float representations (`1 == 1.0`), and arrays and
 objects compare recursively element by element, so `==`/`!=`, `contains`,

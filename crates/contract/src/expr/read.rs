@@ -1,3 +1,4 @@
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -39,6 +40,10 @@ pub enum ReadIdentity {
 
 impl ReadIdentity {
     pub fn of(value: Option<&serde_json::Value>) -> Self {
+        value.map_or(Self::Missing, Self::of_serializable)
+    }
+
+    pub(crate) fn of_serializable(value: &impl Serialize) -> Self {
         struct HashWriter(Sha256);
         impl Write for HashWriter {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -49,9 +54,6 @@ impl ReadIdentity {
                 Ok(())
             }
         }
-        let Some(value) = value else {
-            return Self::Missing;
-        };
         let mut writer = HashWriter(Sha256::new());
         // serde_json maps in this workspace are sorted (no preserve_order).
         if serde_json::to_writer(&mut writer, value).is_err() {

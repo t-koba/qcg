@@ -40,6 +40,11 @@ pub const DEFAULT_MAX_JOURNAL_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_JOURNAL_EVENT_COUNT: usize = 1_000_000;
 pub const DEFAULT_MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default cumulative logical materialization budget for one expression
+/// evaluation. Deployments may tune the operational limit; expression
+/// expansion must never be implicitly unlimited.
+pub const DEFAULT_MAX_EXPRESSION_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
+
 /// Retained service read-view charge, separately from in-flight parser buffers.
 pub const DEFAULT_READ_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -246,6 +251,9 @@ pub struct OperationalLimits {
     /// Maximum bytes accepted for one free-form `ask_user` response line.
     #[serde(default = "default_interactive_input_bytes")]
     pub max_interactive_input_bytes: usize,
+    /// Cumulative logical bytes materialized by one expression evaluation.
+    #[serde(default = "default_max_expression_expansion_bytes")]
+    pub max_expression_expansion_bytes: usize,
     /// Maximum iterations declared on one `foreach` node.
     #[serde(default = "default_foreach_iterations")]
     pub foreach_iterations: usize,
@@ -344,6 +352,9 @@ const fn default_max_command_result_files() -> usize {
 const fn default_interactive_input_bytes() -> usize {
     DEFAULT_MAX_INTERACTIVE_INPUT_BYTES
 }
+const fn default_max_expression_expansion_bytes() -> usize {
+    DEFAULT_MAX_EXPRESSION_EXPANSION_BYTES
+}
 const fn default_foreach_iterations() -> usize {
     DEFAULT_FOREACH_ITERATIONS
 }
@@ -395,6 +406,7 @@ impl Default for OperationalLimits {
             max_run_label_bytes: default_max_run_label_bytes(),
             max_command_result_files: default_max_command_result_files(),
             max_interactive_input_bytes: default_interactive_input_bytes(),
+            max_expression_expansion_bytes: default_max_expression_expansion_bytes(),
             foreach_iterations: default_foreach_iterations(),
             foreach_parallelism: default_foreach_parallelism(),
             web_search_results: default_web_search_results(),
@@ -494,6 +506,10 @@ impl OperationalLimits {
             (
                 "max_interactive_input_bytes",
                 self.max_interactive_input_bytes,
+            ),
+            (
+                "max_expression_expansion_bytes",
+                self.max_expression_expansion_bytes,
             ),
             ("foreach_iterations", self.foreach_iterations),
             ("foreach_parallelism", self.foreach_parallelism),
@@ -712,9 +728,14 @@ mod operational_limits_tests {
 
     #[test]
     fn empty_operational_limits_use_defaults() {
+        let defaults = OperationalLimits::default();
         assert_eq!(
             serde_json::from_str::<OperationalLimits>("{}").unwrap(),
-            OperationalLimits::default()
+            defaults
+        );
+        assert_eq!(
+            defaults.max_expression_expansion_bytes,
+            DEFAULT_MAX_EXPRESSION_EXPANSION_BYTES
         );
     }
 
@@ -889,6 +910,7 @@ mod operational_limits_tests {
             "max_run_label_bytes",
             "max_skill_library_entries",
             "max_interactive_input_bytes",
+            "max_expression_expansion_bytes",
             "foreach_iterations",
             "foreach_parallelism",
             "web_search_results",

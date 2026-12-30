@@ -2,7 +2,10 @@ use serde_json::Value;
 
 use super::bag::ValueBag;
 use super::error::{ExprError, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES};
-use super::eval::{as_number, evaluate_binary, evaluate_call, exact_integer, number_value, truthy};
+use super::eval::{
+    EvaluationBudget, as_number, evaluate_binary, evaluate_call, exact_integer, number_value,
+    truthy,
+};
 use super::lexer::Token;
 
 #[derive(Debug, Clone)]
@@ -26,17 +29,28 @@ pub(crate) enum ExpressionNode {
 }
 
 impl ExpressionNode {
-    pub(crate) fn evaluate(&self, bag: &ValueBag) -> Result<Value, String> {
+    pub(crate) fn evaluate(
+        &self,
+        bag: &ValueBag,
+        budget: &mut EvaluationBudget,
+    ) -> Result<Value, String> {
         match self {
-            Self::Literal(value) => Ok(value.clone()),
-            Self::Array(items) => items
-                .iter()
-                .map(|item| item.evaluate(bag))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::Array),
-            Self::Path(path) => Ok(bag.get_path(path).cloned().unwrap_or(Value::Null)),
+            Self::Literal(value) => budget.clone_value(value),
+            Self::Array(items) => {
+                budget.charge_array_slots(items.len())?;
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(item.evaluate(bag, budget)?);
+                }
+                Ok(Value::Array(values))
+            }
+            Self::Path(path) => bag
+                .get_path(path)
+                .map(|value| budget.clone_value(value))
+                .transpose()
+                .map(|value| value.unwrap_or(Value::Null)),
             Self::Unary { operator, value } => {
-                let value = value.evaluate(bag)?;
+                let value = value.evaluate(bag, budget)?;
                 match *operator {
                     "!" => Ok(Value::Bool(!truthy(&value))),
                     "-" => {
@@ -74,21 +88,22 @@ impl ExpressionNode {
                 left,
                 right,
             } => {
-                let left = left.evaluate(bag)?;
+                let left = left.evaluate(bag, budget)?;
                 match *operator {
                     "||" if truthy(&left) => return Ok(Value::Bool(true)),
                     "&&" if !truthy(&left) => return Ok(Value::Bool(false)),
                     _ => {}
                 }
-                let right = right.evaluate(bag)?;
+                let right = right.evaluate(bag, budget)?;
                 evaluate_binary(operator, &left, &right)
             }
             Self::Call { name, arguments } => {
-                let values = arguments
-                    .iter()
-                    .map(|argument| argument.evaluate(bag))
-                    .collect::<Result<Vec<_>, _>>()?;
-                evaluate_call(name, &values)
+                budget.charge_array_slots(arguments.len())?;
+                let mut values = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    values.push(argument.evaluate(bag, budget)?);
+                }
+                evaluate_call(name, &values, budget)
             }
         }
     }

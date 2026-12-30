@@ -1,9 +1,13 @@
 use super::bag::ValueBag;
 use super::error::{ExprError, MAX_EXPRESSION_BYTES, MAX_EXPRESSION_TOKENS};
-use super::eval::truthy;
+use super::eval::{EvaluationBudget, truthy};
 use super::parser::{ExpressionNode, Parser};
 
-pub(crate) fn eval_expression(src: &str, bag: &ValueBag) -> Result<bool, ExprError> {
+pub(crate) fn eval_expression(
+    src: &str,
+    bag: &ValueBag,
+    expansion_limit_bytes: usize,
+) -> Result<bool, ExprError> {
     ensure_expression_bytes(src)?;
     if src.trim().is_empty() {
         return Ok(false);
@@ -11,8 +15,11 @@ pub(crate) fn eval_expression(src: &str, bag: &ValueBag) -> Result<bool, ExprErr
     let mut parser = Parser::new(tokenize(src)?);
     let expression: ExpressionNode = parser.parse_expression(0)?;
     parser.expect_end()?;
+    let mut budget = EvaluationBudget::new(expansion_limit_bytes);
     Ok(truthy(
-        &expression.evaluate(bag).map_err(ExprError::Evaluation)?,
+        &expression
+            .evaluate(bag, &mut budget)
+            .map_err(ExprError::Evaluation)?,
     ))
 }
 

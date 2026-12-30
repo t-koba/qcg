@@ -61,21 +61,28 @@ impl Engine {
             &context.contract.operational_limits,
         )?;
         let items_ref = params.items.as_str();
-        let items_value = match vars.get_path(items_ref) {
-            Some(value) => value.clone(),
-            None => vars.eval_value(items_ref).map_err(|error| {
-                StepError::failed(
-                    &node.id,
-                    format!("foreach items `{items_ref}` was not found: {error}"),
-                )
-            })?,
-        };
-        let mut items = match &items_value {
-            Value::Array(items) => items.clone(),
-            Value::Object(items) => items
-                .iter()
-                .map(|(key, value)| json!({ "key": key, "value": value }))
-                .collect(),
+        let max_iterations = params.max_iterations;
+        let items_value = vars.eval_value(items_ref).map_err(|error| {
+            StepError::failed(
+                &node.id,
+                format!("foreach items `{items_ref}` was not found: {error}"),
+            )
+        })?;
+        let (requested_item_count, items) = match items_value {
+            Value::Array(mut items) => {
+                let requested = items.len();
+                items.truncate(max_iterations);
+                (requested, items)
+            }
+            Value::Object(items) => {
+                let requested = items.len();
+                let selected = items
+                    .into_iter()
+                    .take(max_iterations)
+                    .map(|(key, value)| json!({ "key": key, "value": value }))
+                    .collect();
+                (requested, selected)
+            }
             _ => {
                 return Err(StepError::failed(
                     &node.id,
@@ -84,10 +91,7 @@ impl Engine {
                 .into());
             }
         };
-        let requested_item_count = items.len();
-        let max_iterations = params.max_iterations;
-        if items.len() > max_iterations {
-            items.truncate(max_iterations);
+        if requested_item_count > max_iterations {
             journal.event(
                 "foreach_budget_exhausted",
                 json!({

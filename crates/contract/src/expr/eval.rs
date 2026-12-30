@@ -1,5 +1,111 @@
 use serde_json::Value;
 
+const EXPRESSION_ARRAY_SLOT_BYTES: usize = 32;
+const EXPRESSION_OBJECT_ENTRY_BYTES: usize = 64;
+const EXPRESSION_REFERENCE_BYTES: usize = 8;
+
+/// Per-expression logical allocation budget. Charges generated string bytes,
+/// collection slots, object entries and keys before allocating or cloning.
+/// This is a stable logical unit, not an RSS estimate.
+pub(crate) struct EvaluationBudget {
+    limit_bytes: usize,
+    used_bytes: usize,
+}
+
+impl EvaluationBudget {
+    pub(crate) fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit_bytes,
+            used_bytes: 0,
+        }
+    }
+
+    fn exceeded(&self) -> String {
+        format!(
+            "expression materialization exceeds max_expression_expansion_bytes ({})",
+            self.limit_bytes
+        )
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), String> {
+        let used = self
+            .used_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| self.exceeded())?;
+        if used > self.limit_bytes {
+            return Err(self.exceeded());
+        }
+        self.used_bytes = used;
+        Ok(())
+    }
+
+    fn charge_string(&mut self, bytes: usize) -> Result<(), String> {
+        self.charge(bytes)
+    }
+
+    pub(super) fn charge_array_slots(&mut self, count: usize) -> Result<(), String> {
+        let bytes = count
+            .checked_mul(EXPRESSION_ARRAY_SLOT_BYTES)
+            .ok_or_else(|| self.exceeded())?;
+        self.charge(bytes)
+    }
+
+    fn charge_references(&mut self, count: usize) -> Result<(), String> {
+        let bytes = count
+            .checked_mul(EXPRESSION_REFERENCE_BYTES)
+            .ok_or_else(|| self.exceeded())?;
+        self.charge(bytes)
+    }
+
+    fn charge_value(&mut self, value: &Value) -> Result<(), String> {
+        let bytes = value_heap_bytes(value).ok_or_else(|| self.exceeded())?;
+        self.charge(bytes)
+    }
+
+    pub(super) fn clone_value(&mut self, value: &Value) -> Result<Value, String> {
+        self.charge_value(value)?;
+        Ok(value.clone())
+    }
+}
+
+/// Logical dynamic storage used by one value, excluding its inline `Value`.
+/// Array slots and object entries use fixed charges so the budget has the
+/// same meaning on native and WASM targets.
+fn value_heap_bytes(value: &Value) -> Option<usize> {
+    match value {
+        Value::String(text) => Some(text.len()),
+        Value::Array(items) => {
+            let mut bytes = items.len().checked_mul(EXPRESSION_ARRAY_SLOT_BYTES)?;
+            for item in items {
+                bytes = bytes.checked_add(value_heap_bytes(item)?)?;
+            }
+            Some(bytes)
+        }
+        Value::Object(object) => {
+            let mut bytes = object.len().checked_mul(EXPRESSION_OBJECT_ENTRY_BYTES)?;
+            for (key, value) in object {
+                bytes = bytes
+                    .checked_add(key.len())?
+                    .checked_add(value_heap_bytes(value)?)?;
+            }
+            Some(bytes)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => Some(0),
+    }
+}
+
+fn charge_array_values<'a>(
+    budget: &mut EvaluationBudget,
+    values: impl IntoIterator<Item = &'a Value>,
+    count: usize,
+) -> Result<(), String> {
+    budget.charge_array_slots(count)?;
+    for value in values {
+        budget.charge_value(value)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn evaluate_binary(
     operator: &str,
     left: &Value,
@@ -138,7 +244,11 @@ fn compare_ordered<T: PartialOrd>(left: T, operator: &str, right: T) -> Result<b
     })
 }
 
-pub(crate) fn evaluate_call(name: &str, arguments: &[Value]) -> Result<Value, String> {
+pub(crate) fn evaluate_call(
+    name: &str,
+    arguments: &[Value],
+    budget: &mut EvaluationBudget,
+) -> Result<Value, String> {
     match (name, arguments) {
         ("len", [value]) => {
             let length = match value {
@@ -158,144 +268,171 @@ pub(crate) fn evaluate_call(name: &str, arguments: &[Value]) -> Result<Value, St
             _ => return Err("contains() received incompatible arguments".into()),
         })),
         ("empty", [value]) => Ok(Value::Bool(!truthy(value))),
-        ("default", [value, fallback]) => Ok(if matches!(value, Value::Null) {
-            fallback.clone()
+        ("default", [value, fallback]) => budget.clone_value(if matches!(value, Value::Null) {
+            fallback
         } else {
-            value.clone()
+            value
         }),
-        ("upper", [value]) => match value {
-            Value::String(value) => Ok(Value::String(value.to_uppercase())),
-            _ => Err("upper() requires a string".into()),
-        },
-        ("lower", [value]) => match value {
-            Value::String(value) => Ok(Value::String(value.to_lowercase())),
-            _ => Err("lower() requires a string".into()),
-        },
-        ("trim", [value]) => match value {
-            Value::String(value) => Ok(Value::String(value.trim().to_string())),
-            _ => Err("trim() requires a string".into()),
-        },
-        ("starts_with", [value, prefix]) => match (value, prefix) {
-            (Value::String(value), Value::String(prefix)) => {
-                Ok(Value::Bool(value.starts_with(prefix.as_str())))
-            }
-            _ => Err("starts_with() requires two strings".into()),
-        },
-        ("ends_with", [value, suffix]) => match (value, suffix) {
-            (Value::String(value), Value::String(suffix)) => {
-                Ok(Value::Bool(value.ends_with(suffix.as_str())))
-            }
-            _ => Err("ends_with() requires two strings".into()),
-        },
-        ("replace", [value, from, to]) => match (value, from, to) {
-            (Value::String(value), Value::String(from), Value::String(to)) => {
-                Ok(Value::String(value.replace(from.as_str(), to.as_str())))
-            }
-            _ => Err("replace() requires three strings".into()),
-        },
-        ("split", [value, separator]) => match (value, separator) {
-            (Value::String(value), Value::String(separator)) => Ok(Value::Array(
+        ("upper", [Value::String(value)]) => {
+            let bytes = case_output_bytes(value, true).ok_or_else(|| budget.exceeded())?;
+            budget.charge_string(bytes)?;
+            Ok(Value::String(value.to_uppercase()))
+        }
+        ("upper", [_]) => Err("upper() requires a string".into()),
+        ("lower", [Value::String(value)]) => {
+            let bytes = case_output_bytes(value, false).ok_or_else(|| budget.exceeded())?;
+            budget.charge_string(bytes)?;
+            Ok(Value::String(value.to_lowercase()))
+        }
+        ("lower", [_]) => Err("lower() requires a string".into()),
+        ("trim", [Value::String(value)]) => {
+            let trimmed = value.trim();
+            budget.charge_string(trimmed.len())?;
+            Ok(Value::String(trimmed.to_owned()))
+        }
+        ("trim", [_]) => Err("trim() requires a string".into()),
+        ("starts_with", [Value::String(value), Value::String(prefix)]) => {
+            Ok(Value::Bool(value.starts_with(prefix.as_str())))
+        }
+        ("starts_with", [_, _]) => Err("starts_with() requires two strings".into()),
+        ("ends_with", [Value::String(value), Value::String(suffix)]) => {
+            Ok(Value::Bool(value.ends_with(suffix.as_str())))
+        }
+        ("ends_with", [_, _]) => Err("ends_with() requires two strings".into()),
+        ("replace", [Value::String(value), Value::String(from), Value::String(to)]) => {
+            let output_bytes =
+                replacement_output_bytes(value, from, to).ok_or_else(|| budget.exceeded())?;
+            budget.charge_string(output_bytes)?;
+            Ok(Value::String(value.replace(from.as_str(), to.as_str())))
+        }
+        ("replace", [_, _, _]) => Err("replace() requires three strings".into()),
+        ("split", [Value::String(value), Value::String(separator)]) => {
+            let mut parts = value.split(separator.as_str());
+            let count = parts.clone().count();
+            let bytes = parts
+                .try_fold(0usize, |total, part| total.checked_add(part.len()))
+                .ok_or_else(|| budget.exceeded())?;
+            budget.charge_array_slots(count)?;
+            budget.charge_string(bytes)?;
+            Ok(Value::Array(
                 value
                     .split(separator.as_str())
-                    .map(|part| Value::String(part.to_string()))
+                    .map(|part| Value::String(part.to_owned()))
                     .collect(),
-            )),
-            _ => Err("split() requires two strings".into()),
-        },
-        ("join", [value]) => join_values(value, ""),
-        ("join", [value, separator]) => match separator {
-            Value::String(separator) => join_values(value, separator),
-            _ => Err("join() separator must be a string".into()),
-        },
-        ("first", [value]) => match value {
-            Value::Array(items) => Ok(items.first().cloned().unwrap_or(Value::Null)),
-            _ => Err("first() requires an array".into()),
-        },
-        ("last", [value]) => match value {
-            Value::Array(items) => Ok(items.last().cloned().unwrap_or(Value::Null)),
-            _ => Err("last() requires an array".into()),
-        },
-        ("keys", [value]) => match value {
-            Value::Object(map) => Ok(Value::Array(
+            ))
+        }
+        ("split", [_, _]) => Err("split() requires two strings".into()),
+        ("join", [value]) => join_values(value, "", budget),
+        ("join", [value, Value::String(separator)]) => join_values(value, separator, budget),
+        ("join", [_, _]) => Err("join() separator must be a string".into()),
+        ("first", [Value::Array(items)]) => items
+            .first()
+            .map_or(Ok(Value::Null), |item| budget.clone_value(item)),
+        ("first", [_]) => Err("first() requires an array".into()),
+        ("last", [Value::Array(items)]) => items
+            .last()
+            .map_or(Ok(Value::Null), |item| budget.clone_value(item)),
+        ("last", [_]) => Err("last() requires an array".into()),
+        ("keys", [Value::Object(map)]) => {
+            let bytes = map
+                .keys()
+                .try_fold(0usize, |total, key| total.checked_add(key.len()))
+                .ok_or_else(|| budget.exceeded())?;
+            budget.charge_array_slots(map.len())?;
+            budget.charge_string(bytes)?;
+            Ok(Value::Array(
                 map.keys().map(|key| Value::String(key.clone())).collect(),
-            )),
-            _ => Err("keys() requires an object".into()),
-        },
-        ("values", [value]) => match value {
-            Value::Object(map) => Ok(Value::Array(map.values().cloned().collect())),
-            _ => Err("values() requires an object".into()),
-        },
-        ("reverse", [value]) => match value {
-            Value::Array(items) => Ok(Value::Array(items.iter().rev().cloned().collect())),
-            _ => Err("reverse() requires an array".into()),
-        },
-        ("flatten", [value]) => match value {
-            Value::Array(items) => {
-                let mut flat = Vec::new();
-                for item in items {
-                    match item {
-                        Value::Array(nested) => flat.extend(nested.iter().cloned()),
-                        _ => flat.push(item.clone()),
+            ))
+        }
+        ("keys", [_]) => Err("keys() requires an object".into()),
+        ("values", [Value::Object(map)]) => {
+            charge_array_values(budget, map.values(), map.len())?;
+            Ok(Value::Array(map.values().cloned().collect()))
+        }
+        ("values", [_]) => Err("values() requires an object".into()),
+        ("reverse", [Value::Array(items)]) => {
+            charge_array_values(budget, items, items.len())?;
+            Ok(Value::Array(items.iter().rev().cloned().collect()))
+        }
+        ("reverse", [_]) => Err("reverse() requires an array".into()),
+        ("flatten", [Value::Array(items)]) => {
+            let count = items
+                .iter()
+                .try_fold(0usize, |total, item| {
+                    total.checked_add(match item {
+                        Value::Array(nested) => nested.len(),
+                        _ => 1,
+                    })
+                })
+                .ok_or_else(|| budget.exceeded())?;
+            budget.charge_array_slots(count)?;
+            for item in items {
+                match item {
+                    Value::Array(nested) => {
+                        for value in nested {
+                            budget.charge_value(value)?;
+                        }
                     }
+                    value => budget.charge_value(value)?,
                 }
-                Ok(Value::Array(flat))
             }
-            _ => Err("flatten() requires an array".into()),
-        },
-        ("unique", [value]) => match value {
-            Value::Array(items) => {
-                let mut unique = Vec::new();
-                for item in items {
-                    if !unique.iter().any(|seen| values_equal(seen, item)) {
-                        unique.push(item.clone());
-                    }
+            let mut flat = Vec::with_capacity(count);
+            for item in items {
+                match item {
+                    Value::Array(nested) => flat.extend(nested.iter().cloned()),
+                    _ => flat.push(item.clone()),
                 }
-                Ok(Value::Array(unique))
             }
-            _ => Err("unique() requires an array".into()),
-        },
-        ("sort", [value]) => match value {
-            Value::Array(items) => {
-                let mut sorted = items.clone();
-                // One pass over the elements: every element's type is
-                // checked on its own, so a singleton of an unsupported type
-                // is refused like the same element in a longer array, and
-                // every neighbour pair is checked for a common type.
-                for index in 0..sorted.len() {
-                    if !is_orderable_scalar(&sorted[index]) {
-                        return Err(unordered_array_error("sort"));
-                    }
-                    if index > 0
-                        && compare_json_scalar(&sorted[index - 1], &sorted[index]).is_none()
-                    {
-                        return Err(unordered_array_error("sort"));
-                    }
+            Ok(Value::Array(flat))
+        }
+        ("flatten", [_]) => Err("flatten() requires an array".into()),
+        ("unique", [Value::Array(items)]) => {
+            budget.charge_references(items.len())?;
+            let mut unique: Vec<&Value> = Vec::with_capacity(items.len());
+            for item in items {
+                if !unique.iter().any(|seen| values_equal(seen, item)) {
+                    unique.push(item);
                 }
-                sorted.sort_by(|left, right| {
-                    compare_json_scalar(left, right).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                Ok(Value::Array(sorted))
             }
-            _ => Err("sort() requires an array".into()),
-        },
-        ("sum", [value]) => match value {
-            Value::Array(items) => {
-                let mut total = 0.0;
-                for item in items {
-                    total += as_number(item, "sum()")?;
+            charge_array_values(budget, unique.iter().copied(), unique.len())?;
+            Ok(Value::Array(unique.into_iter().cloned().collect()))
+        }
+        ("unique", [_]) => Err("unique() requires an array".into()),
+        ("sort", [Value::Array(items)]) => {
+            for index in 0..items.len() {
+                if !is_orderable_scalar(&items[index])
+                    || (index > 0
+                        && compare_json_scalar(&items[index - 1], &items[index]).is_none())
+                {
+                    return Err(unordered_array_error("sort"));
                 }
-                number_value(total)
             }
-            _ => Err("sum() requires an array".into()),
-        },
-        ("min", [value]) => match value {
-            Value::Array(items) => extreme(items, "min", std::cmp::Ordering::Less),
-            _ => Err("min() requires an array".into()),
-        },
-        ("max", [value]) => match value {
-            Value::Array(items) => extreme(items, "max", std::cmp::Ordering::Greater),
-            _ => Err("max() requires an array".into()),
-        },
+            charge_array_values(budget, items, items.len())?;
+            // Stable sort preserves the order of numerically equal values,
+            // including distinct integer/float representations. Charge a
+            // full slot per item for the sorting workspace before allocating.
+            budget.charge_array_slots(items.len())?;
+            let mut sorted = items.clone();
+            sorted.sort_by(|left, right| {
+                compare_json_scalar(left, right).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            Ok(Value::Array(sorted))
+        }
+        ("sort", [_]) => Err("sort() requires an array".into()),
+        ("sum", [Value::Array(items)]) => {
+            let mut total = 0.0;
+            for item in items {
+                total += as_number(item, "sum()")?;
+            }
+            number_value(total)
+        }
+        ("sum", [_]) => Err("sum() requires an array".into()),
+        ("min", [Value::Array(items)]) => extreme(items, "min", std::cmp::Ordering::Less, budget),
+        ("min", [_]) => Err("min() requires an array".into()),
+        ("max", [Value::Array(items)]) => {
+            extreme(items, "max", std::cmp::Ordering::Greater, budget)
+        }
+        ("max", [_]) => Err("max() requires an array".into()),
         ("len", _) => Err("len() requires exactly one argument".into()),
         ("contains", _) => Err("contains() requires exactly two arguments".into()),
         ("empty", _) => Err("empty() requires exactly one argument".into()),
@@ -323,18 +460,37 @@ pub(crate) fn evaluate_call(name: &str, arguments: &[Value]) -> Result<Value, St
     }
 }
 
-/// The smallest or largest element of an array, chosen with the exact
-/// comparison and returned as the element itself.
-///
-/// The elements are compared as the values they are, so two distinct large
-/// integers are not rounded into one, and the result is an element the array
-/// holds rather than a number rebuilt from a double.
-fn extreme(items: &[Value], name: &str, wanted: std::cmp::Ordering) -> Result<Value, String> {
+fn case_output_bytes(value: &str, upper: bool) -> Option<usize> {
+    let mut bytes = 0usize;
+    for character in value.chars() {
+        if upper {
+            for mapped in character.to_uppercase() {
+                bytes = bytes.checked_add(mapped.len_utf8())?;
+            }
+        } else {
+            for mapped in character.to_lowercase() {
+                bytes = bytes.checked_add(mapped.len_utf8())?;
+            }
+        }
+    }
+    Some(bytes)
+}
+
+fn replacement_output_bytes(value: &str, from: &str, to: &str) -> Option<usize> {
+    let matches = value.matches(from).count();
+    let removed = matches.checked_mul(from.len())?;
+    let inserted = matches.checked_mul(to.len())?;
+    value.len().checked_sub(removed)?.checked_add(inserted)
+}
+
+fn extreme(
+    items: &[Value],
+    name: &str,
+    wanted: std::cmp::Ordering,
+    budget: &mut EvaluationBudget,
+) -> Result<Value, String> {
     let mut selected: Option<&Value> = None;
     for item in items {
-        // Every element's type is checked on its own, so a singleton of an
-        // unsupported type is refused like the same element in a longer
-        // array.
         if !is_orderable_scalar(item) {
             return Err(unordered_array_error(name));
         }
@@ -349,34 +505,50 @@ fn extreme(items: &[Value], name: &str, wanted: std::cmp::Ordering) -> Result<Va
             selected = Some(item);
         }
     }
-    Ok(selected.cloned().unwrap_or(Value::Null))
+    selected.map_or(Ok(Value::Null), |value| budget.clone_value(value))
 }
 
-/// A scalar is orderable if the shared comparison accepts it against itself.
-/// `compare_json_scalar` owns the supported types for `sort`, `min` and `max`.
 fn is_orderable_scalar(value: &Value) -> bool {
     compare_json_scalar(value, value).is_some()
 }
 
-/// The error the ordering functions refuse an array with.
 fn unordered_array_error(name: &str) -> String {
     format!("{name}() requires an array of numbers, strings, or booleans")
 }
 
-fn join_values(value: &Value, separator: &str) -> Result<Value, String> {
-    match value {
-        Value::Array(items) => {
-            let mut parts = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::String(part) => parts.push(part.clone()),
-                    _ => return Err("join() requires an array of strings".into()),
-                }
-            }
-            Ok(Value::String(parts.join(separator)))
+fn join_values(
+    value: &Value,
+    separator: &str,
+    budget: &mut EvaluationBudget,
+) -> Result<Value, String> {
+    let Value::Array(items) = value else {
+        return Err("join() requires an array".into());
+    };
+    let mut bytes = 0usize;
+    for (index, item) in items.iter().enumerate() {
+        let Value::String(part) = item else {
+            return Err("join() requires an array of strings".into());
+        };
+        if index > 0 {
+            bytes = bytes
+                .checked_add(separator.len())
+                .ok_or_else(|| budget.exceeded())?;
         }
-        _ => Err("join() requires an array".into()),
+        bytes = bytes
+            .checked_add(part.len())
+            .ok_or_else(|| budget.exceeded())?;
     }
+    budget.charge_string(bytes)?;
+    let mut joined = String::with_capacity(bytes);
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            joined.push_str(separator);
+        }
+        if let Value::String(part) = item {
+            joined.push_str(part);
+        }
+    }
+    Ok(Value::String(joined))
 }
 
 fn compare_json_scalar(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {

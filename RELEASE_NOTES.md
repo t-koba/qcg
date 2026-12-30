@@ -9,9 +9,10 @@ configured index digest and trusted-key policy. Signed registry rows authenticat
 index metadata while the row digest verifies the archive bytes. The contract
 reference now states capped-tier pricing requirements once, separately from
 cache-rate rules. Deployment policy can tune
-bounded file operations, anchored reads, run labels,
-structured command results and interactive inputs; contract limits remain within
-deployment ceilings. Resolved registry limits govern contract validation,
+bounded file operations, anchored reads, run labels, structured command results,
+interactive inputs and per-expression materialization (16 MiB by default);
+expansion beyond the bound fails instead of truncating. Contract limits remain
+within deployment ceilings. Resolved registry limits govern contract validation,
 execution, run reads, package verification and uninstall; independent runtimes
 do not share policy state. Specialist prompts are contract-driven, while schemas,
 tool grants and budgets continue to govern validation and execution.

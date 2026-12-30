@@ -3,10 +3,51 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use super::error::ExprError;
+use super::eval::EvaluationBudget;
 use super::lexer::{ensure_expression_bytes, eval_expression, tokenize};
 use super::parser::{ExpressionNode, Parser};
 use super::read::{ReadDependency, ReadIdentity, ReadKind, ReadOwner, ReadRecorder, ReadTrace};
 use schemars::JsonSchema;
+
+#[derive(Serialize)]
+struct StepReadView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'a Value>,
+}
+
+/// Borrowed canonical view used only to hash the whole `steps` collection.
+/// It preserves the template snapshot's sorted object shape without cloning
+/// every output merely to record a missing-path dependency.
+struct StepsReadView<'a>(&'a ValueBag);
+
+impl Serialize for StepsReadView<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let bag = self.0;
+        let mut ids = std::collections::BTreeSet::new();
+        ids.extend(bag.steps.keys());
+        ids.extend(bag.reasons.keys());
+        ids.extend(bag.statuses.keys());
+        let mut map = serializer.serialize_map(Some(ids.len()))?;
+        for id in ids {
+            let step = StepReadView {
+                output: bag.steps.get(id),
+                reason: bag.reasons.get(id),
+                status: bag.statuses.get(id),
+            };
+            map.serialize_entry(id, &step)?;
+        }
+        map.end()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(transparent)]
@@ -26,6 +67,9 @@ pub struct ValueBag {
     item: Option<Value>,
     #[serde(skip)]
     reads: ReadRecorder,
+    /// Bound is deployment policy and is rebound on run admission/resume.
+    #[serde(skip)]
+    expression_expansion_limit_bytes: Option<usize>,
 }
 
 // Parallel/nested bags inherit the budget, never their parent's read history.
@@ -38,6 +82,7 @@ impl Clone for ValueBag {
             reasons: self.reasons.clone(),
             item: self.item.clone(),
             reads: self.reads.fork(),
+            expression_expansion_limit_bytes: self.expression_expansion_limit_bytes,
         }
     }
 }
@@ -171,6 +216,7 @@ impl ValueBag {
             reasons: BTreeMap::new(),
             item: None,
             reads: ReadRecorder::default(),
+            expression_expansion_limit_bytes: None,
         }
     }
 
@@ -201,6 +247,21 @@ impl ValueBag {
 
     pub fn set_inputs(&mut self, inputs: BTreeMap<String, Value>) {
         self.inputs = inputs;
+    }
+
+    /// Binds the deployment's per-expression materialization budget. Zero is
+    /// refused so a malformed policy cannot silently disable expression use.
+    pub fn set_expression_expansion_limit_bytes(&mut self, bytes: usize) -> Result<(), String> {
+        if bytes == 0 {
+            return Err("max_expression_expansion_bytes must be at least 1".into());
+        }
+        self.expression_expansion_limit_bytes = Some(bytes);
+        Ok(())
+    }
+
+    fn expression_expansion_limit_bytes(&self) -> usize {
+        self.expression_expansion_limit_bytes
+            .unwrap_or(policy::DEFAULT_MAX_EXPRESSION_EXPANSION_BYTES)
     }
 
     pub fn set_step_status(&mut self, id: impl Into<String>, status: impl Into<String>) {
@@ -404,7 +465,7 @@ impl ValueBag {
             self.reads.record(
                 &["steps".into()],
                 ReadKind::Collection,
-                ReadIdentity::of(self.template_snapshot().get("steps")),
+                ReadIdentity::of_serializable(&StepsReadView(self)),
             );
         }
         self.reads
@@ -487,20 +548,106 @@ impl ValueBag {
             .parse_expression(0)
             .map_err(|error| error.to_string())?;
         parser.expect_end().map_err(|error| error.to_string())?;
-        expression.evaluate(self).map_err(|error| error.to_string())
+        let mut budget = EvaluationBudget::new(self.expression_expansion_limit_bytes());
+        expression
+            .evaluate(self, &mut budget)
+            .map_err(|error| error.to_string())
     }
 
     pub fn eval_bool_typed(&self, expr: Option<&Expr>) -> Result<bool, ExprError> {
         let Some(expr) = expr else {
             return Ok(true);
         };
-        eval_expression(&expr.0, self)
+        eval_expression(&expr.0, self, self.expression_expansion_limit_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expression_materialization_is_cumulative_and_checked_before_expansion() {
+        let mut bag = ValueBag::with_inputs(BTreeMap::from([
+            ("text".into(), Value::String("x".repeat(1024))),
+            ("label".into(), Value::String("y".repeat(1024))),
+        ]));
+        bag.set_expression_expansion_limit_bytes(4096).unwrap();
+
+        let error = bag
+            .eval_value("replace(inputs.text, 'x', inputs.label)")
+            .expect_err("replace expansion must stop at the configured budget");
+        assert!(error.contains("max_expression_expansion_bytes"), "{error}");
+
+        let error = bag
+            .eval_bool_typed(Some(&Expr(
+                "len(replace(inputs.text, 'x', inputs.label)) > 0".into(),
+            )))
+            .expect_err("boolean flow conditions must share the materialization budget");
+        assert!(error.to_string().contains("max_expression_expansion_bytes"));
+
+        let error = bag
+            .eval_value("split(inputs.text, 'x')")
+            .expect_err("collection slots must be budgeted before split allocates");
+        assert!(error.contains("max_expression_expansion_bytes"), "{error}");
+
+        let mut joined = ValueBag::with_inputs(BTreeMap::from([(
+            "parts".into(),
+            Value::Array((0..4).map(|_| Value::String("z".repeat(1000))).collect()),
+        )]));
+        joined.set_expression_expansion_limit_bytes(6144).unwrap();
+        let error = joined
+            .eval_value("join(inputs.parts, '-')")
+            .expect_err("joined string bytes must be budgeted before allocation");
+        assert!(error.contains("max_expression_expansion_bytes"), "{error}");
+
+        let mut collection = ValueBag::with_inputs(BTreeMap::from([(
+            "rows".into(),
+            Value::Array((0..130).map(|_| Value::String("v".into())).collect()),
+        )]));
+        collection
+            .set_expression_expansion_limit_bytes(8192)
+            .unwrap();
+        let error = collection
+            .eval_value("reverse(inputs.rows)")
+            .expect_err("collection clones must share the cumulative budget");
+        assert!(error.contains("max_expression_expansion_bytes"), "{error}");
+
+        let mut small = ValueBag::with_inputs(BTreeMap::from([(
+            "text".into(),
+            Value::String("a--b".into()),
+        )]));
+        small.set_expression_expansion_limit_bytes(4096).unwrap();
+        assert_eq!(
+            small
+                .eval_value("join(split(inputs.text, '--'), '--')")
+                .unwrap(),
+            Value::String("a--b".into())
+        );
+    }
+
+    #[test]
+    fn missing_step_collection_identity_matches_the_borrowed_snapshot() {
+        let mut bag = ValueBag::default();
+        bag.set_step_output("large", serde_json::json!({ "payload": "value" }));
+        bag.set_step_outcome(
+            "finished",
+            "failed",
+            Some(serde_json::json!({ "code": "failed" })),
+        );
+        assert_eq!(bag.get_path("steps.missing.output"), None);
+
+        let read = bag
+            .read_trace()
+            .reads
+            .into_iter()
+            .find(|read| read.path == ["steps"] && read.kind == ReadKind::Collection)
+            .expect("unknown step access records collection identity");
+        assert_eq!(
+            read.identity,
+            ReadIdentity::of(bag.template_snapshot().get("steps"))
+        );
+    }
 
     #[test]
     fn captured_dependencies_compare_exact_segments_without_recording() {
