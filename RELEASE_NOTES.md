@@ -53,8 +53,8 @@ keyring and remove `[subscription_auth]` from custom provider registries; local
 deletion does not revoke provider-side grants. Chat Completions now accepts
 null usage breakdowns from servers such as vLLM without treating unreported
 cache usage as zero.
-Linux OS-keyring credentials continue using the Secret Service through the
-patched zbus D-Bus client.
+Linux OS-keyring credentials use the Secret Service; malformed local bus
+messages no longer risk exhausting memory or leaving the service stalled.
 
 Run budgets, replay and cost reports count known chat usage once at each
 attempt's pricing tier, including rejected replies and failed Responses
