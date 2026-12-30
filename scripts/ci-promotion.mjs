@@ -2,19 +2,59 @@ import { appendFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export function hasSuccessfulMizuRun(payload, sha) {
-  return (
-    Array.isArray(payload?.workflow_runs) &&
-    payload.workflow_runs.some(
-      (run) =>
-        run?.head_sha === sha &&
-        run.head_branch === "mizu" &&
-        run.path === ".github/workflows/ci.yml" &&
-        run.event === "workflow_dispatch" &&
-        run.status === "completed" &&
-        run.conclusion === "success",
-    )
+export function hasReusableMizuRun(payload, sha) {
+  if (
+    !Array.isArray(payload?.workflow_runs) ||
+    !Number.isSafeInteger(payload.total_count) ||
+    payload.total_count !== payload.workflow_runs.length
+  ) {
+    return false;
+  }
+
+  const matchingRuns = payload.workflow_runs.filter(
+    (run) =>
+      run?.head_sha === sha &&
+      run.head_branch === "mizu" &&
+      run.path === ".github/workflows/ci.yml" &&
+      run.event === "workflow_dispatch",
   );
+  if (matchingRuns.length === 0) return false;
+  if (
+    !matchingRuns.every(
+      (run) =>
+        run.status === "completed" && Number.isSafeInteger(run.id) && run.id > 0,
+    )
+  ) {
+    return false;
+  }
+  if (matchingRuns.length === 1) return matchingRuns[0].conclusion === "success";
+  if (
+    !matchingRuns.every(
+      (run) =>
+        Number.isSafeInteger(run.run_number) &&
+        run.run_number > 0 &&
+        Number.isSafeInteger(run.run_attempt) &&
+        run.run_attempt > 0,
+    )
+  ) {
+    return false;
+  }
+
+  // The API list order is not evidence of recency; run numbers and attempts are.
+  let latest = matchingRuns[0];
+  for (const run of matchingRuns.slice(1)) {
+    const newer =
+      run.run_number > latest.run_number ||
+      (run.run_number === latest.run_number && run.run_attempt > latest.run_attempt);
+    if (newer) {
+      latest = run;
+      continue;
+    }
+    const tied =
+      run.run_number === latest.run_number && run.run_attempt === latest.run_attempt;
+    if (tied) return false;
+  }
+  return latest.conclusion === "success";
 }
 
 export async function hasVerifiedPromotionCi({
@@ -53,7 +93,7 @@ export async function hasVerifiedPromotionCi({
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) return false;
-    return hasSuccessfulMizuRun(await response.json(), sha);
+    return hasReusableMizuRun(await response.json(), sha);
   } catch {
     // Missing or unreadable evidence runs the full suite; only a verified match skips it.
     return false;

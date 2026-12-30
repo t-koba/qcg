@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hasSuccessfulMizuRun, hasVerifiedPromotionCi } from "./ci-promotion.mjs";
+import { hasReusableMizuRun, hasVerifiedPromotionCi } from "./ci-promotion.mjs";
 
 const sha = "51dab24ad3226e40404b2229245926a37db4aae8";
 const goodRun = {
@@ -10,14 +10,17 @@ const goodRun = {
   event: "workflow_dispatch",
   status: "completed",
   conclusion: "success",
+  id: 7,
+  run_number: 7,
+  run_attempt: 1,
 };
 
 function workflowRuns(...runs) {
-  return { workflow_runs: runs };
+  return { total_count: runs.length, workflow_runs: runs };
 }
 
 test("promotion reuse requires a complete successful exact-SHA mizu CI dispatch", () => {
-  assert.equal(hasSuccessfulMizuRun(workflowRuns(goodRun), sha), true);
+  assert.equal(hasReusableMizuRun(workflowRuns(goodRun), sha), true);
   for (const field of [
     ["head_sha", "51dab24ad3226e40404b2229245926a37db4aaa9"],
     ["head_branch", "main"],
@@ -27,13 +30,100 @@ test("promotion reuse requires a complete successful exact-SHA mizu CI dispatch"
     ["conclusion", "failure"],
   ]) {
     assert.equal(
-      hasSuccessfulMizuRun(workflowRuns({ ...goodRun, [field[0]]: field[1] }), sha),
+      hasReusableMizuRun(workflowRuns({ ...goodRun, [field[0]]: field[1] }), sha),
       false,
       `reject ${field[0]} mismatch`,
     );
   }
-  assert.equal(hasSuccessfulMizuRun({ workflow_runs: {} }, sha), false);
-  assert.equal(hasSuccessfulMizuRun(workflowRuns(goodRun), `${sha}0`), false);
+  assert.equal(hasReusableMizuRun({ workflow_runs: {} }, sha), false);
+  assert.equal(hasReusableMizuRun(workflowRuns(goodRun), `${sha}0`), false);
+});
+
+test("promotion reuse follows the latest exact-SHA run, not any earlier success", () => {
+  const olderSuccess = { ...goodRun, id: 10, run_number: 10 };
+  const newerFailure = {
+    ...goodRun,
+    id: 11,
+    run_number: 11,
+    conclusion: "failure",
+  };
+  assert.equal(
+    hasReusableMizuRun(workflowRuns(newerFailure, olderSuccess), sha),
+    false,
+    "a newer failure cannot be masked by an older success later in the response",
+  );
+  assert.equal(
+    hasReusableMizuRun(
+      workflowRuns(
+        { ...goodRun, id: 12, run_number: 12 },
+        newerFailure,
+        { ...olderSuccess, conclusion: "failure" },
+      ),
+      sha,
+    ),
+    true,
+    "the latest successful run is reusable regardless of API array order",
+  );
+  assert.equal(
+    hasReusableMizuRun(
+      workflowRuns(
+        olderSuccess,
+        { ...olderSuccess, id: 10, run_attempt: 2, conclusion: "failure" },
+      ),
+      sha,
+    ),
+    false,
+    "a failing rerun is newer than the earlier attempt",
+  );
+});
+
+test("incomplete or ambiguous run history falls back to full CI", () => {
+  assert.equal(hasReusableMizuRun({ total_count: 2, workflow_runs: [goodRun] }, sha), false);
+  assert.equal(hasReusableMizuRun({ workflow_runs: [goodRun] }, sha), false);
+  assert.equal(
+    hasReusableMizuRun(
+      workflowRuns(
+        { ...goodRun, id: 10, run_number: 11 },
+        { ...goodRun, id: 11, run_number: 11 },
+      ),
+      sha,
+    ),
+    false,
+    "a tied run order with distinct runs is ambiguous",
+  );
+  assert.equal(
+    hasReusableMizuRun(
+      workflowRuns(
+        { ...goodRun, id: 10, run_number: 10 },
+        { ...goodRun, id: 11, run_number: undefined },
+      ),
+      sha,
+    ),
+    false,
+    "multiple runs without order metadata are ambiguous",
+  );
+  assert.equal(
+    hasReusableMizuRun(
+      workflowRuns(
+        { ...goodRun, id: 10, run_number: 10 },
+        { ...goodRun, id: 11, run_number: 11, status: "in_progress" },
+      ),
+      sha,
+    ),
+    false,
+    "an unexpected nonterminal matching run makes the lookup untrustworthy",
+  );
+  assert.equal(
+    hasReusableMizuRun(
+      workflowRuns(
+        { ...goodRun, id: 10, run_number: 10 },
+        { ...goodRun, id: undefined, run_number: 11 },
+      ),
+      sha,
+    ),
+    false,
+    "a matching run with missing identity metadata cannot be ignored",
+  );
 });
 
 test("only a main push queries the exact mizu workflow run", async () => {
@@ -54,7 +144,6 @@ test("only a main push queries the exact mizu workflow run", async () => {
   };
 
   const input = {
-    workflowName: "CI",
     workflowName: "CI",
     eventName: "push",
     ref: "refs/heads/main",
@@ -78,7 +167,6 @@ test("only a main push queries the exact mizu workflow run", async () => {
 
 test("missing, invalid, or unreadable GitHub evidence falls back to full CI", async () => {
   const base = {
-    workflowName: "CI",
     workflowName: "CI",
     eventName: "push",
     ref: "refs/heads/main",

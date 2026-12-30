@@ -16,8 +16,8 @@ on:
   workflow_call:
 
 jobs:
-  # Reuse a successful full run only for an identical main promotion. Any
-  # missing evidence or lookup failure falls through to the full jobs below.
+  # Reuse only the latest complete successful full run for an identical main
+  # promotion. Missing or ambiguous evidence falls through to the full jobs.
   promotion-verification:
     name: Verified promotion evidence
     runs-on: ubuntu-latest

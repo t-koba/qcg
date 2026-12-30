@@ -80,7 +80,9 @@ erasing known charges.
 `qcg docs run-events` now lists optional fields and distinguishes the two
 `context_compacted` payloads. Frontend API checks use the live Rust schema
 without building the full CLI or writing a second OpenAPI file. Browser CI
-can reuse compiled Rust dependencies across runs.
+can reuse compiled Rust dependencies across runs. Main promotion reuses only
+the latest complete passing CI run for the same commit; newer failures or
+incomplete evidence run the full suite.
 The browser uses less memory when reading large live run events and resumes
 from the last valid event after malformed JSON or a missing sequence number.
 `runs compare` verifies recorded generator packages before reporting. OTLP
