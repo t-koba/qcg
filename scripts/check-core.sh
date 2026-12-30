@@ -160,7 +160,7 @@ if [[ "${BASH_SOURCE[0]:-}" != "${0}" ]]; then
 fi
 rm -f "$_qcg_test_time_artifact"
 
-node --test scripts/product.test.mjs scripts/release-workflow.test.mjs scripts/capabilities.test.mjs scripts/spdx.test.mjs scripts/verify-checksum.test.mjs scripts/check-core-timing-budget.test.mjs scripts/benchmark-http.test.mjs
+node --test scripts/product.test.mjs scripts/release-workflow.test.mjs scripts/ci-promotion.test.mjs scripts/capabilities.test.mjs scripts/spdx.test.mjs scripts/verify-checksum.test.mjs scripts/check-core-timing-budget.test.mjs scripts/benchmark-http.test.mjs
 cargo fmt --all -- --check
 if [ "${QCG_CHECK_GENERATED_DOCS:-true}" != false ]; then
   bash scripts/check-generated-docs.sh

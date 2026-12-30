@@ -16,9 +16,35 @@ on:
   workflow_call:
 
 jobs:
+  # Reuse a successful full run only for an identical main promotion. Any
+  # missing evidence or lookup failure falls through to the full jobs below.
+  promotion-verification:
+    name: Verified promotion evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      reuse: ${{ steps.lookup.outputs.reuse }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check exact-SHA mizu CI
+        id: lookup
+        run: node scripts/ci-promotion.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   # Shared Rust and distribution checks run on each supported OS to exercise
   # platform-specific filesystem/process behavior and bundle verification.
   rust:
+    needs: promotion-verification
+    if: ${{ always() && !cancelled() && needs.promotion-verification.outputs.reuse != 'true' }}
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -121,6 +147,8 @@ jobs:
   # Generated API/WASM, dependency audit, type/unit checks, and production
   # build validate generated frontend inputs and production build outputs.
   demo-frontend:
+    needs: promotion-verification
+    if: ${{ always() && !cancelled() && needs.promotion-verification.outputs.reuse != 'true' }}
     name: Demo frontend
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -177,7 +205,8 @@ jobs:
   # assets modes; it complements the frontend's unit/build checks.
   e2e:
     name: Demo end-to-end
-    needs: demo-frontend
+    needs: [demo-frontend, promotion-verification]
+    if: ${{ always() && !cancelled() && needs.demo-frontend.result == 'success' && needs.promotion-verification.outputs.reuse != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -232,6 +261,8 @@ jobs:
 
   # Compile-only minimum-toolchain floor; this job makes no runtime-test claim.
   msrv:
+    needs: promotion-verification
+    if: ${{ always() && !cancelled() && needs.promotion-verification.outputs.reuse != 'true' }}
     name: Rust 1.99 MSRV
     runs-on: ubuntu-latest
 
@@ -253,6 +284,8 @@ jobs:
   # Dependency advisories, license/ban policy, and unused-dependency checks;
   # these are supply-chain gates rather than product-behavior tests.
   security:
+    needs: promotion-verification
+    if: ${{ always() && !cancelled() && needs.promotion-verification.outputs.reuse != 'true' }}
     name: Security and dependency policy
     runs-on: ubuntu-latest
 
@@ -291,6 +324,8 @@ jobs:
   # runs the host_cgroup tests inside it. Tests that need no delegation run
   # everywhere; delegation-gated tests skip without it and run here.
   host-cgroup:
+    needs: promotion-verification
+    if: ${{ always() && !cancelled() && needs.promotion-verification.outputs.reuse != 'true' }}
     name: Host cgroup recovery (Linux delegation)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -331,6 +366,8 @@ jobs:
   # hosted Linux runner provisions two isolated Docker bridges so qcg's actual
   # container must reach only the destination its contract declares.
   container-network:
+    needs: promotion-verification
+    if: ${{ always() && !cancelled() && needs.promotion-verification.outputs.reuse != 'true' }}
     name: Container destination network (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 15

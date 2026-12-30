@@ -91,18 +91,6 @@ test("tag releases attest every archive after download and before publication", 
   assert.deepEqual(subjects, publishedArchives);
 });
 
-function assertUnconditionalJobs(source) {
-  const { jobs } = load(source);
-  assert.ok(jobs && typeof jobs === "object" && !Array.isArray(jobs));
-  for (const [id, job] of Object.entries(jobs)) {
-    assert.ok(job && typeof job === "object" && !Array.isArray(job));
-    assert.ok(
-      !Object.hasOwn(job, "if"),
-      `CI job ${id} must run unconditionally when called from a tagged release`,
-    );
-  }
-}
-
 test("called CI retains required jobs and Rust platforms", () => {
   const { jobs } = load(ci);
   for (const id of ["rust", "demo-frontend", "e2e", "msrv", "security", "host-cgroup"]) {
@@ -159,48 +147,36 @@ command bash scripts/check-core.sh`;
   }
 });
 
-test("called CI jobs cannot skip required checks on tagged releases", () => {
-  assertUnconditionalJobs(ci);
-});
+test("only verified same-SHA mizu promotion skips the full matrix", () => {
+  const workflow = load(ci);
+  const { jobs } = workflow;
+  assert.equal(workflow.name, "CI");
+  const verifier = jobs["promotion-verification"];
+  assert.ok(verifier, "CI must verify promotion evidence");
+  assert.deepEqual(verifier.permissions, { actions: "read", contents: "read" });
+  assert.equal(verifier["continue-on-error"], true);
+  assert.equal(verifier.outputs.reuse, "${{ steps.lookup.outputs.reuse }}");
+  assert.ok(
+    verifier.steps.some((step) => step.run === "node scripts/ci-promotion.mjs"),
+    "the verifier must use the tested fail-open lookup",
+  );
 
-for (const [name, source] of [
-  ["quoted job condition", `
-jobs:
-  check:
-    "if": github.event_name != 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo checked
-        if: always()
-`],
-  ["merged job condition", `
-skip: &skip
-  if: github.event_name != 'push'
-  runs-on: ubuntu-latest
-jobs:
-  check:
-    <<: *skip
-    steps:
-      - run: echo checked
-        if: always()
-`],
-  ["six-space job body", `
-jobs:
-  check:
-      if: github.event_name != 'push'
-      runs-on: ubuntu-latest
-      steps:
-        - run: echo checked
-          if: always()
-`],
-]) {
-  test(`rejects ${name} but permits step conditions`, () => {
-    assert.throws(
-      () => assertUnconditionalJobs(source),
-      /CI job check must run unconditionally/,
-    );
-    assert.doesNotThrow(() => assertUnconditionalJobs(
-      source.replace(/^ +"?if"?: github\.event_name != 'push'\n/m, ""),
-    ));
-  });
-}
+  const skip =
+    "${{ always() && !cancelled() && needs.promotion-verification.outputs.reuse != 'true' }}";
+  for (const id of [
+    "rust",
+    "demo-frontend",
+    "msrv",
+    "security",
+    "host-cgroup",
+    "container-network",
+  ]) {
+    assert.equal(jobs[id].if, skip, `${id} skips only after verified reuse`);
+    assert.equal(jobs[id].needs, "promotion-verification");
+  }
+  assert.equal(
+    jobs.e2e.if,
+    "${{ always() && !cancelled() && needs.demo-frontend.result == 'success' && needs.promotion-verification.outputs.reuse != 'true' }}",
+  );
+  assert.deepEqual(jobs.e2e.needs, ["demo-frontend", "promotion-verification"]);
+});
