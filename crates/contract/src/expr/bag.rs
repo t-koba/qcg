@@ -554,6 +554,18 @@ impl ValueBag {
             .map_err(|error| error.to_string())
     }
 
+    /// Resolve an exact dotted path before parsing a value-producing
+    /// expression. Plain path segments may contain characters the expression
+    /// lexer intentionally does not accept; exact-path clones still use the
+    /// same per-evaluation materialization budget.
+    pub fn eval_value_or_path(&self, source: &str) -> Result<Value, String> {
+        if let Some(value) = self.get_path(source) {
+            let mut budget = EvaluationBudget::new(self.expression_expansion_limit_bytes());
+            return budget.clone_value(value).map_err(|error| error.to_string());
+        }
+        self.eval_value(source)
+    }
+
     pub fn eval_bool_typed(&self, expr: Option<&Expr>) -> Result<bool, ExprError> {
         let Some(expr) = expr else {
             return Ok(true);
@@ -624,6 +636,35 @@ mod tests {
                 .unwrap(),
             Value::String("a--b".into())
         );
+    }
+
+    #[test]
+    fn exact_paths_with_non_expression_segments_are_budgeted_before_fallback() {
+        let mut bag = ValueBag::with_inputs(BTreeMap::from([
+            ("customer orders".into(), serde_json::json!(["one", "two"])),
+            ("tags".into(), serde_json::json!(["b", "a"])),
+        ]));
+        bag.set_step_output("集計", serde_json::json!(["done"]));
+        bag.set_expression_expansion_limit_bytes(1024).unwrap();
+
+        assert_eq!(
+            bag.eval_value_or_path("inputs.customer orders").unwrap(),
+            serde_json::json!(["one", "two"])
+        );
+        assert_eq!(
+            bag.eval_value_or_path("steps.集計.output").unwrap(),
+            serde_json::json!(["done"])
+        );
+        assert_eq!(
+            bag.eval_value_or_path("sort(inputs.tags)").unwrap(),
+            serde_json::json!(["a", "b"])
+        );
+
+        bag.set_expression_expansion_limit_bytes(64).unwrap();
+        let error = bag
+            .eval_value_or_path("inputs.customer orders")
+            .expect_err("an exact path clone must respect the expression budget");
+        assert!(error.contains("max_expression_expansion_bytes"), "{error}");
     }
 
     #[test]

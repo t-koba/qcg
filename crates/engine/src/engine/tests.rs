@@ -1225,6 +1225,34 @@ async fn foreach_refuses_parallel_unsafe_children_at_preflight_and_runtime() {
 }
 
 #[tokio::test]
+async fn foreach_items_accept_input_ids_with_spaces() {
+    let mut flow = foreach_manifest(1, node("child", "test.output_stamp"));
+    flow.inputs.stages[0].fields[0].id = "customer orders".into();
+    flow.flow[0].params.insert(
+        "items".into(),
+        toml::Value::String("inputs.customer orders".into()),
+    );
+    let run_dir = temp_run_dir("foreach-space-path");
+    let _guard = TempGuard(run_dir.clone());
+    let mut registry = StepRegistry::new();
+    registry.register(TestForeachStep);
+    registry.register(TestOutputStampStep);
+
+    run_engine_with(
+        flow,
+        registry,
+        BTreeMap::from([("customer orders".into(), json!(["one"]))]),
+        run_dir.clone(),
+        100,
+    )
+    .await
+    .expect("foreach must resolve a valid dotted path before expression parsing");
+
+    let events = journal_events(&run_dir);
+    assert!(has_event(&events, "step_finished", "each[0]/child"));
+}
+
+#[tokio::test]
 async fn foreach_iterations_merge_outputs_and_keep_namespaces() {
     // E10: iterations run on cloned value bags, so their step outputs must
     // be merged back or later nodes cannot reference them; the block

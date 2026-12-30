@@ -62,7 +62,7 @@ impl Engine {
         )?;
         let items_ref = params.items.as_str();
         let max_iterations = params.max_iterations;
-        let items_value = vars.eval_value(items_ref).map_err(|error| {
+        let items_value = vars.eval_value_or_path(items_ref).map_err(|error| {
             StepError::failed(
                 &node.id,
                 format!("foreach items `{items_ref}` was not found: {error}"),
