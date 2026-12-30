@@ -11,10 +11,12 @@ reference now states capped-tier pricing requirements once, separately from
 cache-rate rules. Deployment policy can tune
 bounded file operations, anchored reads, run labels, structured command results,
 interactive inputs and per-expression materialization (16 MiB by default);
-expansion beyond the bound fails instead of truncating. Contract limits remain
-within deployment ceilings. Resolved registry limits govern contract validation,
-execution, run reads, package verification and uninstall; independent runtimes
-do not share policy state. Specialist prompts are contract-driven, while schemas,
+expansion beyond the bound fails instead of truncating. Expression `unique`
+keeps first-occurrence order without quadratic work on large arrays. Contract
+limits remain within deployment ceilings. Resolved registry limits govern
+contract validation, execution, run reads, package verification and uninstall;
+independent runtimes do not share policy state. Specialist prompts are
+contract-driven, while schemas,
 tool grants and budgets continue to govern validation and execution.
 `check.schema` compiles the schema once per read, shows all 64 findings
 when they fit the byte budget and marks incomplete reports. Locations

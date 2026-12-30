@@ -1,12 +1,15 @@
 use serde_json::Value;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 const EXPRESSION_ARRAY_SLOT_BYTES: usize = 32;
 const EXPRESSION_OBJECT_ENTRY_BYTES: usize = 64;
-const EXPRESSION_REFERENCE_BYTES: usize = 8;
+const EXPRESSION_HASH_ENTRY_BYTES: usize = 32;
 
 /// Per-expression logical allocation budget. Charges generated string bytes,
-/// collection slots, object entries and keys before allocating or cloning.
-/// This is a stable logical unit, not an RSS estimate.
+/// collection slots, object entries and keys, and temporary hash entries
+/// before allocating or cloning. This is a stable logical unit, not an RSS
+/// estimate.
 pub(crate) struct EvaluationBudget {
     limit_bytes: usize,
     used_bytes: usize,
@@ -50,11 +53,8 @@ impl EvaluationBudget {
         self.charge(bytes)
     }
 
-    fn charge_references(&mut self, count: usize) -> Result<(), String> {
-        let bytes = count
-            .checked_mul(EXPRESSION_REFERENCE_BYTES)
-            .ok_or_else(|| self.exceeded())?;
-        self.charge(bytes)
+    fn charge_hash_entry(&mut self) -> Result<(), String> {
+        self.charge(EXPRESSION_HASH_ENTRY_BYTES)
     }
 
     fn charge_value(&mut self, value: &Value) -> Result<(), String> {
@@ -197,6 +197,63 @@ fn values_equal(left: &Value, right: &Value) -> bool {
                 })
         }
         _ => left == right,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExpressionValueRef<'a>(&'a Value);
+
+impl PartialEq for ExpressionValueRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        values_equal(self.0, other.0)
+    }
+}
+
+impl Eq for ExpressionValueRef<'_> {}
+
+impl Hash for ExpressionValueRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_expression_value(self.0, state);
+    }
+}
+
+fn hash_expression_value<H: Hasher>(value: &Value, state: &mut H) {
+    match value {
+        Value::Null => 0_u8.hash(state),
+        Value::Bool(value) => {
+            1_u8.hash(state);
+            value.hash(state);
+        }
+        Value::Number(number) => {
+            if let Some(integer) = exact_integer(number) {
+                2_u8.hash(state);
+                integer.hash(state);
+            } else {
+                3_u8.hash(state);
+                number.as_f64().unwrap_or_default().to_bits().hash(state);
+            }
+        }
+        Value::String(value) => {
+            4_u8.hash(state);
+            value.hash(state);
+        }
+        Value::Array(items) => {
+            5_u8.hash(state);
+            items.len().hash(state);
+            for item in items {
+                hash_expression_value(item, state);
+            }
+        }
+        Value::Object(object) => {
+            6_u8.hash(state);
+            object.len().hash(state);
+            // serde_json::Map is key-ordered in this workspace, so objects
+            // that are equal independent of insertion order hash identically.
+            for (key, value) in object {
+                key.hash(state);
+                hash_expression_value(value, state);
+            }
+        }
     }
 }
 
@@ -387,15 +444,20 @@ pub(crate) fn evaluate_call(
         }
         ("flatten", [_]) => Err("flatten() requires an array".into()),
         ("unique", [Value::Array(items)]) => {
-            budget.charge_references(items.len())?;
-            let mut unique: Vec<&Value> = Vec::with_capacity(items.len());
+            let mut seen = HashSet::new();
+            let mut unique = Vec::new();
             for item in items {
-                if !unique.iter().any(|seen| values_equal(seen, item)) {
-                    unique.push(item);
+                let key = ExpressionValueRef(item);
+                if seen.contains(&key) {
+                    continue;
                 }
+                budget.charge_hash_entry()?;
+                budget.charge_array_slots(1)?;
+                budget.charge_value(item)?;
+                seen.insert(key);
+                unique.push(item.clone());
             }
-            charge_array_values(budget, unique.iter().copied(), unique.len())?;
-            Ok(Value::Array(unique.into_iter().cloned().collect()))
+            Ok(Value::Array(unique))
         }
         ("unique", [_]) => Err("unique() requires an array".into()),
         ("sort", [Value::Array(items)]) => {

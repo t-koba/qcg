@@ -317,6 +317,25 @@ mod tests {
                 .expect("object probe should evaluate"),
             "structurally equal objects must compare equal across numeric representations"
         );
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            "rows".into(),
+            json!([
+                { "rank": 7, "tags": [1, 2] },
+                { "tags": [1.0, 2.0], "rank": 7.0 },
+                { "rank": 8, "tags": [1, 2] }
+            ]),
+        );
+        let bag = ValueBag::with_inputs(inputs);
+        assert_eq!(
+            bag.eval_value("unique(inputs.rows)")
+                .expect("nested unique should evaluate"),
+            json!([
+                { "rank": 7, "tags": [1, 2] },
+                { "rank": 8, "tags": [1, 2] }
+            ]),
+            "unique must preserve first occurrence and recursive numeric equality"
+        );
     }
 
     #[test]

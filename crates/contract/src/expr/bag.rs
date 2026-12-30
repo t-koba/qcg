@@ -625,6 +625,20 @@ mod tests {
             .expect_err("collection clones must share the cumulative budget");
         assert!(error.contains("max_expression_expansion_bytes"), "{error}");
 
+        let mut unique = ValueBag::with_inputs(BTreeMap::from([(
+            "rows".into(),
+            Value::Array(
+                (0..21)
+                    .map(|index| Value::String(format!("item-{index}")))
+                    .collect(),
+            ),
+        )]));
+        unique.set_expression_expansion_limit_bytes(2048).unwrap();
+        let error = unique.eval_value("unique(inputs.rows)").expect_err(
+            "unique's temporary index and output must share the materialization budget",
+        );
+        assert!(error.contains("max_expression_expansion_bytes"), "{error}");
+
         let mut small = ValueBag::with_inputs(BTreeMap::from([(
             "text".into(),
             Value::String("a--b".into()),
