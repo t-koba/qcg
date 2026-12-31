@@ -26,10 +26,6 @@ impl Default for Observations {
 }
 
 impl RetryTrace {
-    pub fn observer(&self) -> RetryAdmission<'static> {
-        self.observer_with_admission(|_, _| Ok(()))
-    }
-
     /// Record each failed attempt and synchronously admit a same-route chat
     /// retry after its validated usage has been added to the run reservation.
     pub fn observer_with_admission<'a>(

@@ -317,19 +317,120 @@ impl<'a> LlmGateway<'a> {
             reservation,
         };
         let trace = RetryTrace::default();
+        // Retry admission mirrors chat: a same-route decision retry may start
+        // only while the known failed usage stays within this call's total
+        // ceiling and the run budget still covers the remaining allowance.
+        // The held reservation already covers the whole ceiling, so admission
+        // rechecks that projection (including parallel holds) without
+        // mutating it; the actual failed charge replaces part of the held
+        // worst case at settlement.
+        let admission = trace.observer_with_admission(|_, _| {
+            if self.cancellation.is_cancelled() {
+                return Err(StepError::Cancelled);
+            }
+            let Some(failed) = trace
+                .failed_retry_tokens()
+                .map_err(|_| StepError::failed(&node.id, "LLM token accounting overflowed"))?
+            else {
+                return Ok(());
+            };
+            LocalTokenBudget {
+                used: 0,
+                allowed: tokens,
+                message: "llm.decide token ceiling exhausted",
+            }
+            .after(&failed)
+            .admit(node)?;
+            if self.budget.max_tokens.is_none() && self.budget.max_cost_microusd.is_none() {
+                return Ok(());
+            }
+            let failed_tokens =
+                checked_budget_add("failed decision token usage", failed.input, failed.output)?;
+            let remaining = tokens.saturating_sub(failed_tokens);
+            let projected_cost = if self.budget.max_cost_microusd.is_some() {
+                let failed_cost = self.cost_microusd(
+                    node,
+                    routes,
+                    &model.provider,
+                    &model.model,
+                    &failed,
+                    None,
+                    None,
+                )?;
+                let worst_remaining = self.cost_microusd(
+                    node,
+                    routes,
+                    &model.provider,
+                    &model.model,
+                    &TokenUsage {
+                        input: remaining,
+                        output: remaining,
+                        ..TokenUsage::default()
+                    },
+                    None,
+                    None,
+                )?;
+                checked_budget_add(
+                    "projected decision cost",
+                    failed_cost.microusd,
+                    worst_remaining.microusd,
+                )?
+            } else {
+                0
+            };
+            let reservations = lock_reservations(self.journal);
+            let others = PendingReservation {
+                tokens: reservations
+                    .pending
+                    .tokens
+                    .saturating_sub(reservation.tokens),
+                cost_microusd: reservations
+                    .pending
+                    .cost_microusd
+                    .saturating_sub(reservation.cost_microusd),
+            };
+            self.check_pending_budget(
+                &reservations,
+                PendingReservation {
+                    tokens: checked_budget_add(
+                        "pending token reservations",
+                        others.tokens,
+                        tokens,
+                    )?,
+                    cost_microusd: checked_budget_add(
+                        "pending cost reservations",
+                        others.cost_microusd,
+                        projected_cost,
+                    )?,
+                },
+            )
+        });
         let (response, inference) = timed_route(LlmInferenceOperation::Decision, async {
             tokio::select! {
                 biased;
                 _ = self.cancellation.cancelled() => Err(LlmError { kind: LlmErrorKind::Canceled, message: "LLM decision canceled".into(), ..Default::default() }),
-                result = self.provider.decide_observed(request.clone(), trace.observer()) => result,
+                result = self.provider.decide_observed(request.clone(), admission) => result,
             }
         }).await;
         let response = match response {
             Ok(response) => response,
             Err(error) => {
                 let inference = inference.filter(|_| trace.proves_dispatch(&error));
+                let attempt_usages = trace.attempt_usages();
                 let error = trace.finish_error(self.provider.as_ref(), error, false);
-                self.settle_route_failure(node, routes, 0, &error, false, inference, None, &[])?;
+                self.settle_route_failure(
+                    node,
+                    routes,
+                    0,
+                    &error,
+                    false,
+                    inference,
+                    None,
+                    &attempt_usages,
+                )?;
+                if let Some(admission_error) = trace.take_admission_error() {
+                    return Err(admission_error);
+                }
                 if error.kind == LlmErrorKind::Canceled {
                     return Err(StepError::Cancelled);
                 }
@@ -337,6 +438,33 @@ impl<'a> LlmGateway<'a> {
             }
         };
         let usage = response.token_usage();
+        // Failed same-route attempts that reported usage are settled with the
+        // successful reply, exactly as on the chat path: their tokens count
+        // toward this call's total ceiling and the run budget, priced per
+        // attempt, instead of vanishing behind the final response.
+        let failed_retry_tokens = match trace.failed_retry_tokens() {
+            Ok(usage) => usage,
+            Err(()) => {
+                self.record_unrepresentable_retry_usage(node, &model.provider, &model.model)?;
+                return Err(StepError::failed(
+                    &node.id,
+                    "failed retry token usage cannot be represented in the run budget",
+                ));
+            }
+        };
+        let total_call_usage = match &failed_retry_tokens {
+            Some(failed) => match usage.checked_add(failed) {
+                Ok(total) => total,
+                Err(_) => {
+                    self.record_unrepresentable_retry_usage(node, &model.provider, &model.model)?;
+                    return Err(StepError::failed(
+                        &node.id,
+                        "successful and failed retry token usage cannot be represented in the run budget",
+                    ));
+                }
+            },
+            None => usage.clone(),
+        };
         let settled = match self.cost_microusd(
             node,
             routes,
@@ -349,22 +477,88 @@ impl<'a> LlmGateway<'a> {
             Ok(settled) => settled,
             Err(super::cost::CostError::Invalid(error)) => return Err(error),
             Err(super::cost::CostError::Unrepresentable(error)) => {
-                self.record_unrepresentable_liability(node, &model.provider, &model.model, &usage)?;
+                self.record_unrepresentable_liability(
+                    node,
+                    &model.provider,
+                    &model.model,
+                    &total_call_usage,
+                )?;
                 return Err(error);
             }
         };
+        let retry_attempt_usages = trace.attempt_usages();
+        let mut retry_cost = if retry_attempt_usages.is_empty() {
+            None
+        } else {
+            Some(0_u64)
+        };
+        let mut retry_cost_estimated = false;
+        for attempt_usage in &retry_attempt_usages {
+            match self.cost_microusd(
+                node,
+                routes,
+                &model.provider,
+                &model.model,
+                attempt_usage,
+                None,
+                None,
+            ) {
+                Ok(attempt_cost) => {
+                    retry_cost_estimated |= attempt_cost.estimated;
+                    let Some(total) =
+                        retry_cost.and_then(|total| total.checked_add(attempt_cost.microusd))
+                    else {
+                        self.record_unrepresentable_liability(
+                            node,
+                            &model.provider,
+                            &model.model,
+                            &total_call_usage,
+                        )?;
+                        return Err(StepError::failed(
+                            &node.id,
+                            "failed retry cost is not representable in microusd",
+                        ));
+                    };
+                    retry_cost = Some(total);
+                }
+                Err(super::cost::CostError::Invalid(_)) => {
+                    retry_cost = None;
+                    retry_cost_estimated = false;
+                    break;
+                }
+                Err(super::cost::CostError::Unrepresentable(error)) => {
+                    self.record_unrepresentable_liability(
+                        node,
+                        &model.provider,
+                        &model.model,
+                        &total_call_usage,
+                    )?;
+                    return Err(error);
+                }
+            }
+        }
         let mut decision_event = json!({
             "node": node.id, "provider": model.provider, "model": model.model,
             "max_tokens": max_tokens, "tokens": usage, "cost_microusd": settled.microusd,
             "retry_decisions": trace.decisions(), "inference": inference
         });
-        if settled.estimated {
+        if settled.estimated || retry_cost_estimated {
             decision_event["cost_estimated"] = json!(true);
+        }
+        if let Some(cost) = retry_cost {
+            decision_event["failed_retry_cost_microusd"] = json!(cost);
+        }
+        if let Some(failed) = failed_retry_tokens {
+            decision_event["failed_retry_tokens"] = json!(failed);
         }
         self.journal
             .event("llm_call", decision_event)
             .step_err(&node.id)?;
-        let used = checked_budget_add("completion token usage", usage.input, usage.output)?;
+        let used = checked_budget_add(
+            "completion token usage",
+            total_call_usage.input,
+            total_call_usage.output,
+        )?;
         if used > tokens {
             return Err(StepError::BudgetExceeded {
                 resource: "tokens",

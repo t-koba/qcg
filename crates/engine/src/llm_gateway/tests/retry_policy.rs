@@ -984,7 +984,14 @@ async fn cancellation_during_backoff_does_not_retry_or_fallback_and_keeps_trace(
 
 #[tokio::test]
 async fn decision_retry_success_is_journaled_and_accounted_once() {
-    let primary = Arc::new(TransportProvider::new("primary", 1, "retry"));
+    let mut primary = TransportProvider::new("primary", 1, "retry");
+    primary.policy = retry_sent("retry");
+    primary.failed_usage = vec![Some(TokenUsage {
+        input: 2,
+        output: 1,
+        ..Default::default()
+    })];
+    let primary = Arc::new(primary);
     let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
     let dir = test_dir("decision-policy");
     let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
@@ -1006,10 +1013,57 @@ async fn decision_retry_success_is_journaled_and_accounted_once() {
         .find(|event| event["t"] == "llm_call")
         .unwrap();
     assert_eq!(call["retry_decisions"][0]["source"], "rule:0");
+    assert_eq!(call["failed_retry_tokens"]["input"], 2);
+    assert_eq!(call["failed_retry_tokens"]["output"], 1);
+    assert_eq!(call["failed_retry_cost_microusd"], 0);
     assert_eq!(primary.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(journal.state().budget.tokens_input, 3);
-    assert_eq!(journal.state().budget.tokens_output, 2);
+    assert_eq!(journal.state().budget.tokens_input, 5);
+    assert_eq!(journal.state().budget.tokens_output, 3);
     api::RunEvent::from_flat(call).unwrap();
+}
+
+#[tokio::test]
+async fn decision_retry_refused_when_failed_usage_reaches_ceiling() {
+    let mut primary = TransportProvider::new("primary", 10, "retry");
+    primary.policy = retry_sent("retry");
+    primary.failed_usage = vec![Some(TokenUsage {
+        input: 8,
+        ..Default::default()
+    })];
+    let primary = Arc::new(primary);
+    let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+    let dir = test_dir("decision-retry-ceiling");
+    let journal = test_journal(&dir, &uuid::Uuid::now_v7().to_string());
+    let secrets = SecretStore::default();
+    let gateway = test_gateway(router(primary.clone(), fallback), &secrets, &journal);
+    let request = serde_json::from_value(json!({"provider": "primary", "model": "test", "state": {}, "questions": {"accept": {"type": "noul", "instructions": "Accept?"}}})).unwrap();
+    let error = gateway
+        .decide(
+            &test_node(),
+            request,
+            &test_routes(&[("primary", "test")])[0],
+            8,
+        )
+        .await
+        .expect_err("known failed usage at the ceiling must refuse the retry");
+    assert!(matches!(
+        error,
+        StepError::LocalResourceExhausted {
+            resource: "tokens_total",
+            used: 8,
+            allowed: 8,
+            ..
+        }
+    ));
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+    let failed = events(&dir)
+        .into_iter()
+        .find(|event| event["t"] == "llm_route_failed")
+        .expect("the refused retry's known usage must be durable");
+    assert_eq!(failed["retry_decisions"][0]["action"], "fail_fast");
+    assert_eq!(failed["retry_decisions"][0]["guard"], "admission_rejected");
+    api::RunEvent::from_flat(&failed).expect("the refusal must remain a typed public event");
+    assert_eq!(journal.state().budget.tokens_input, 8);
 }
 
 #[tokio::test]

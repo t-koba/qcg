@@ -215,7 +215,7 @@ impl<'a> LlmGateway<'a> {
         }))
     }
 
-    fn check_pending_budget(
+    pub(super) fn check_pending_budget(
         &self,
         reservations: &LlmReservations,
         pending: PendingReservation,

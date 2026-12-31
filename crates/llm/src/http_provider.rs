@@ -1061,7 +1061,13 @@ impl LlmProvider for HttpProvider {
             let (value, _) = self.send_json(payload, &req.model).await?;
             let response =
                 crate::parse_decision_response(value, self.spec.decision_response_wrapper)?;
-            response.validate(&req)?;
+            // A rejected decision reply was still billed: keep its validated
+            // usage with the failure, as chat terminals do, so the gateway
+            // can settle it instead of treating the attempt as free.
+            if let Err(mut error) = response.validate(&req) {
+                error.failed_usage = Some(Box::new(response.token_usage()));
+                return Err(error);
+            }
             Ok(response)
         })
         .await
@@ -1393,6 +1399,43 @@ mod loopback_stream_tests {
         assert!(
             !completed,
             "{case}: a capped stream must not report completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_decision_response_keeps_validated_usage() {
+        let (base_url, server) = spawn_json_response(
+            r#"{"model":"decision-model","answers":{},"usage":{"input_tokens":7,"output_tokens":3}}"#,
+        );
+        let spec: ProviderSpec = serde_json::from_value(json!({
+            "id": "loopback",
+            "api": "system_one",
+            "base_url": base_url,
+            "retry_attempts": 1,
+            "timeout_seconds": 30,
+        }))
+        .expect("test provider spec should parse");
+        let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+        let request = crate::DecisionRequest {
+            provider: "loopback".into(),
+            model: "decision-model".into(),
+            state: json!({"ready": true}),
+            questions: BTreeMap::from([(
+                "accept".into(),
+                crate::DecisionQuestion::Noul {
+                    instructions: json!("Accept?"),
+                    criteria: None,
+                },
+            )]),
+        };
+        let error = provider
+            .decide(request)
+            .await
+            .expect_err("a decision answer missing a question must fail");
+        server.join().expect("test server must finish");
+        assert_eq!(
+            error.failed_usage.map(|usage| (usage.input, usage.output)),
+            Some((7, 3))
         );
     }
 
