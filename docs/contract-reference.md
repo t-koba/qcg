@@ -315,7 +315,9 @@ Input field fields:
   represented by the convenience fields above. Under qcg's default JSON Schema
   configuration, `format` is an annotation only and is not asserted by the
   server or bundled form; use assertion keywords such as `pattern` when the
-  contract must enforce a value.
+  contract must enforce a value. The bundled form does not execute schema
+  regular expressions, so checks it cannot resolve remain advisory; the server
+  performs final validation before using submitted values.
 - `ui`: renderer-neutral metadata. The bundled Web UI understands `widget`,
   `input_type`, and `rows`; `input_type` selects a browser control and does not
   change server validation. Other clients may define additional keys without

@@ -203,7 +203,7 @@
   let constraintHint = $derived(buildConstraintHint(schema, language));
   let describedBy = $derived([description ? descriptionId : "", constraintHint ? hintId : "", localIssues.length > 0 || rawError ? errorId : "", fileError ? fileErrorId : ""].filter(Boolean).join(" ") || undefined);
   let valueSizeLimit = $derived(valueLimitReached ?? valueNodeCountExceeded(value));
-  let serverPatternNotice = $derived(hasServerPatternConstraint(schema));
+  let serverPatternNotice = $derived(hasServerPatternConstraint(schema) || allIssues.some((issue) => issue.keyword === "server"));
   let atLimit = $derived(schemaNodeCount(schema) > MAX_SCHEMA_NODES || nodeCount >= MAX_SCHEMA_NODES || path.length >= MAX_SCHEMA_DEPTH);
   let usesImplicitList = $derived(canonicalType === "list" && !explicitSchema && ui.widget === undefined);
   let usesImplicitJson = $derived(canonicalType === "json" && !explicitSchema && ui.widget === undefined);
@@ -416,8 +416,11 @@
   function inferBranch(schema: JsonSchema, value: unknown): number {
     const branches = schemaBranches(schema);
     if (branches.length === 0) return 0;
-    const valid = branches.findIndex((branch) => validateSchemaValue(branch, value).length === 0);
-    return valid >= 0 ? valid : 0;
+    const results = branches.map((branch) => validateSchemaValue(branch, value));
+    const valid = results.findIndex((issues) => issues.length === 0);
+    if (valid >= 0) return valid;
+    const possible = results.findIndex((issues) => issues.length > 0 && issues.every((issue) => !isBlockingSchemaIssue(issue)));
+    return possible >= 0 ? possible : 0;
   }
 
   function buildConstraintHint(schema: JsonSchema, language: string): string {

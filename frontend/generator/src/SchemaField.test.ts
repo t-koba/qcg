@@ -54,4 +54,24 @@ describe("SchemaField", () => {
 
     expect(rendered.body).toContain("name: is required");
   });
+
+  it("keeps pattern-constrained union diagnostics advisory", () => {
+    const rendered = render(SchemaField, {
+      props: {
+        schema: {
+          type: "string",
+          oneOf: [{ pattern: "^local:" }, { pattern: "^remote:" }],
+        },
+        value: "local:notes",
+        idPrefix: "schema-pattern-union",
+        language: "en",
+        onValue: () => undefined,
+        onFile: async () => undefined,
+      },
+    });
+
+    expect(rendered.body).toContain("Pattern constraints are validated by the server.");
+    expect(rendered.body).not.toContain("must match exactly one option");
+    expect(rendered.body).not.toContain('role="alert"');
+  });
 });

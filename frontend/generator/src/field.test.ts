@@ -139,13 +139,48 @@ describe("field contracts", () => {
   });
 
   it("does not execute or block on untrusted regular expressions", () => {
-    expect(validateSchemaValue({ type: "string", pattern: "[unterminated" }, "value")).toEqual([]);
-    expect(validateSchemaValue({
+    const patternIssues = validateSchemaValue({ type: "string", pattern: "[unterminated" }, "value");
+    expect(patternIssues.map((issue) => issue.keyword)).toEqual(["server"]);
+    expect(patternIssues.filter(isBlockingSchemaIssue)).toEqual([]);
+    const propertyIssues = validateSchemaValue({
       type: "object",
       patternProperties: { "^(a+)+$": { type: "number" } },
       additionalProperties: false,
-    }, { "a-key": "value" })).toEqual([]);
-    expect(isBlockingSchemaIssue({ path: [], keyword: "server", message: "server validation" })).toBe(false);
+    }, { "a-key": "value" });
+    expect(propertyIssues.map((issue) => issue.keyword)).toEqual(["server"]);
+    expect(propertyIssues.filter(isBlockingSchemaIssue)).toEqual([]);
+  });
+
+  it("keeps combinators advisory when browser-only checks cannot determine a branch", () => {
+    const oneOf = validateSchemaValue({
+      type: "string",
+      oneOf: [{ pattern: "^local:" }, { pattern: "^remote:" }],
+    }, "local:notes");
+    expect(oneOf.map((issue) => issue.keyword)).toEqual(["server"]);
+    expect(oneOf.filter(isBlockingSchemaIssue)).toEqual([]);
+    const anyOf = validateSchemaValue({
+      anyOf: [{ pattern: "^local:" }, { pattern: "^remote:" }],
+    }, "other");
+    expect(anyOf.filter(isBlockingSchemaIssue)).toEqual([]);
+
+    const not = validateSchemaValue({ type: "string", not: { pattern: "^local:" } }, "local:notes");
+    expect(not.map((issue) => issue.keyword)).toEqual(["server"]);
+    const conditional = validateSchemaValue({
+      type: "string",
+      if: { pattern: "^local:" },
+      then: { const: "local:notes" },
+      else: { const: "remote:notes" },
+    }, "remote:notes");
+    expect(conditional.filter(isBlockingSchemaIssue)).toEqual([]);
+    const contains = validateSchemaValue({
+      type: "array",
+      contains: { type: "string", pattern: "^local:" },
+      maxContains: 1,
+    }, ["local:notes", "remote:notes"]);
+    expect(contains.filter(isBlockingSchemaIssue)).toEqual([]);
+
+    const definiteFailure = validateSchemaValue({ oneOf: [{ const: "local" }, { const: "remote" }] }, "other");
+    expect(definiteFailure.some((issue) => isBlockingSchemaIssue(issue) && issue.keyword === "oneOf")).toBe(true);
   });
 
   it("updates nested object and array paths immutably", () => {
@@ -184,7 +219,7 @@ describe("field contracts", () => {
 
   it("validates canonical file values as FileValue objects", () => {
     const fileField = field({ type: "file", required: true });
-    expect(validateInputField(fileField, { name: "config.json", content_base64: "eA==" })).toEqual([]);
+    expect(validateInputField(fileField, { name: "config.json", content_base64: "eA==" }).filter(isBlockingSchemaIssue)).toEqual([]);
     expect(validateInputField(fileField, { name: "../config.json", content_base64: "eA==" }).some((issue) => issue.keyword === "pattern")).toBe(false);
     expect(validateInputField(fileField, { name: "config.json" }).some((issue) => issue.keyword === "oneOf")).toBe(true);
   });

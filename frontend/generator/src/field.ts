@@ -482,7 +482,7 @@ export function validateInputField(field: InputField, value: unknown): SchemaIss
 }
 
 export function validateField(field: InputField, value: unknown): string {
-  const issue = validateInputField(field, value)[0];
+  const issue = validateInputField(field, value).find(isBlockingSchemaIssue);
   return issue ? `${field.id} ${issue.message}` : "";
 }
 
@@ -509,6 +509,7 @@ export function validateSchemaValue(schema: JsonSchema, value: unknown, path: Pa
     const length = [...value].length;
     if (typeof schema.minLength === "number" && length < schema.minLength) issues.push({ path, keyword: "minLength", message: `must contain at least ${schema.minLength} characters` });
     if (typeof schema.maxLength === "number" && length > schema.maxLength) issues.push({ path, keyword: "maxLength", message: `must contain at most ${schema.maxLength} characters` });
+    if (typeof schema.pattern === "string") issues.push(serverValidationIssue(path));
   }
   if (typeof value === "number" && Number.isFinite(value)) {
     if (typeof schema.minimum === "number" && value < schema.minimum) issues.push({ path, keyword: "minimum", message: `must be at least ${schema.minimum}` });
@@ -550,17 +551,25 @@ export function validateSchemaValue(schema: JsonSchema, value: unknown, path: Pa
       }
     }
     if (schema.contains !== undefined) {
-      const matches = value.reduce((count, item, index) => count + (validateSubschema(schema.contains, item, [...path, index], depth + 1, nodes).length === 0 ? 1 : 0), 0);
+      const outcomes = value.map((item, index) => validationState(validateSubschema(schema.contains, item, [...path, index], depth + 1, nodes)));
+      const matches = outcomes.filter((outcome) => outcome === "valid").length;
+      const unknown = outcomes.filter((outcome) => outcome === "unknown").length;
       const minimum = typeof schema.minContains === "number" ? schema.minContains : 1;
       const maximum = typeof schema.maxContains === "number" ? schema.maxContains : Number.POSITIVE_INFINITY;
-      if (matches < minimum || matches > maximum) {
+      if (matches > maximum || matches + unknown < minimum) {
         issues.push({ path, keyword: "contains", message: `must contain between ${minimum} and ${Number.isFinite(maximum) ? maximum : "unlimited"} matching item(s)` });
+      } else if (unknown > 0) {
+        issues.push(serverValidationIssue(path));
       }
     }
   }
   const object = asJsonObject(value);
   if (object) {
     const properties = asJsonObject(schema.properties) || {};
+    const patternSchemas = asJsonObject(schema.patternProperties) || {};
+    if (Object.keys(patternSchemas).length > 0 && Object.keys(object).length > 0) {
+      issues.push(serverValidationIssue(path));
+    }
     const required = Array.isArray(schema.required) ? schema.required.filter((key): key is string => typeof key === "string") : [];
     for (const key of required) {
       if (object[key] === undefined) issues.push({ path: [...path, key], keyword: "required", message: "is required" });
@@ -571,7 +580,6 @@ export function validateSchemaValue(schema: JsonSchema, value: unknown, path: Pa
     }
     for (const [key, item] of Object.entries(object)) {
       if (key in properties) continue;
-      const patternSchemas = asJsonObject(schema.patternProperties) || {};
       // Pattern constraints are evaluated by the backend. Never execute generator-provided
       // regular expressions in the browser or reject a value based on an incomplete match.
       if (Object.keys(patternSchemas).length > 0) continue;
@@ -609,29 +617,44 @@ export function validateSchemaValue(schema: JsonSchema, value: unknown, path: Pa
     }
   }
   if (schema.if !== undefined) {
-    const condition = validateSubschema(schema.if, value, path, depth + 1, nodes).length === 0;
-    const branch = condition ? schema.then : schema.else;
-    if (branch !== undefined) issues.push(...validateSubschema(branch, value, path, depth + 1, nodes));
+    const condition = validationState(validateSubschema(schema.if, value, path, depth + 1, nodes));
+    if (condition === "unknown") {
+      issues.push(serverValidationIssue(path));
+    } else {
+      const branch = condition === "valid" ? schema.then : schema.else;
+      if (branch !== undefined) issues.push(...validateSubschema(branch, value, path, depth + 1, nodes));
+    }
   }
-  if (schema.not !== undefined && validateSubschema(schema.not, value, path, depth + 1, nodes).length === 0) {
-    issues.push({ path, keyword: "not", message: "must not satisfy this schema" });
+  if (schema.not !== undefined) {
+    const outcome = validationState(validateSubschema(schema.not, value, path, depth + 1, nodes));
+    if (outcome === "valid") issues.push({ path, keyword: "not", message: "must not satisfy this schema" });
+    else if (outcome === "unknown") issues.push(serverValidationIssue(path));
   }
   return dedupeIssues(issues);
 }
 
 function validateUnion(branches: unknown[], value: unknown, path: PathSegment[], depth: number, nodes: ValidationBudget, exclusive: boolean): SchemaIssue[] {
-  const results = branches.map((branch) => {
-    return validateSubschema(branch, value, path, depth + 1, nodes);
-  });
-  const matches = results.filter((result) => result.length === 0).length;
-  if ((exclusive && matches !== 1) || (!exclusive && matches === 0)) {
-    const unionIssue = { path, keyword: exclusive ? "oneOf" : "anyOf", message: exclusive ? "must match exactly one option" : "must match at least one option" };
-    if (matches === 0) {
-      return [unionIssue, ...results.flat()];
-    }
-    return [unionIssue];
-  }
-  return [];
+  const results = branches.map((branch) => validateSubschema(branch, value, path, depth + 1, nodes));
+  const outcomes = results.map(validationState);
+  const matches = outcomes.filter((outcome) => outcome === "valid").length;
+  const unknown = outcomes.filter((outcome) => outcome === "unknown").length;
+  const keyword = exclusive ? "oneOf" : "anyOf";
+  const message = exclusive ? "must match exactly one option" : "must match at least one option";
+  const unionIssue = { path, keyword, message };
+  if (exclusive && matches > 1) return [unionIssue];
+  if (!exclusive && matches > 0) return [];
+  if (unknown > 0) return [serverValidationIssue(path)];
+  if ((exclusive && matches === 1) || (!exclusive && matches > 0)) return [];
+  return [unionIssue, ...results.flat()];
+}
+
+function validationState(issues: SchemaIssue[]): "valid" | "invalid" | "unknown" {
+  if (issues.some(isBlockingSchemaIssue)) return "invalid";
+  return issues.length === 0 ? "valid" : "unknown";
+}
+
+function serverValidationIssue(path: PathSegment[]): SchemaIssue {
+  return { path, keyword: "server", message: "requires server validation" };
 }
 
 function validateSubschema(subschema: unknown, value: unknown, path: PathSegment[], depth: number, nodes: ValidationBudget): SchemaIssue[] {
