@@ -305,12 +305,6 @@ pub(super) mod windows_io {
         }
     }
 }
-/// Rename relative to verified immediate parents, not to mutable leaf paths.
-/// As with open_no_follow, ancestors above those parents are a trusted boundary.
-pub(super) fn rename_verified(src: &Utf8Path, dst: &Utf8Path) -> io::Result<()> {
-    rename_from(src, dst, None)
-}
-
 // Keep both original handles live through publication/cleanup to prevent ID reuse.
 // The metadata lock serializes leaf changes; never resolve the parent again after checking it.
 #[cfg(unix)]

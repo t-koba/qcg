@@ -124,12 +124,8 @@ Only then qcg publishes Bound (`prepared: false`) durably before returning a
 launch scope. A Prepared intent never yields a usable scope
 (`binding.scope()` is `None` while `prepared`).
 The root name is `qcg-<sanitized-run-id>-<nonce>`. Normal reads accept only
-v2. Before installing or starting this reader over stored v1 bindings, stop
-all qcg writers and follow the [offline conversion procedure](operations.md#pre-install-host-cgroup-binding-conversion).
-That explicit command rewrites only valid Bound v1 records; typed parsing
-rejects duplicate and unknown fields, `prepared: true`, and invalid identity
-without changing the file or cleaning a cgroup. Older binaries refuse v2
-rather than misreading an intent as cleanup authority.
+v2. A v1, malformed, or mismatched binding is refused without changing the file
+or cleaning a cgroup; qcg provides no converter for its unreleased record forms.
 
 Only permission-checked `trusted_host` commands and host-mode MCP stdio
 payloads attach this scope. Docker/Podman/Incus clients, lifecycle helpers,
@@ -296,7 +292,7 @@ binding checkpoints also inject an error or SIGKILL the owner after root
 creation and validation but before Bound publication. They check byte-identical
 Prepared evidence, candidate identity and occupancy, Prepared scope absence,
 non-destructive refusal, sibling survival, absent-candidate retirement, and
-explicit v1 Bound conversion with duplicate-field refusal.
+strict refusal of v1 bindings without cleanup or file modification.
 Service deletion and GC tests also exercise Prepared refusal before normal
 Bound retirement. The existing delegated harness runs these tests; production
 has no environment-driven checkpoint or failure hook. A separate

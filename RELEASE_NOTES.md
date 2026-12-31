@@ -103,16 +103,12 @@ credential-like values.
 
 ## Upgrade and API
 
-Before upgrading an existing run store, stop its writers and follow the
-[operations guide](docs/operations.md) for required journal-identity,
-run-journal budget and idempotency conversions. Existing v1
-`host-cgroup.json` records require the explicit offline
-`qcg runs migrate-host-cgroup` conversion before the v2-only reader starts;
-malformed, duplicate-field, and legacy `prepared: true` records remain
-fail-closed. The idempotency conversion adds
-missing Ready publication identities and upgrades its index without renewing
-TTL. Older unsupported records are not silently adopted. Release uploads handle
-GitHub-renamed assets and ambiguous publish responses on retry.
+Run journals, journal-identity sidecars, host-cgroup bindings, and durable
+idempotency records use only their current qcg-owned formats. Older or malformed
+records are refused without in-place conversion; qcg provides no commands for
+converting unreleased formats. Keep any such data outside the active store for
+operator handling. Release uploads handle GitHub-renamed assets and ambiguous
+publish responses on retry.
 The HTTP API is documented by
 [OpenAPI](docs/openapi.json); the unused generated TypeScript and Python SDKs
 are no longer shipped. Feature-off MCP and server builds check their normal

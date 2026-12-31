@@ -34,6 +34,7 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DurableIdempotencyRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) binding: Option<ForkPlanBinding>,
@@ -181,13 +182,11 @@ pub(super) use diagnostic::StoreError;
 use diagnostic::StoreIo;
 mod files;
 use files::{
-    AnchoredFile, create_stage, open_lock, open_no_follow, open_read, rename_from, rename_verified,
-    unlink_stage,
+    AnchoredFile, create_stage, open_lock, open_no_follow, open_read, rename_from, unlink_stage,
 };
 mod expiry;
 pub(crate) use expiry::IdempotencySweep;
 pub(super) use expiry::ensure_current;
-pub use expiry::migrate_idempotency_index;
 mod pending;
 use pending::*;
 pub(crate) use pending::{

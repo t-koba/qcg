@@ -336,13 +336,6 @@ JSON event output go to stdout.
   Exact retries return the original record; changed values conflict. `show`,
   `list`, and JSON summaries expose invalidation; `export` includes it in the
   bundle snapshot. There is no un-invalidate. See [operations](operations.md#run-invalidation).
-- `qcg runs migrate-step-budget <id> [--runs-dir dir] [--json]` is an
-  offline, pre-install conversion for older run-entry schemas and missing
-  versioned `step_budget_baseline` records. Stop qcg first and create any
-  missing journal-identity sidecars before running it. Supported schema-1/2
-  identities are rewritten to the current schema; ambiguous modes or budgets
-  are refused unchanged. See
-  [operations](operations.md#pre-install-run-journal-conversion).
 - `qcg runs delete <id> [--runs-dir dir] [--json]` deletes a terminal run
   directory, or discards an inactive direct run paused for input/confirmation.
   It refuses a still-active direct execution owner, including one in another
@@ -536,8 +529,8 @@ auth credentials may remain in the OS keyring. For cleanup guidance, see the
   before bind and CLI execution. The CLI resolves the bundle for `run` except
   `--plan`, `eval`, `runs replay/fork/continue`, and `serve`/`dev`. `models` and
   the
-  non-executing `runs invalidate`, `runs delete`, `runs export`, and
-  `runs migrate-step-budget` commands do not consume daemon policy; service
+  non-executing `runs invalidate`, `runs delete`, and `runs export` commands
+  do not consume daemon policy; service
   construction uses defaults. Unrelated
   commands such as `new` are unaffected. All execution paths receive one
   frozen deployment bundle for engine/MCP execution and cleanup. Create covers

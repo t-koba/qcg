@@ -1235,31 +1235,25 @@ async fn idempotent_start_reuses_run_after_restart() {
     // tasks settle; poll briefly for handoff.
     let restarted = reopen_state(&workspace.join("fixtures/generators"), &runs).await;
     let marker = runs.join("idempotency/.expiry-complete");
-    std::fs::remove_file(&marker).expect("new stores initialize the index");
-    let error = with_state!(start_run, restarted, headers.clone(), Json(request.clone()))
+    let ready_path = std::fs::read_dir(runs.join("idempotency"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".json") && !name.ends_with(".pending.json"))
+        })
+        .expect("the first request published a Ready record");
+    let ready_before = std::fs::read(&ready_path).unwrap();
+    std::fs::remove_file(&marker).expect("simulate an unsupported unmarked store");
+    let error = with_state!(start_run, restarted, headers, Json(request))
         .await
         .expect_err("unmarked stores cannot replay Ready");
     assert_eq!(error.problem.status, 503);
-    assert!(
-        error
-            .problem
-            .detail
-            .contains("qcg runs migrate-idempotency-index")
-    );
-    assert!(crate::migrate_idempotency_index(&runs).unwrap());
-    let retry = with_state!(start_run, restarted, headers, Json(request))
-        .await
-        .expect("retry after restart must reuse the run");
-    assert_eq!(
-        retry.headers().get(header::LOCATION),
-        Some(&first_location),
-        "same key after restart must return the same run"
-    );
-    assert_eq!(
-        run_count(&restarted).await,
-        1,
-        "retry must not create a duplicate run"
-    );
+    assert!(error.problem.detail.contains("idempotency"));
+    assert!(!error.problem.detail.contains("migrate"));
+    assert!(!marker.exists());
+    assert_eq!(std::fs::read(&ready_path).unwrap(), ready_before);
 }
 
 #[tokio::test]

@@ -25,8 +25,7 @@ use cli::package_cmd::{package, sha256_file};
 use cli::plan::print_run_plan;
 use cli::replay::{ReplayRequest, export_run_trace, replay_run};
 use cli::runs_cli::{
-    compare_run_set, compare_runs, directory_scan_limit, list_runs, migrate_host_cgroup,
-    migrate_step_budget, show_costs, show_run,
+    compare_run_set, compare_runs, directory_scan_limit, list_runs, show_costs, show_run,
 };
 use cli::setup::{bundled_generators_root, init_tracing};
 
@@ -676,22 +675,6 @@ async fn run_async() -> Result<std::process::ExitCode> {
                 } else {
                     println!("deleted {id}");
                 }
-            }
-            RunsCommand::MigrateIdempotencyIndex { runs_dir, json } => {
-                let converted = server::migrate_idempotency_index(&runs_dir)?;
-                if json {
-                    println!("{}", serde_json::json!({"converted": converted}));
-                } else if converted {
-                    println!("converted idempotency index");
-                } else {
-                    println!("unchanged: idempotency index already current");
-                }
-            }
-            RunsCommand::MigrateStepBudget { id, runs_dir, json } => {
-                migrate_step_budget(&runs_dir, &id, json)?
-            }
-            RunsCommand::MigrateHostCgroup { id, runs_dir, json } => {
-                migrate_host_cgroup(&runs_dir, &id, json)?
             }
             RunsCommand::Export {
                 id,

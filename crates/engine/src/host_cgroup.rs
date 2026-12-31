@@ -222,11 +222,15 @@ pub fn load_host_binding(
     let Some(bytes) = read_binding_bytes(meta_dir)? else {
         return Ok(None);
     };
-    let binding: HostCgroupBinding = serde_json::from_slice(&bytes)?;
+    let binding: HostCgroupBinding = serde_json::from_slice(&bytes).map_err(|error| {
+        HostCgroupError::identity(format!(
+            "meta/{HOST_CGROUP_BINDING_FILE} is not a valid current record: {error}"
+        ))
+    })?;
     if binding.version != HOST_CGROUP_BINDING_VERSION {
-        return Err(HostCgroupError::identity(
-            "unsupported host-cgroup binding version; convert it offline before use",
-        ));
+        return Err(HostCgroupError::identity(format!(
+            "meta/{HOST_CGROUP_BINDING_FILE} has an unsupported version; refusing without modification"
+        )));
     }
     Ok(Some(binding))
 }
@@ -237,9 +241,9 @@ fn read_binding_bytes(meta_dir: &Utf8Path) -> Result<Option<Vec<u8>>, HostCgroup
     // is authoritative against leaf replacement between this check and open.
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
-            return Err(HostCgroupError::identity(
-                "host-cgroup binding is not a regular file",
-            ));
+            return Err(HostCgroupError::identity(format!(
+                "meta/{HOST_CGROUP_BINDING_FILE} is not a regular file"
+            )));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -258,126 +262,18 @@ fn read_binding_bytes(meta_dir: &Utf8Path) -> Result<Option<Vec<u8>>, HostCgroup
         Err(error) => return Err(error.into()),
     };
     if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_BINDING_BYTES {
-        return Err(HostCgroupError::identity(
-            "host-cgroup binding is not a bounded regular file",
-        ));
+        return Err(HostCgroupError::identity(format!(
+            "meta/{HOST_CGROUP_BINDING_FILE} is not a bounded regular file"
+        )));
     }
     let mut bytes = Vec::new();
     file.take(MAX_BINDING_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_BINDING_BYTES {
-        return Err(HostCgroupError::identity(
-            "host-cgroup binding exceeds schema bound",
-        ));
+        return Err(HostCgroupError::identity(format!(
+            "meta/{HOST_CGROUP_BINDING_FILE} exceeds its schema bound"
+        )));
     }
     Ok(Some(bytes))
-}
-
-/// Converts one legacy v1 binding offline on Linux. Stop every qcg writer
-/// first; this operation validates and atomically rewrites the record but
-/// never cleans a cgroup. Returns `false` when absent or already current.
-pub fn migrate_host_binding(
-    meta_dir: &Utf8Path,
-    expected_run_id: &str,
-) -> Result<bool, HostCgroupError> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (meta_dir, expected_run_id);
-        Err(HostCgroupError::identity(
-            "host-cgroup binding migration is Linux-only",
-        ))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Some(bytes) = read_binding_bytes(meta_dir)? else {
-            return Ok(false);
-        };
-        let stored: HostCgroupBindingMigrationRecord = serde_json::from_slice(&bytes)?;
-        if stored.run_id != expected_run_id {
-            return Err(HostCgroupError::identity(
-                "host-cgroup binding belongs to another run; refusing migration",
-            ));
-        }
-        let migrate = stored.version == 1;
-        let binding = stored.into_current()?;
-        validate_binding_record(&binding, expected_run_id)?;
-        if migrate {
-            write_binding_atomically(meta_dir, &binding)?;
-        }
-        Ok(migrate)
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostCgroupBindingMigrationRecord {
-    version: u32,
-    run_id: String,
-    nonce: String,
-    delegated_parent: PathBuf,
-    run_root: PathBuf,
-    boot_id: String,
-    #[serde(default, deserialize_with = "deserialize_present_bool")]
-    prepared: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_bool")]
-    cleaned: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_bool")]
-    empty_confirmed: Option<bool>,
-}
-
-#[cfg(target_os = "linux")]
-fn deserialize_present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    <bool as serde::Deserialize>::deserialize(deserializer).map(Some)
-}
-
-#[cfg(target_os = "linux")]
-impl HostCgroupBindingMigrationRecord {
-    fn into_current(self) -> Result<HostCgroupBinding, HostCgroupError> {
-        let (prepared, cleaned, empty_confirmed) = match self.version {
-            1 => {
-                if self.prepared == Some(true) {
-                    return Err(HostCgroupError::identity(
-                        "legacy host-cgroup binding claims Prepared; refusing",
-                    ));
-                }
-                (
-                    false,
-                    self.cleaned.unwrap_or(false),
-                    self.empty_confirmed.unwrap_or(false),
-                )
-            }
-            HOST_CGROUP_BINDING_VERSION => (
-                self.prepared.ok_or_else(|| {
-                    HostCgroupError::identity("current host-cgroup binding lacks prepared")
-                })?,
-                self.cleaned.ok_or_else(|| {
-                    HostCgroupError::identity("current host-cgroup binding lacks cleaned")
-                })?,
-                self.empty_confirmed.ok_or_else(|| {
-                    HostCgroupError::identity("current host-cgroup binding lacks empty_confirmed")
-                })?,
-            ),
-            _ => {
-                return Err(HostCgroupError::identity(
-                    "unsupported host-cgroup binding version; refusing",
-                ));
-            }
-        };
-        Ok(HostCgroupBinding {
-            version: HOST_CGROUP_BINDING_VERSION,
-            run_id: self.run_id,
-            nonce: self.nonce,
-            delegated_parent: self.delegated_parent,
-            run_root: self.run_root,
-            boot_id: self.boot_id,
-            prepared,
-            cleaned,
-            empty_confirmed,
-        })
-    }
 }
 
 /// Binds and records a unique run root before launch; disabled returns `None`.
@@ -493,9 +389,9 @@ fn write_binding_atomically(
     let path = binding_path(meta_dir);
     let contents = serde_json::to_vec_pretty(binding)?;
     if contents.len() as u64 > MAX_BINDING_BYTES {
-        return Err(HostCgroupError::identity(
-            "host-cgroup binding exceeds schema bound",
-        ));
+        return Err(HostCgroupError::identity(format!(
+            "meta/{HOST_CGROUP_BINDING_FILE} exceeds its schema bound"
+        )));
     }
     let tmp = meta_dir.join(format!(
         ".{HOST_CGROUP_BINDING_FILE}.tmp-{}",
@@ -842,7 +738,7 @@ fn read_occupancy(root: &Path) -> Result<bool, HostCgroupError> {
 }
 
 /// Applies race-free self-placement before a std command starts its payload.
-/// Must be called before `spawn`; post-spawn migration is never the boundary.
+/// Must be called before `spawn`; moving a process after spawn is never the boundary.
 #[cfg(target_os = "linux")]
 pub fn apply_scope_to_std_command(
     command: &mut std::process::Command,
@@ -1088,8 +984,9 @@ mod identity_tests {
         std::fs::write(&path, b"{invalid json").unwrap();
         let error = load_host_binding(&meta).unwrap_err();
         assert!(
-            matches!(&error, HostCgroupError::Json(_)),
-            "malformed json: expected Json refusal, got {error}"
+            matches!(&error, HostCgroupError::Identity(_))
+                && error.to_string().contains("host-cgroup.json"),
+            "malformed json names the refused record: {error}"
         );
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
@@ -1097,6 +994,19 @@ mod identity_tests {
             matches!(load_host_binding(&meta), Err(HostCgroupError::Identity(_))),
             "directory leaf"
         );
+        std::fs::remove_dir(&path).unwrap();
+        let mut older = serde_json::to_value(fixture(&meta)).unwrap();
+        older["version"] = serde_json::json!(1);
+        older.as_object_mut().unwrap().remove("prepared");
+        let older_bytes = serde_json::to_vec(&older).unwrap();
+        std::fs::write(&path, &older_bytes).unwrap();
+        let error = load_host_binding(&meta).unwrap_err();
+        assert!(
+            matches!(&error, HostCgroupError::Identity(_))
+                && error.to_string().contains("host-cgroup.json"),
+            "unsupported record names the refused file: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), older_bytes);
         std::fs::remove_dir_all(meta).unwrap();
     }
 

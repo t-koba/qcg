@@ -122,14 +122,16 @@ fn prepared_absent_candidate_retires_only_after_identity_validation() {
     let scope = bind_host_cgroup(&config, &meta, "run").unwrap().unwrap();
     assert_ne!(scope.run_root, binding.run_root);
     assert!(!load_host_binding(&meta).unwrap().unwrap().prepared);
-    // A valid legacy v1 binding requires explicit migration before retirement.
-    let mut legacy = serde_json::to_value(load_host_binding(&meta).unwrap().unwrap()).unwrap();
-    legacy["version"] = serde_json::json!(1);
-    legacy.as_object_mut().unwrap().remove("prepared");
-    std::fs::write(binding_path(&meta), serde_json::to_vec(&legacy).unwrap()).unwrap();
-    assert!(load_host_binding(&meta).is_err());
-    assert!(migrate_host_binding(&meta, "run").unwrap());
-    retire_host_scope(&meta, &scope).unwrap();
+    // Older qcg-owned records are refused without a cleanup or rewrite path.
+    let mut older = serde_json::to_value(load_host_binding(&meta).unwrap().unwrap()).unwrap();
+    older["version"] = serde_json::json!(1);
+    older.as_object_mut().unwrap().remove("prepared");
+    let older_bytes = serde_json::to_vec(&older).unwrap();
+    std::fs::write(binding_path(&meta), &older_bytes).unwrap();
+    let error = load_host_binding(&meta).unwrap_err();
+    assert!(error.to_string().contains("host-cgroup.json"));
+    assert!(retire_host_scope(&meta, &scope).is_err());
+    assert_eq!(std::fs::read(binding_path(&meta)).unwrap(), older_bytes);
     std::fs::remove_dir_all(meta).unwrap();
 }
 

@@ -74,9 +74,9 @@ The default `--run-store exclusive` takes one filesystem lock on `--runs-dir`.
 `--run-store shared-filesystem` allows multiple services on storage with
 coherent file reads and reliable advisory locking. The runs directory is
 [QCG-managed](operations.md#production-topology); do not manually change its
-contents except for the [offline pre-install journal identity
-conversion](operations.md#pre-install-journal-identity-conversion). Reads refuse
-the `pre-sidecar` form by name.
+contents. Reads require the current journal identity and journal schema;
+missing or unsupported records are refused without modification, and qcg has no
+in-product converter for earlier experimental forms.
 A run-level lease admits exactly one executor;
 services rescan every `SHARED_RESCAN_SECS` (5 seconds by default) to recover
 work after an owner exits, and SSE
@@ -326,19 +326,12 @@ ambiguous evidence and existing indeterminate-operation refusals remain.
 An expired lease does not authorize takeover while its gate is held, and a
 released OS lock is not proof of power-loss durability.
 
-Legacy Pending JSON without an operation ID remains readable for live-peer
-waiting, but **expired adoption fails closed and retains the evidence** rather
-than inventing an identity. Stop and join **all** old peers and their in-flight
-writers before upgrading a shared store, and upgrade every writer before
-resuming. Reconcile legacy Pending operations and their associated runs under
-quiescence before manually resolving their records; do not simply delete them
-or manufacture IDs to unblock retries. Mixed-version writers are unsupported:
-older pre-fence binaries neither preserve these IDs nor honor execution gates;
-first-byte-shard binaries use a different gate namespace and cannot coordinate
-with exact-key gates. Stop every peer before either upgrade or rollback. Under
-quiescence, obsolete `.execution-XX.lock` shard files may be removed; never
-remove live protocol coordination files. Ready format and TTL are unchanged.
-Keep runs-directory ancestry trusted and unchanged.
+Pending records require the current operation identity, owner, generation, and
+record shape. Older or malformed records are refused and retained; qcg does not
+invent identities or convert prior internal formats. Use one current qcg build
+for every writer sharing a store, and stop all peers before upgrading or rolling
+back. Keep runs-directory ancestry trusted and unchanged; never remove live
+coordination files.
 
 Ready expires when the wall clock reaches its persisted creation second plus
 `IDEMPOTENCY_TTL_SECS` (the cutoff is inclusive). Replay never renews it.
@@ -390,16 +383,13 @@ its in-flight blocking pass; joining that wrapper does not prove the pass ended.
 Each Ready publication first persists an expiry-index entry under that lock.
 The index identifies the exact publication, including a fresh publication UUID,
 so obsolete work cannot delete a replacement even if its generation restarts.
-New empty stores initialize automatically. Without the current
-`idempotency/.expiry-complete` marker, existing stores refuse keyed requests
-(503) and maintenance. Stop all peers and run
-`qcg runs migrate-idempotency-index --runs-dir <path>` offline. The
-conversion gives older Ready records a publication UUID without changing their
-creation time or TTL; current records remain byte-for-byte unchanged. It also
-retires validated old expiry work for absent or replaced Ready records. Repair
-corrupt or misplaced Ready records or expiry entries and retry before
-restarting. Maintenance traverses only bounded due index work, not all Ready
-files, even after restart.
+New empty stores initialize automatically. Existing stores require the current
+`idempotency/.expiry-complete` marker and current Ready/Pending records. Missing
+or unsupported markers and noncurrent records make keyed requests fail with
+503 and maintenance refuse the store; records remain unchanged and qcg provides
+no conversion command. Keep unsupported data outside an active store for
+operator handling. Maintenance traverses only bounded due index work, not all
+Ready files, even after restart.
 Retirement attempts are
 bounded at twice the entry budget, and radix traversal/pruning at 256 steps per
 budget slot (the u64 index has sixteen hex levels). Cursors resume across passes.
@@ -413,17 +403,13 @@ removes and directory-syncs a Pending matching its key, digest, run ID and
 generation. This resolves leftover claims, not ambiguous effects: mismatched,
 corrupt or unreadable Pending evidence remains, regardless of age. Pending is
 never deleted solely because it expired; unexpired Ready remains untouched.
-Do not mix pre-index writers with index-aware servers in one store.
+All writers sharing a store must use the current qcg record format.
 
 Exact generated staging temps live separately and have an independent budget
 of at most `IDEMPOTENCY_SWEEP_MAX_ENTRIES` yielded temp entries per pass; Ready
-keys cannot consume it. Legacy regular staging temps move there during migration;
-exact generated legacy symlinks are instead unlinked in place without opening or
-following their targets (including Windows file/directory symlinks). This is safe
-within the shared-lock, trusted runs-directory boundary: staging leaves are
-expendable, their exact generated names are checked, and their ancestry must not
-be mutated by uncoordinated actors. Ordinary record opens still reject symlinks
-and reparse points. Regular temps require verified age of at least 60 seconds;
+keys cannot consume it. Only current generated `.temps` files are eligible
+for cleanup; ordinary record opens reject symlinks and reparse points. Regular
+temps require verified age of at least 60 seconds;
 exact generated staging symlinks are unlinked without following them. Unknown
 names remain untouched.
 Maintenance failures are warned and retryable evidence is retained; maintenance

@@ -639,7 +639,7 @@ impl LocalService {
         let store = self.inner.read_store.clone();
         self.blocking_read(move || {
             // Open before requiring an identity: an absent journal has no
-            // tail, whereas an existing pre-sidecar journal is invalid.
+            // tail, whereas an existing journal without a current identity record is invalid.
             let view = match store.read(&directory) {
                 Err(ServiceError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(None);

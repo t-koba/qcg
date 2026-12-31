@@ -201,23 +201,6 @@ fn expiry_path(runs: &Utf8PathBuf, created_at: u64, bytes: &[u8]) -> Utf8PathBuf
     radix_path(&expiry_root(runs), created_at).join(hex::encode(Sha256::digest(bytes)))
 }
 
-fn remove_legacy_work(
-    runs: &Utf8PathBuf,
-    record: &DurableIdempotencyRecord,
-    bytes: &[u8],
-) -> Result<(), StoreError> {
-    let path = expiry_path(runs, record.created_at_unix, bytes);
-    match read_optional_file(&path)? {
-        Some(indexed) if indexed == bytes => {
-            fs::remove_file(&path).at("remove_file", &path)?;
-            sync_store_dir(path.parent().unwrap())?;
-        }
-        Some(_) => return Err(identity_mismatch(&path)),
-        None => {}
-    }
-    Ok(())
-}
-
 pub(super) fn register(runs: &Utf8PathBuf, bytes: &[u8]) -> Result<(), StoreError> {
     let record: DurableIdempotencyRecord = parse_record(&idempotency_dir(runs), bytes)?;
     super::require_publication_id(&idempotency_path(runs, &record.key), &record)?;
@@ -259,24 +242,16 @@ fn key_hash_mismatch(path: &Utf8Path) -> StoreError {
     StoreError::invalid("validate_ready", path, "key_hash_mismatch")
 }
 const CURRENT_INDEX_VERSION: &[u8] = b"2";
-const PREVIOUS_INDEX_VERSION: &[u8] = b"1";
 const EXPIRY_RADIX_DEPTH: usize = 16;
-
-const MIGRATION_REQUIRED: &str = concat!(
-    "offline conversion required: stop all qcg writers, then run ",
-    "qcg runs migrate-idempotency-index --runs-dir <runs-dir>"
-);
 
 fn complete(runs: &Utf8PathBuf) -> Result<bool, StoreError> {
     let marker = idempotency_dir(runs).join(".expiry-complete");
     match read_optional_file(&marker)? {
         Some(bytes) if bytes == CURRENT_INDEX_VERSION => Ok(true),
-        // Version 1 indexed legacy Ready bytes; only the offline converter may accept it.
-        Some(bytes) if bytes == PREVIOUS_INDEX_VERSION => Ok(false),
         Some(_) => Err(StoreError::invalid(
             "validate_marker",
             &marker,
-            "invalid_migration_marker",
+            "unsupported_index_version",
         )),
         None => Ok(false),
     }
@@ -306,178 +281,19 @@ fn ensure_current_locked(runs: &Utf8PathBuf) -> Result<(), StoreError> {
     // Prove emptiness under the metadata lock, not from a racy pre-create check.
     // At most two entries: the lock itself and the first sign of existing state.
     for entry in fs::read_dir(&dir).at("read_dir", &dir)? {
-        if entry.at("read_entry", &dir)?.file_name() != ".idempotency.lock" {
+        let path = Utf8PathBuf::from_path_buf(entry.at("read_entry", &dir)?.path())
+            .map_err(|_| StoreError::invalid("read_entry", &dir, "non_utf8"))?;
+        if path.file_name() != Some(".idempotency.lock") {
             return Err(StoreError::invalid(
                 "require_index",
-                &dir,
-                MIGRATION_REQUIRED,
+                &path,
+                "unsupported_idempotency_store_record",
             ));
         }
     }
     publish(runs, &dir.join(".expiry-complete"), CURRENT_INDEX_VERSION)
 }
 
-/// Parse a Ready record written before publication ids. The placeholder only
-/// completes the shape; the normalized value is returned when it was inserted.
-fn parse_legacy_ready(
-    path: &Utf8Path,
-    bytes: &[u8],
-    publication_id: impl FnOnce() -> String,
-) -> Result<(DurableIdempotencyRecord, Option<serde_json::Value>), StoreError> {
-    let mut value: serde_json::Value = parse_record(path, bytes)?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
-    let legacy = !object.contains_key("publication_id");
-    if legacy {
-        object.insert("publication_id".into(), publication_id().into());
-    }
-    let record: DurableIdempotencyRecord = serde_json::from_value(value.clone())
-        .map_err(|_| StoreError::invalid("parse_record", path, "invalid_json_record"))?;
-    Ok((record, legacy.then_some(value)))
-}
-
-fn validate_legacy_expiry_leaf(runs: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
-    let bytes = required_bytes(path)?;
-    // A local placeholder validates the former record shape; it is never stored.
-    let (record, legacy) = parse_legacy_ready(path, &bytes, || uuid::Uuid::nil().to_string())?;
-    if expiry_path(runs, record.created_at_unix, &bytes) != *path {
-        return Err(identity_mismatch(path));
-    }
-    if legacy.is_none() {
-        return super::require_publication_id(path, &record);
-    }
-    let ready = idempotency_path(runs, &record.key);
-    match read_optional_file(&ready)? {
-        Some(current) if current == bytes => Err(StoreError::invalid(
-            "migrate_expiry",
-            path,
-            "legacy_ready_not_converted",
-        )),
-        Some(_) | None => remove_legacy_work(runs, &record, &bytes),
-    }
-}
-
-fn scan_legacy_expiry_branch(
-    runs: &Utf8PathBuf,
-    dir: &Utf8PathBuf,
-    depth: usize,
-) -> Result<(), StoreError> {
-    for entry in fs::read_dir(dir).at("read_dir", dir)? {
-        let entry = entry.at("read_entry", dir)?;
-        let path = Utf8PathBuf::from_path_buf(entry.path())
-            .map_err(|_| StoreError::invalid("read_entry", dir, "non_utf8"))?;
-        let name = path.file_name().unwrap_or_default();
-        let meta = fs::symlink_metadata(&path).at("symlink_metadata", &path)?;
-        if depth < EXPIRY_RADIX_DEPTH
-            && meta.is_dir()
-            && matches!(name.as_bytes(), [b'0'..=b'9' | b'a'..=b'f'])
-        {
-            scan_legacy_expiry_branch(runs, &path, depth + 1)?;
-        } else if depth == EXPIRY_RADIX_DEPTH && meta.is_file() {
-            validate_legacy_expiry_leaf(runs, &path)?;
-        } else {
-            return Err(StoreError::invalid(
-                "migrate_expiry",
-                &path,
-                "invalid_radix_entry",
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn migrate_legacy_expiry(runs: &Utf8PathBuf) -> Result<(), StoreError> {
-    let root = expiry_root(runs);
-    match fs::symlink_metadata(&root) {
-        Ok(meta) if meta.is_dir() => scan_legacy_expiry_branch(runs, &root, 0),
-        Ok(_) => Err(StoreError::invalid(
-            "migrate_expiry",
-            &root,
-            "invalid_radix_root",
-        )),
-        Err(error) if error.kind() == NotFound => Ok(()),
-        Err(error) => Err(StoreError::io("symlink_metadata", &root, error)),
-    }
-}
-
-/// Offline conversion. Returns false if the store was already current.
-pub fn migrate_idempotency_index(runs: &Utf8Path) -> anyhow::Result<bool> {
-    migrate(&runs.to_owned()).map_err(|e| anyhow::anyhow!("{} at {}: {e}", e.operation, e.path))
-}
-
-fn migrate(runs: &Utf8PathBuf) -> Result<bool, StoreError> {
-    let _lock = acquire_idempotency_lock(runs)?;
-    if complete(runs)? {
-        return Ok(false);
-    }
-    let dir = idempotency_dir(runs);
-    let temps = temp_dir(runs)?;
-    for entry in fs::read_dir(&dir).at("read_dir", &dir)? {
-        if let Ok(path) = Utf8PathBuf::from_path_buf(entry.at("read_entry", &dir)?.path()) {
-            discover(runs, &temps, &path)?;
-        }
-    }
-    migrate_legacy_expiry(runs)?;
-    publish(runs, &dir.join(".expiry-complete"), CURRENT_INDEX_VERSION)?;
-    Ok(true)
-}
-fn discover(runs: &Utf8PathBuf, temps: &Utf8PathBuf, path: &Utf8PathBuf) -> Result<(), StoreError> {
-    let name = path.file_name().unwrap();
-    let ready = name.strip_suffix(".json").is_some_and(canonical_key_hash);
-    if !ready && !generated_temp(name) {
-        return Ok(());
-    }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(StoreError::io("symlink_metadata", path, e)),
-    };
-    if ready {
-        let mut bytes = required_bytes(path)?;
-        let (record, legacy) =
-            parse_legacy_ready(path, &bytes, || uuid::Uuid::now_v7().to_string())?;
-        if idempotency_path(runs, &record.key) != *path {
-            return Err(key_hash_mismatch(path));
-        }
-        if let Some(legacy) = legacy {
-            remove_legacy_work(runs, &record, &bytes)?;
-            bytes = encode_json(&legacy, path, "serialize_ready")?;
-            publish(runs, path, &bytes)?;
-        }
-        super::require_publication_id(path, &record)?;
-        register(runs, &bytes)?;
-    } else if meta.file_type().is_symlink() {
-        // Exact generated staging leaves under locked, trusted runs-dir ancestry:
-        // unlink never follows the leaf; no target content or identity is trusted.
-        #[cfg(windows)]
-        if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) {
-            fs::remove_dir(path).at("remove_dir", path)?;
-        } else {
-            fs::remove_file(path).at("remove_file", path)?;
-        }
-        #[cfg(not(windows))]
-        fs::remove_file(path).at("remove_file", path)?;
-        sync_store_dir(&idempotency_dir(runs))?;
-    } else if meta.is_file() {
-        let target = temps.join(name);
-        match fs::symlink_metadata(&target) {
-            Ok(_) => {
-                return Err(StoreError::invalid(
-                    "migrate_temp",
-                    &target,
-                    "temp_collision",
-                ));
-            }
-            Err(e) if e.kind() == NotFound => {}
-            Err(e) => return Err(StoreError::io("symlink_metadata", &target, e)),
-        }
-        super::rename_verified(path, &target).at("rename", &target)?;
-        sync_store_dir(temps)?;
-        sync_store_dir(&idempotency_dir(runs))?;
-    }
-    Ok(())
-}
 #[derive(Debug, Default)]
 struct DueCursor {
     branches: Vec<(Utf8PathBuf, usize)>,
@@ -600,6 +416,32 @@ mod tests {
         runs
     }
 
+    #[test]
+    fn unsupported_store_versions_are_refused_without_rewrite() {
+        let runs = runs();
+        let dir = idempotency_dir(&runs);
+        let marker = dir.join(".expiry-complete");
+        fs::write(&marker, b"1").unwrap();
+        let error = ensure_current(&runs, true).unwrap_err();
+        assert_eq!(error.file(), Some(".expiry-complete"));
+        assert_eq!(fs::read(&marker).unwrap(), b"1");
+
+        fs::remove_file(&marker).unwrap();
+        let path = dir.join(format!("{}.json", "a".repeat(64)));
+        let old = br#"{"key":"old","generation":1}"#;
+        fs::write(&path, old).unwrap();
+        let error = ensure_current(&runs, true).unwrap_err();
+        assert_eq!(error.file(), path.file_name());
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported_idempotency_store_record")
+        );
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert!(!marker.exists());
+        fs::remove_dir_all(runs).unwrap();
+    }
+
     fn ready(runs: &Utf8PathBuf, key: &str, created: u64, indexed: bool) -> Utf8PathBuf {
         let record = DurableIdempotencyRecord {
             binding: None,
@@ -616,19 +458,6 @@ mod tests {
         }
         let path = idempotency_path(runs, key);
         fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    fn legacy_ready(runs: &Utf8PathBuf, key: &str, created: u64) -> Utf8PathBuf {
-        let path = idempotency_path(runs, key);
-        let old_record = serde_json::json!({
-            "key": key,
-            "digest": "digest",
-            "run_id": "run",
-            "created_at_unix": created,
-            "generation": 1
-        });
-        fs::write(&path, serde_json::to_vec(&old_record).unwrap()).unwrap();
         path
     }
 
@@ -704,9 +533,10 @@ mod tests {
             format!(r#"{{"generation":"{private}"}}"#),
         )
         .unwrap();
-        let (_, logs) = capture_logs(|| migrate(&runs).unwrap_err().warn_maintenance());
+        let (_, logs) =
+            capture_logs(|| ensure_current(&runs, true).unwrap_err().warn_maintenance());
         assert!(
-            logs.contains("parse_record") && !logs.contains(private),
+            logs.contains("unsupported_idempotency_store_record") && !logs.contains(private),
             "{logs}"
         );
         fs::remove_dir_all(runs).unwrap();
@@ -872,145 +702,6 @@ mod tests {
     }
 
     #[test]
-    fn offline_conversion_normalizes_old_ready_and_resumes_bounded_expiry() {
-        let runs = runs();
-        let ttl = Duration::from_secs(10);
-        let old: Vec<_> = (0..5)
-            .map(|i| legacy_ready(&runs, &format!("old-{i}"), 90))
-            .collect();
-        let old_bytes: Vec<_> = old.iter().map(fs::read).collect::<Result<_, _>>().unwrap();
-        let live = ready(&runs, "live", 91, false);
-        let sweep = IdempotencySweep::new(Duration::from_secs(60), 2);
-        let stop = CancellationToken::new();
-        let root = expiry_root(&runs);
-        let marker = idempotency_dir(&runs).join(".expiry-complete");
-        fs::write(&marker, PREVIOUS_INDEX_VERSION).unwrap();
-        let bytes = fs::read(&live).unwrap();
-        let partial = expiry_path(&runs, 90, &old_bytes[0]);
-        fs::create_dir_all(partial.parent().unwrap()).unwrap();
-        fs::write(&partial, &old_bytes[0]).unwrap();
-        let corrupt_index = expiry_path(&runs, 90, &old_bytes[1]);
-        fs::create_dir_all(corrupt_index.parent().unwrap()).unwrap();
-        fs::write(&corrupt_index, b"misplaced index contents").unwrap();
-        let crashed_ready = legacy_ready(&runs, "crash-left", 89);
-        let crashed_bytes = fs::read(&crashed_ready).unwrap();
-        let crashed_work = expiry_path(&runs, 89, &crashed_bytes);
-        fs::create_dir_all(crashed_work.parent().unwrap()).unwrap();
-        fs::write(&crashed_work, &crashed_bytes).unwrap();
-        fs::remove_file(crashed_ready).unwrap();
-        let replaced_bytes = serde_json::to_vec(&serde_json::json!({
-            "key": "live",
-            "digest": "previous-digest",
-            "run_id": "previous-run",
-            "created_at_unix": 90,
-            "generation": 1
-        }))
-        .unwrap();
-        let replaced_work = expiry_path(&runs, 90, &replaced_bytes);
-        fs::create_dir_all(replaced_work.parent().unwrap()).unwrap();
-        fs::write(&replaced_work, &replaced_bytes).unwrap();
-        assert_eq!(
-            ensure_current(&runs, true).unwrap_err().to_string(),
-            MIGRATION_REQUIRED
-        );
-        assert!(sweep.pass_at(&runs, ttl, || Ok(100), &stop).is_err());
-        {
-            let _lock = acquire_idempotency_lock(&runs).unwrap();
-            assert!(reap(&runs, &partial, 100, ttl).is_err());
-        }
-        assert!(migrate_idempotency_index(&runs).is_err());
-        assert_eq!(fs::read(&old[1]).unwrap(), old_bytes[1]);
-        assert_eq!(fs::read(&crashed_work).unwrap(), crashed_bytes);
-        assert_eq!(fs::read(&replaced_work).unwrap(), replaced_bytes);
-        assert_eq!(
-            fs::read(&corrupt_index).unwrap(),
-            b"misplaced index contents"
-        );
-        fs::remove_file(&corrupt_index).unwrap();
-        assert!(migrate_idempotency_index(&runs).unwrap());
-        assert!(!partial.exists(), "legacy partial-index work is replaced");
-        assert!(!crashed_work.exists(), "crash-left legacy work is retired");
-        assert!(!replaced_work.exists(), "replaced legacy work is retired");
-        assert_eq!(fs::read(&live).unwrap(), bytes);
-        let normalized: Vec<_> = old.iter().map(fs::read).collect::<Result<_, _>>().unwrap();
-        let mut publication_ids = std::collections::HashSet::new();
-        for (i, (path, converted)) in old.iter().zip(&normalized).enumerate() {
-            let record: DurableIdempotencyRecord = serde_json::from_slice(converted).unwrap();
-            assert_eq!(record.key, format!("old-{i}"));
-            assert_eq!(record.digest, "digest");
-            assert_eq!(record.run_id, "run");
-            assert_eq!(record.created_at_unix, 90);
-            assert_eq!(record.generation, 1);
-            assert!(publication_ids.insert(record.publication_id));
-            assert!(path.exists());
-        }
-        assert_eq!(index_files(&root).len(), 6);
-        assert!(!migrate_idempotency_index(&runs).unwrap());
-        fs::write(&marker, PREVIOUS_INDEX_VERSION).unwrap();
-        assert!(migrate_idempotency_index(&runs).unwrap());
-        assert!(!migrate_idempotency_index(&runs).unwrap());
-        assert_eq!(
-            old.iter()
-                .map(fs::read)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap(),
-            normalized
-        );
-        assert_eq!(fs::read(&live).unwrap(), bytes);
-        assert_eq!(index_files(&root).len(), 6);
-        // A completed migration never re-reads unrelated Ready keys.
-        let foreign = idempotency_dir(&runs).join(format!("{}.json", "a".repeat(64)));
-        fs::write(&foreign, b"not json").unwrap();
-        assert_eq!(sweep.pass_at(&runs, ttl, || Ok(100), &stop).unwrap(), 2);
-        assert_eq!(old.iter().filter(|p| !p.exists()).count(), 2);
-        drop(sweep);
-        let restart = IdempotencySweep::new(Duration::from_secs(60), 2);
-        assert_eq!(restart.pass_at(&runs, ttl, || Ok(100), &stop).unwrap(), 2);
-        assert_eq!(restart.pass_at(&runs, ttl, || Ok(100), &stop).unwrap(), 1);
-        assert!(old.iter().all(|p| !p.exists()));
-        assert!(live.exists());
-        assert!(
-            load_durable_ready_result(&runs, "live", Duration::from_secs(u64::MAX))
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(index_files(&root).len(), 1);
-        assert_eq!(sweep_at(&restart, &runs, ttl, 101).unwrap(), 1);
-        assert!(index_files(&root).is_empty());
-        assert_eq!(fs::read(&foreign).unwrap(), b"not json");
-        fs::remove_dir_all(runs).unwrap();
-    }
-
-    #[tokio::test]
-    async fn resident_progress_needs_no_claim_and_joins_on_cancellation() {
-        let runs = runs();
-        let first = ready(&runs, "old-1", 0, true);
-        let second = ready(&runs, "old-2", 0, true);
-        let sweep = Arc::new(IdempotencySweep::new(Duration::from_millis(1), 1));
-        let stop = CancellationToken::new();
-        let future = sweep.run(runs.clone(), Duration::from_secs(1), stop.clone());
-        tokio::pin!(future);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                tokio::select! {
-                    _ = &mut future => panic!("resident stopped before cancellation"),
-                    _ = tokio::task::yield_now() => {}
-                }
-                // A one-entry budget requires a later resident pass as well
-                // as startup. Both timestamps are controlled, already due.
-                if !first.exists() && !second.exists() {
-                    break;
-                }
-            }
-            stop.cancel();
-            future.await;
-        })
-        .await
-        .unwrap();
-        fs::remove_dir_all(runs).unwrap();
-    }
-
-    #[test]
     fn stale_work_cannot_delete_replacement_even_with_generation_and_time_reuse() {
         let runs = runs();
         let path = ready(&runs, "key", 90, true);
@@ -1032,15 +723,7 @@ mod tests {
         let runs = runs();
         let sweep = IdempotencySweep::new(Duration::from_secs(60), 4);
         let ttl = Duration::from_secs(10);
-        let bad = idempotency_path(&runs, "bad");
-        fs::write(&bad, b"broken").unwrap();
-        let ready_path = legacy_ready(&runs, "old", 90);
-        fs::remove_file(idempotency_dir(&runs).join(".expiry-complete")).unwrap();
-        assert!(migrate_idempotency_index(&runs).is_err());
-        assert_eq!(fs::read(&bad).unwrap(), b"broken");
-        fs::remove_file(&bad).unwrap();
-        assert!(migrate_idempotency_index(&runs).unwrap());
-        assert_eq!(index_files(&expiry_root(&runs)).len(), 1);
+        let ready_path = ready(&runs, "old", 90, true);
         let bytes = fs::read(&ready_path).unwrap();
         let live_created = now_unix().unwrap();
         for created in [1, live_created] {
@@ -1167,7 +850,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn linked_ready_is_never_followed_by_migration_or_expiry() {
+    fn linked_ready_is_never_followed_or_expired() {
         let runs = runs();
         let path = ready(&runs, "linked", 1, true);
         let target = runs.join("outside");
@@ -1176,8 +859,6 @@ mod tests {
         std::os::unix::fs::symlink(&target, &path).unwrap();
         let sweep = IdempotencySweep::default();
         assert!(sweep_at(&sweep, &runs, Duration::from_secs(1), 100).is_err());
-        fs::remove_file(idempotency_dir(&runs).join(".expiry-complete")).unwrap();
-        assert!(migrate_idempotency_index(&runs).is_err());
         assert_eq!(fs::read(&target).unwrap(), bytes);
         assert!(
             fs::symlink_metadata(&path)
@@ -1189,7 +870,6 @@ mod tests {
         // Repair and retry complete discovery and expiry without lost work.
         fs::remove_file(&path).unwrap();
         fs::rename(target, &path).unwrap();
-        assert!(migrate_idempotency_index(&runs).unwrap());
         let fresh = IdempotencySweep::default();
         assert_eq!(
             sweep_at(&fresh, &runs, Duration::from_secs(1), 100).unwrap(),
@@ -1222,22 +902,20 @@ mod tests {
     #[test]
     fn temp_cleanup_has_its_own_bound_and_preserves_unverified_names_and_age() {
         let runs = runs();
-        fs::remove_file(idempotency_dir(&runs).join(".expiry-complete")).unwrap();
-        let legacy_name = format!("{}.pending.tmp-{}", "a".repeat(64), uuid::Uuid::now_v7());
-        fs::write(idempotency_dir(&runs).join(&legacy_name), b"old").unwrap();
         for i in 0..9 {
             ready(&runs, &format!("old-{i}"), 1, true);
         }
         let sweep = IdempotencySweep::new(Duration::from_secs(60), 1);
-        assert!(migrate_idempotency_index(&runs).unwrap());
         // Controlled time relative to filesystem mtime, no real ageing sleep.
         let now = now_unix().unwrap();
+        let temps = temp_dir(&runs).unwrap();
+        let fresh_name = format!("{}.pending.tmp-{}", "a".repeat(64), uuid::Uuid::now_v7());
+        fs::write(temps.join(&fresh_name), b"fresh").unwrap();
         assert_eq!(
             sweep_at(&sweep, &runs, Duration::from_secs(1), now).unwrap(),
             1
         );
-        let temps = temp_dir(&runs).unwrap();
-        assert!(temps.join(&legacy_name).exists()); // Fresh temp is retained.
+        assert!(temps.join(&fresh_name).exists());
         let ignored = temps.join("invalid.tmp-name");
         fs::write(&ignored, b"keep").unwrap();
         #[cfg(unix)]
@@ -1262,7 +940,7 @@ mod tests {
         for _ in 0..8 {
             sweep_at(&sweep, &runs, Duration::from_secs(1), now + 61).unwrap();
         }
-        assert!(!temps.join(&legacy_name).exists());
+        assert!(!temps.join(&fresh_name).exists());
         assert_eq!(fs::read(&ignored).unwrap(), b"keep");
         #[cfg(unix)]
         assert!(fs::symlink_metadata(link).is_err());
@@ -1405,53 +1083,6 @@ mod tests {
                 .is_none()
         );
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-        fs::remove_dir_all(runs).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn legacy_generated_symlinks_retire_without_following_targets() {
-        let runs = runs();
-        let target = runs.join("target");
-        let directory = runs.join("directory");
-        fs::write(&target, b"untouched").unwrap();
-        fs::create_dir(&directory).unwrap();
-        fs::write(directory.join("child"), b"also untouched").unwrap();
-        for (is_dir, target) in [(false, &target), (true, &directory)] {
-            let link = idempotency_dir(&runs).join(format!(
-                "{}.tmp-{}",
-                "a".repeat(64),
-                uuid::Uuid::now_v7()
-            ));
-            let result = if is_dir {
-                std::os::windows::fs::symlink_dir(target, &link)
-            } else {
-                std::os::windows::fs::symlink_file(target, &link)
-            };
-            match result {
-                Ok(()) => {}
-                Err(e) if matches!(e.raw_os_error(), Some(1314 | 50)) => {
-                    eprintln!("Windows symlink privilege/filesystem unavailable: {e}");
-                    fs::remove_dir_all(runs).unwrap();
-                    return;
-                }
-                Err(e) => panic!("create legacy symlink: {e}"),
-            }
-            // Ordinary record opens still refuse reparse leaves.
-            assert!(open_no_follow(&link, true, false, false, false).is_err());
-        }
-        fs::remove_file(idempotency_dir(&runs).join(".expiry-complete")).unwrap();
-        assert!(migrate_idempotency_index(&runs).unwrap());
-        assert_eq!(fs::read(&target).unwrap(), b"untouched");
-        assert_eq!(
-            fs::read(directory.join("child")).unwrap(),
-            b"also untouched"
-        );
-        assert!(
-            !fs::read_dir(idempotency_dir(&runs))
-                .unwrap()
-                .any(|e| generated_temp(e.unwrap().file_name().to_str().unwrap()))
-        );
         fs::remove_dir_all(runs).unwrap();
     }
 

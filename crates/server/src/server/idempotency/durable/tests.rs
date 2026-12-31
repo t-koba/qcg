@@ -1148,7 +1148,7 @@ fn record_identity_is_required_and_damaged_pending_is_retained() {
     // operation identity or publication identity must fail closed instead
     // of defaulting and aliasing a newer owner's claim.
     let (_guard, runs_dir) = test_dir("idempotency-test-record-identity");
-    let key = "legacy-key";
+    let key = "older-shape-key";
     let path = idempotency_path(&runs_dir, key);
     for record in [
         serde_json::json!({
@@ -1172,28 +1172,31 @@ fn record_identity_is_required_and_damaged_pending_is_retained() {
             "run_id": "run",
             "created_at_unix": 1
         }),
+        serde_json::json!({
+            "key": key,
+            "digest": "digest",
+            "run_id": "run",
+            "created_at_unix": 1,
+            "generation": 1,
+            "publication_id": "00000000-0000-0000-0000-000000000000",
+            "unexpected": true
+        }),
     ] {
         write_record(&path, &serde_json::to_vec(&record).unwrap());
         assert!(read_ready(&runs_dir, key).is_err());
     }
 
-    // E02: identity is required. A record with a missing or null
-    // operation identity fails closed at parse with a named diagnostic, an
-    // invalid identity at validation, and a missing generation at parse.
-    // None is adopted or deleted, regardless of age.
-    let key = "pre-operation-id";
+    // The current Pending shape is exact: identity, generation, and fields
+    // are required. Invalid records are retained, never adopted or deleted.
+    let key = "invalid-pending-shape";
     claim_pending(&runs_dir, key, "digest", "run-1").unwrap();
     expire_pending_claim(&runs_dir, key);
     let path = pending_path(&runs_dir, key);
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let mut damaged = Vec::new();
     for (field, value, expected) in [
-        ("operation_id", None, "pre-operation-id"),
-        (
-            "operation_id",
-            Some(serde_json::json!(null)),
-            "pre-operation-id",
-        ),
+        ("operation_id", None, "json_"),
+        ("operation_id", Some(serde_json::json!(null)), "json_"),
         (
             "operation_id",
             Some(serde_json::json!("not-an-id")),
@@ -1201,6 +1204,7 @@ fn record_identity_is_required_and_damaged_pending_is_retained() {
         ),
         ("operation_id", Some(serde_json::json!(7)), "json_"),
         ("generation", None, "json_"),
+        ("unexpected", Some(serde_json::json!(true)), "json_"),
     ] {
         let mut record = record.clone();
         match value {
@@ -1413,12 +1417,13 @@ fn staged_adoption_leaves_the_predecessor_until_replacement() {
     );
     let successor = pending_record(key, "digest", Some("run-A"), "adopting-owner", 2);
     let tmp = pending.with_extension(format!("tmp-{}", uuid::Uuid::now_v7()));
-    stage_pending(
+    let stage = stage_pending(
         &tmp,
         &serde_json::to_vec(&successor).expect("record should serialize"),
         false,
     )
-    .expect("staging the successor should succeed");
+    .expect("staging the successor should succeed")
+    .expect("the unique staging name should be available");
     // Crash before replacement: the predecessor mapping is intact.
     let survivor: DurablePendingRecord = serde_json::from_slice(
         &std::fs::read(pending.as_std_path()).expect("predecessor should still exist"),
@@ -1427,7 +1432,7 @@ fn staged_adoption_leaves_the_predecessor_until_replacement() {
     assert_eq!(survivor.run_id.as_deref(), Some("run-A"));
     assert_eq!(survivor.generation, 1);
     // Replacement converges onto the same run with the next generation.
-    rename_verified(&tmp, &pending).expect("replacement should succeed");
+    publish_stage(stage, &tmp, &pending, "rename").expect("replacement should succeed");
     let published: DurablePendingRecord = serde_json::from_slice(
         &std::fs::read(pending.as_std_path()).expect("successor should exist"),
     )
@@ -1648,7 +1653,7 @@ fn verified_rename_replaces_an_existing_destination_and_failed_opens_leak_no_par
     let dest = dest_dir.join("ready-生成-🦀.json");
     std::fs::write(&source, b"new").unwrap();
     std::fs::write(&dest, b"old").unwrap();
-    rename_verified(&source, &dest).unwrap();
+    rename_from(&source, &dest, None).unwrap();
     assert!(!source.exists());
     assert_eq!(std::fs::read(&dest).unwrap(), b"new");
 
@@ -1658,7 +1663,7 @@ fn verified_rename_replaces_an_existing_destination_and_failed_opens_leak_no_par
         let source = root.join("source");
         std::fs::write(&source, b"preserved").unwrap();
         for _ in 0..16 {
-            assert!(rename_verified(&source, &root.join("missing/dest")).is_err());
+            assert!(rename_from(&source, &root.join("missing/dest"), None).is_err());
         }
         let canonical = std::fs::canonicalize(&root).unwrap();
         // Count only this test's unique directory, not other tests' descriptors.
@@ -1731,7 +1736,7 @@ mod windows {
         }
         assert!(open_no_follow(&link, true, false, false, false).is_err());
         assert!(open_no_follow(&link, false, true, false, false).is_err());
-        assert!(rename_verified(&link, &root.join("dest")).is_err());
+        assert!(rename_from(&link, &root.join("dest"), None).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"outside");
         let parent_link = root.join("parent");
         assert!(symlink_supported(std::os::windows::fs::symlink_dir(
@@ -1741,7 +1746,7 @@ mod windows {
         let source = root.join("source");
         std::fs::write(&source, b"source").unwrap();
         assert!(open_no_follow(&parent_link.join("target"), true, false, false, false).is_err());
-        assert!(rename_verified(&source, &parent_link.join("target")).is_err());
+        assert!(rename_from(&source, &parent_link.join("target"), None).is_err());
         assert_eq!(std::fs::read(&source).unwrap(), b"source");
         assert_eq!(std::fs::read(&target).unwrap(), b"outside");
     }

@@ -458,32 +458,6 @@ pub(crate) enum RunsCommand {
         #[arg(long = "output")]
         output: Option<Utf8PathBuf>,
     },
-    /// Build the durable idempotency expiry index offline. Stop all writers first.
-    MigrateIdempotencyIndex {
-        #[arg(long)]
-        runs_dir: Utf8PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Offline-convert one run journal missing `step_budget_baseline`.
-    /// Stop qcg before converting; refused ambiguous histories stay
-    /// outside the new reader and must be handled manually.
-    MigrateStepBudget {
-        id: String,
-        #[arg(long = "runs-dir", default_value = ".data/runs")]
-        runs_dir: Utf8PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Offline-convert one legacy host-cgroup binding from schema v1 to v2 on Linux.
-    /// Stop every qcg writer first; conversion never performs cgroup cleanup.
-    MigrateHostCgroup {
-        id: String,
-        #[arg(long = "runs-dir", default_value = ".data/runs")]
-        runs_dir: Utf8PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Debug, Subcommand)]

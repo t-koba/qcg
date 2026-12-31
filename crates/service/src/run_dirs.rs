@@ -110,7 +110,7 @@ pub(crate) fn discard_pending_fork(run_dir: &Utf8Path) -> Result<(), ServiceErro
     Ok(())
 }
 
-pub(crate) const JOURNAL_IDENTITY_REFUSAL: &str = "run journal-identity.json is missing or invalid: pre-sidecar runs and records without valid read_bounds require offline identity conversion (docs/operations.md)";
+pub(crate) const JOURNAL_IDENTITY_REFUSAL: &str = "run meta/journal-identity.json is missing or invalid for the current format; refusing the run record without modification";
 
 pub(crate) fn resolve_write_bounds(
     run_dir: &Utf8Path,

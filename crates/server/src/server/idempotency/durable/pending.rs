@@ -6,6 +6,7 @@ use super::tests::test_gate;
 // Staging-file cleanup grace is independent of Pending adoption.
 pub(super) const TEMP_GRACE_SECS: u64 = 60;
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DurablePendingRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) binding: Option<ForkPlanBinding>,
@@ -254,7 +255,7 @@ pub(crate) fn release_durable_pending_gated(
         BoundedRead::Unreadable(error) => return Err(error),
     };
     let current: DurablePendingRecord = serde_json::from_slice(&bytes)
-        .map_err(|error| pending_parse_error(&path, &bytes, error))?;
+        .map_err(|error| StoreError::json("parse_pending", &path, error))?;
     // A foreign-key file must survive for operator reconciliation.
     if current.key != key {
         return Err(StoreError::invalid(
@@ -598,29 +599,6 @@ pub(crate) fn load_durable_pending_digest_result(
         PendingRead::Unusable(detail) => Err(detail),
     }
 }
-/// Missing (or null) operation identity is the pre-operation-id form, not a
-/// generic JSON failure: name it so reconciliation never adopts it silently.
-fn pending_parse_error(
-    path: &camino::Utf8Path,
-    bytes: &[u8],
-    error: serde_json::Error,
-) -> StoreError {
-    let pre_operation_id = serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .is_some_and(|value| {
-            value
-                .get("operation_id")
-                .is_none_or(|identity| identity.is_null())
-        });
-    if pre_operation_id {
-        return StoreError::invalid(
-            "parse_pending",
-            path,
-            "pre-operation-id pending record lacks operation identity",
-        );
-    }
-    StoreError::json("parse_pending", path, error)
-}
 /// Shared pending classifier for claim snapshots and waiter observations.
 pub(super) fn parse_pending_bytes(
     runs_dir: &Utf8PathBuf,
@@ -638,9 +616,9 @@ pub(super) fn parse_pending_bytes(
     let record = match serde_json::from_slice::<DurablePendingRecord>(bytes) {
         Ok(record) => record,
         Err(error) => {
-            return PendingRead::Unusable(pending_parse_error(
+            return PendingRead::Unusable(StoreError::json(
+                "parse_pending",
                 &pending_path(runs_dir, key),
-                bytes,
                 error,
             ));
         }

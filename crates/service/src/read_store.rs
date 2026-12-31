@@ -1220,7 +1220,7 @@ impl LocalService {
             let bounds = match ReadStore::resolve_bounds(&directory) {
                 Ok(bounds) => bounds,
                 Err(error) => {
-                    // A vanished or not-yet-admitted directory is not a pre-sidecar run.
+                    // A vanished or not-yet-admitted directory is not a run with a missing identity.
                     if crate::run_dirs::journal_is_empty(&path)? {
                         return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
                     }
@@ -2142,20 +2142,19 @@ enabled = false"#,
         );
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// Refusal detail for a run without a usable sidecar record. One stable
-    /// string; assert the `journal-identity.json` and `pre-sidecar` markers.
-    fn assert_presidecar_refusal(error: &ServiceError) {
+    /// Refusal detail for a run without a usable current sidecar record.
+    fn assert_current_identity_refusal(error: &ServiceError) {
         let message = match error {
             ServiceError::Invalid(message) => message,
-            other => panic!("expected pre-sidecar refusal, got {other:?}"),
+            other => panic!("expected current-identity refusal, got {other:?}"),
         };
         assert!(
             message.contains("journal-identity.json"),
             "refusal must name the sidecar record, got: {message}"
         );
         assert!(
-            message.contains("pre-sidecar"),
-            "refusal must name the pre-sidecar form, got: {message}"
+            message.contains("current format"),
+            "refusal must name the required current format, got: {message}"
         );
     }
     /// Without a sidecar record the read is refused by name, for a journal
@@ -2171,9 +2170,9 @@ enabled = false"#,
         let error = store
             .read(&directory)
             .expect_err("journal without a record must be refused by name");
-        assert_presidecar_refusal(&error);
-        assert_presidecar_refusal(&crate::summaries::fold_run_state(&directory).unwrap_err());
-        assert_presidecar_refusal(
+        assert_current_identity_refusal(&error);
+        assert_current_identity_refusal(&crate::summaries::fold_run_state(&directory).unwrap_err());
+        assert_current_identity_refusal(
             &crate::summaries::read_events_from_meta(&run_meta_dir(&directory))
                 .expect_err("uncached reads without a record must refuse"),
         );
@@ -2191,12 +2190,11 @@ enabled = false"#,
         let error = store
             .read(&directory)
             .expect_err("oversized journal without a record must be refused by name");
-        assert_presidecar_refusal(&error);
+        assert_current_identity_refusal(&error);
         std::fs::remove_dir_all(directory).unwrap();
     }
-    /// A corrupt sidecar record is the pre-sidecar form and is refused by
-    /// name: unparseable bytes, valid JSON of the wrong shape, and an empty
-    /// identity all refuse.
+    /// Corrupt sidecar records are refused by name: unparseable bytes, valid
+    /// JSON of the wrong shape, and an empty identity all refuse.
     #[test]
     fn read_refuses_corrupt_identity_by_name() {
         let (directory, writer) = journal();
@@ -2219,11 +2217,11 @@ enabled = false"#,
                 .unwrap()
                 .remove(key);
             std::fs::write(&record, invalid.to_string()).unwrap();
-            assert_presidecar_refusal(&store.read(&directory).unwrap_err());
+            assert_current_identity_refusal(&store.read(&directory).unwrap_err());
             for bad in [serde_json::json!(0), serde_json::json!("invalid")] {
                 invalid.pointer_mut(parent).unwrap()[key] = bad;
                 std::fs::write(&record, invalid.to_string()).unwrap();
-                assert_presidecar_refusal(&store.read(&directory).unwrap_err());
+                assert_current_identity_refusal(&store.read(&directory).unwrap_err());
             }
         }
         for contents in [
@@ -2238,7 +2236,7 @@ enabled = false"#,
             let error = store
                 .read(&directory)
                 .expect_err("corrupt record must be refused by name");
-            assert_presidecar_refusal(&error);
+            assert_current_identity_refusal(&error);
         }
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -2263,8 +2261,8 @@ enabled = false"#,
         let error = store
             .read(&directory)
             .expect_err("oversized record must be refused by name");
-        assert_presidecar_refusal(&error);
-        assert_presidecar_refusal(
+        assert_current_identity_refusal(&error);
+        assert_current_identity_refusal(
             &ReadStore::resolve_journal_limits(&directory)
                 .expect_err("oversized record must refuse limit resolution"),
         );
@@ -2288,7 +2286,7 @@ enabled = false"#,
             let error = store
                 .read(&directory)
                 .expect_err("changed record must refuse, not serve the warm view");
-            assert_presidecar_refusal(&error);
+            assert_current_identity_refusal(&error);
             std::fs::remove_dir_all(directory).unwrap();
         }
     }

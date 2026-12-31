@@ -45,10 +45,11 @@ takes one directory lock. `shared-filesystem` enables active-active services
 when the underlying storage provides coherent file reads and reliable shared
 and exclusive advisory locks. The runs directory is QCG-managed: use QCG
 commands and APIs for changes, not manual additions, edits, or removals (including
-hidden coordination files). The only exceptions are the offline
-[journal identity conversion](#pre-install-journal-identity-conversion) and
-the offline [run-journal conversion](#pre-install-run-journal-conversion).
-Stop all peers before restoring a store from backup
+hidden coordination files). Current run stores require current journal identities,
+journal records, host-cgroup bindings, and idempotency records. Older or malformed
+qcg-owned records are refused without modification; there is no in-product
+conversion path. If such data appears, stop all writers and keep it outside the
+active store for operator handling. Stop all peers before restoring a store from backup
 or upgrading from a version that does not maintain the membership generation.
 Shared-mode startup fails if its coordination metadata cannot be initialized.
 Run-level leases prevent duplicate execution. Abandoned work is rescanned every
@@ -98,112 +99,14 @@ run this cleanup or guarantee a terminal journal event. A trusted-host command
 or MCP stdio process may also outlive qcg; see [host-process crash-recovery
 limits](host-process-crash-recovery.md).
 
-## Pre-install journal identity conversion
+## Run-store formats
 
-Journal, summary and artifact reads and fork execution use the admission
-record in `meta/journal-identity.json`, not today's generator files or
-deployment settings. Forks preserve the source run's bounds for child writes,
-replay and output collection. Missing or invalid records are refused, even if a
-generator is available. Loading a contract for execution still requires
-verification.
-
-Before installing, **rewrite existing identity-only sidecars** as well as
-creating missing ones. This offline conversion is the only permitted manual
-store edit. Do not guess any value: if the original contract, policy or
-identity cannot be established, stop; the run cannot be converted safely.
-
-1. Stop every writer on every host and keep them stopped through installation.
-2. For each affected run, take the first `run_queued` or `run_started` event in
-   `meta/journal.jsonl` in file order. Copy its nonempty `generator_path` and
-   `contract_sha256`, and `package_sha256` (use `null` if absent). For a
-   direct run, resolve relative paths against the admission working directory.
-   Obtain the admitted contract from the verified `generator-package` copy
-   or the original direct source or backup. Verify the package digest when
-   present and the contract digest before using any limits.
-3. Add `read_bounds` to those three keys. Reproduce the **admission-time**
-   deployment ceilings and defaults, not the current ones. The reference
-   conversion is `engine::RunReadBounds::from_manifest_with_operational_limits`
-   on the verified manifest with those operational limits. For forks copy the
-   source admission's bounds. Include every field below; numbers are positive
-   integers, sizes in bytes:
-   - `journal`: `max_event_bytes`, `max_total_bytes`, `max_event_count`,
-     `max_state_bytes`, `scan_window_bytes`, respectively from `[runtime]`
-     `journal_event_limit_bytes`, `journal_total_limit_bytes`,
-     `journal_event_count_limit`, `state_limit_bytes`, `journal_scan_window_bytes`.
-     Resolve omissions using the admitting build's defaults (8 MiB, 64 MiB,
-     1,000,000, 16 MiB, 1 MiB respectively in this build).
-   - `audit_event_bytes`, `audit_total_bytes`, `audit_event_count`: effective
-     audit limits (journal event default, `[audit].max_bytes` or 64 MiB,
-     `[audit].max_events` or 1,000,000 in this build).
-   - `output`: `file_bytes`, `total_bytes`, `artifact_count`, respectively
-     from `[runtime]` `output_file_limit_bytes`, `output_total_limit_bytes`,
-     `output_artifact_limit`. For each, reject an explicit value exceeding
-     the corresponding `operational_limits` ceiling. Use the ceiling when
-     omitted and explicit JSON `null` only when both were unset.
-4. Write UTF-8 JSON (at most 1 MiB) to a temporary file in the same `meta/`
-   directory, flush and close it, and atomically rename it over
-   `journal-identity.json`. Reopen and verify the identity and all bounds
-   against the admission evidence. Leave the journal unchanged.
-
-## Pre-install run-journal conversion
-
-The strict reader accepts only the current journal schema and explicit
-`elapsed_budget_mode` on `run_queued` and `run_started`. `run_started` and
-`run_resumed` also require a versioned `step_budget_baseline`. Do not let the
-reader reinterpret qcg-owned schema-1/2 journals: convert them offline before
-installing or starting this version. The converter records schema-1's
-historical wall-clock mode explicitly; schema 2 must already contain its
-pinned mode. Missing or unsupported mode values and budget histories that
-cannot prove exact usage are refused unchanged.
-
-1. Stop all writers to the store, including every service, server and direct
-   engine process on every host. Keep them stopped through conversion.
-2. If an affected run lacks a current `meta/journal-identity.json`, complete the
-   [journal identity conversion](#pre-install-journal-identity-conversion)
-   first; the command resolves that run's bounded journal limits from its
-   admission sidecar.
-3. For each affected run, convert its journal in place:
-   ```bash
-   qcg runs migrate-step-budget --runs-dir /var/lib/qcg/runs <run-id>
-   ```
-   The command holds the run's exclusive journal lock, upgrades supported
-   identity entries to the current schema, adds only provable missing budget
-   baselines, validates the complete converted journal through the typed fold,
-   and publishes it with the atomic file writer. For a checkpoint fork, it
-   also verifies that the conversion leaves every byte in the committed
-   journal prefix unchanged; it never re-signs a fork tree.
-4. The command refuses histories without exact ledger proof and leaves them
-   byte-for-byte unchanged: a legacy `run-entry` interval whose
-   `budget_charged` total differs from its `step_started` count, and any
-   `step_retry` or `foreach_iteration` before the first present baseline.
-   Conversion is atomic but never reconstructs retry or foreach charges, so
-   a refused journal must be retained and handled manually outside the new
-   reader; do not edit it by hand. If a checkpoint fork is refused because its
-   committed prefix would change, move the entire unchanged run directory to
-   an offline archive outside the configured runs directory. Do not rewrite
-   its commit manifest or edit the journal. Install or start the strict reader
-   only after every retained run either converts cleanly or is accounted for
-   outside the reader.
-
-## Pre-install host-cgroup binding conversion
-
-The current host-cgroup reader accepts only schema v2. If the store contains
-v1 `meta/host-cgroup.json` files, stop every qcg writer on every host and keep
-them stopped through conversion. List candidate files with
-`find /var/lib/qcg/runs -path '*/meta/host-cgroup.json' -type f -print`, then
-invoke the command once for each corresponding run id:
-
-```bash
-qcg runs migrate-host-cgroup --runs-dir /var/lib/qcg/runs <run-id>
-```
-
-This Linux-only offline command parses the record as a typed schema, validates
-its run, nonce and root identity, and atomically rewrites only a valid Bound v1
-record to v2. It never cleans a cgroup. Duplicate or unknown fields, `prepared: true`,
-unsupported versions and invalid identity are refused without changing the
-file. Keep refused runs outside the new reader and handle them separately;
-install or start the v2-only reader only after every retained record is
-converted or accounted for outside the store.
+`journal-identity.json`, `journal.jsonl`, `host-cgroup.json`, and durable
+idempotency records are read only in their current qcg-owned forms. Missing,
+older, malformed, or unsupported records are refused without rewriting them;
+qcg has no converter for experimental formats created during development. If
+such data is found, stop qcg and keep it outside the active store for operator
+handling. Do not manually edit a live store.
 
 ## Host-process crash containment configuration
 
@@ -1147,30 +1050,20 @@ Admission records and run coordination locks are different mechanisms.
   adds pass delays but never extends replay. Downtime or errors extend physical
   cleanup lag. Publication registers byte-exact expiry work, including a new
   publication UUID, before Ready; stale work cannot delete a replacement.
-  New empty stores initialize automatically. For an existing store with a
-  missing or older `idempotency/.expiry-complete` marker, stop all peers and run
-  `qcg runs migrate-idempotency-index --runs-dir <path> [--json]` before serving.
-  Keyed requests return 503 and maintenance refuses the store until conversion.
-  The command holds the metadata lock throughout. It gives older Ready records
-  without a publication UUID a fresh identity, preserving their key, digest,
-  binding, run, generation and creation time; current records remain byte-for-byte
-  unchanged. It retires validated legacy expiry work whose Ready record is
-  already absent or replaced, then indexes resulting bytes without renewing TTL and
-  publishes the marker only after a successful scan. Corrupt or misplaced Ready
-  records or expiry entries remain untouched: repair them and rerun; prior
-  registrations are safe to repeat. JSON reports `converted: true` on
-  conversion or `converted: false` for a current store. Never mix writer versions.
+  New empty stores initialize automatically. Existing stores require the current
+  `idempotency/.expiry-complete` marker and current Ready/Pending records. A
+  missing or unsupported marker, or a noncurrent record, fails closed with an
+  error naming the record; qcg does not rewrite or convert earlier formats.
+  Leave unsupported data unchanged and outside an active store for operator
+  handling.
   The bounded radix cursor prunes due empty branches, including
   failed-publication leftovers; removal/sync failure retains retry position.
-  Temps and `.execution/` key gates each have an independent bounded directory
-  cursor and per-pass budget of the same size. Gate reclamation tries the stable
+  Current `.temps` and `.execution/` key gates each have an independent bounded
+  directory cursor and per-pass budget of the same size. Gate reclamation tries the stable
   `.execution-registry.lock`, then the key lock; held gates are skipped, and all
   probes close before unlink under the registry. Normal final gate drop uses
   the same reclamation protocol; crash/deferred leftovers await these passes.
-  Requests never scan this directory. Legacy regular temps move to `.temps/`
-  during migration.
-  Exact generated legacy symlinks are unlinked in place, never through their
-  targets, within the locked, trusted runs-dir boundary (also on Windows).
+  Requests never scan this directory.
   Ordinary record opens remain no-follow and reject reparse points.
   Regular generated temps need verified age of at least 60 seconds, and exact
   staging symlinks are unlinked without following them. Pending is retired only
@@ -1696,8 +1589,8 @@ and forks inherit the checkpoint's mode, accumulated consumption, and any open
 interval rather than applying today's deployment mode to the source's history.
 Changing deployment configuration cannot reinterpret existing runs.
 `run_queued` and `run_started` must use the current journal schema and pin the
-mode explicitly; the pre-install converter rewrites supported schema-1/2
-identity entries before the runtime reader starts. Each `run_started` and
+mode explicitly; older qcg-owned identity entries are refused without rewrite.
+Each `run_started` and
 `run_resumed` also needs a versioned `step_budget_baseline`. Missing or
 inconsistent modes or baselines block execution before provider dispatch. Old
 folded-state caches are rebuilt

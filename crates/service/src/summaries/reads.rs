@@ -23,23 +23,10 @@ pub fn resolve_run_dir(runs_dir: &Utf8Path, id: &str) -> Result<Utf8PathBuf, Ser
     Ok(run_dir)
 }
 
-/// Bounded journal limits for one run, resolved through the admission
-/// sidecar without folding the journal. Offline conversions
-/// use this so reads and rewrites observe identical bounds.
+/// Bounded journal limits for one run, resolved through its admission sidecar
+/// without folding the journal.
 pub fn run_journal_limits(run_dir: &Utf8Path) -> Result<engine::JournalLimits, ServiceError> {
     crate::read_store::ReadStore::resolve_journal_limits(run_dir)
-}
-
-/// Offline migration under the run's stored bounds. Forked runs additionally
-/// preserve their committed journal prefix or are refused before replacement.
-pub fn migrate_run_step_budget_baselines(run_dir: &Utf8Path) -> Result<bool, ServiceError> {
-    let limits = run_journal_limits(run_dir)?;
-    let journal = run_meta_dir(run_dir).join("journal.jsonl");
-    engine::migrate_step_budget_baselines(&journal, limits, |events, rewritten| {
-        crate::fork_commit::validate_migration_rewrite(run_dir, events, rewritten)
-            .map_err(|error| error.to_string())
-    })
-    .map_err(ServiceError::journal)
 }
 
 pub fn read_journal_events(run_dir: &Utf8Path) -> Result<Vec<Value>, ServiceError> {
@@ -247,7 +234,7 @@ pub(super) fn journal_bounds(
 ) -> Result<Option<engine::RunReadBounds>, engine::JournalError> {
     match crate::read_store::ReadStore::resolve_bounds(run_dir) {
         Ok(bounds) => Ok(Some(bounds)),
-        // Only an openable journal can be pre-sidecar. Preserve optional-file
+        // Only an openable journal can be without a current identity record. Preserve optional-file
         // semantics and typed open errors without reading unbounded data.
         Err(error) => match std::fs::File::open(path) {
             Err(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(None),
