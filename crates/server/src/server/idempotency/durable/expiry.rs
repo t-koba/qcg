@@ -1113,4 +1113,33 @@ mod tests {
         drop(_held);
         fs::remove_dir_all(runs).unwrap();
     }
+
+    #[tokio::test]
+    async fn resident_progress_needs_no_claim_and_joins_on_cancellation() {
+        let runs = runs();
+        let first = ready(&runs, "old-1", 0, true);
+        let second = ready(&runs, "old-2", 0, true);
+        let sweep = Arc::new(IdempotencySweep::new(Duration::from_millis(1), 1));
+        let stop = CancellationToken::new();
+        let future = sweep.run(runs.clone(), Duration::from_secs(1), stop.clone());
+        tokio::pin!(future);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    _ = &mut future => panic!("resident stopped before cancellation"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                // A one-entry budget requires a later resident pass as well
+                // as startup. Both timestamps are controlled, already due.
+                if !first.exists() && !second.exists() {
+                    break;
+                }
+            }
+            stop.cancel();
+            future.await;
+        })
+        .await
+        .unwrap();
+        fs::remove_dir_all(runs).unwrap();
+    }
 }
