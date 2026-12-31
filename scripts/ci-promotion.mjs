@@ -22,30 +22,30 @@ export function hasReusableMizuRun(payload, sha) {
   if (
     !matchingRuns.every(
       (run) =>
-        run.status === "completed" && Number.isSafeInteger(run.id) && run.id > 0,
+        run.status === "completed" &&
+        Number.isSafeInteger(run.id) &&
+        run.id > 0 &&
+        Number.isSafeInteger(run.run_number) &&
+        run.run_number > 0 &&
+        Number.isSafeInteger(run.run_attempt) &&
+        run.run_attempt > 0,
     )
   ) {
     return false;
   }
   if (matchingRuns.length === 1) return matchingRuns[0].conclusion === "success";
 
-  const updateTimes = matchingRuns.map((run) =>
-    typeof run.updated_at === "string" ? Date.parse(run.updated_at) : Number.NaN,
-  );
-  if (!updateTimes.every(Number.isFinite)) return false;
+  // run_number orders newly triggered runs but does not advance on reruns.
+  // With multiple exact-SHA runs, a rerun makes attempt order ambiguous here.
+  if (matchingRuns.some((run) => run.run_attempt !== 1)) return false;
+  const runNumbers = new Set(matchingRuns.map((run) => run.run_number));
+  if (runNumbers.size !== matchingRuns.length) return false;
 
-  // A rerun keeps its run_number, so completed update times establish recency.
-  let latest = -1;
-  let tied = false;
-  for (let index = 0; index < matchingRuns.length; index += 1) {
-    if (updateTimes[index] > (latest < 0 ? Number.NEGATIVE_INFINITY : updateTimes[latest])) {
-      latest = index;
-      tied = false;
-    } else if (updateTimes[index] === updateTimes[latest]) {
-      tied = true;
-    }
+  let latest = matchingRuns[0];
+  for (const run of matchingRuns.slice(1)) {
+    if (run.run_number > latest.run_number) latest = run;
   }
-  return !tied && matchingRuns[latest].conclusion === "success";
+  return latest.conclusion === "success";
 }
 
 export async function hasVerifiedPromotionCi({
@@ -71,7 +71,7 @@ export async function hasVerifiedPromotionCi({
   url.searchParams.set("branch", "mizu");
   url.searchParams.set("event", "workflow_dispatch");
   url.searchParams.set("head_sha", sha);
-  url.searchParams.set("status", "completed");
+  // Include active runs: a newer in-progress attempt must invalidate an old pass.
   url.searchParams.set("per_page", "100");
 
   try {

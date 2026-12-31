@@ -13,7 +13,6 @@ const goodRun = {
   id: 7,
   run_number: 7,
   run_attempt: 1,
-  updated_at: "2026-12-30T05:00:00Z",
 };
 
 function workflowRuns(...runs) {
@@ -40,81 +39,52 @@ test("promotion reuse requires a complete successful exact-SHA mizu CI dispatch"
   assert.equal(hasReusableMizuRun(workflowRuns(goodRun), `${sha}0`), false);
 });
 
-test("promotion reuse follows the latest exact-SHA run, not any earlier success", () => {
+test("promotion reuse follows run invocation order, not completion order", () => {
   const olderSuccess = {
     ...goodRun,
     id: 10,
     run_number: 10,
-    updated_at: "2026-12-30T05:00:00Z",
+    updated_at: "2026-12-30T05:30:00Z",
   };
   const newerFailure = {
     ...goodRun,
     id: 11,
     run_number: 11,
     conclusion: "failure",
-    updated_at: "2026-12-30T05:10:00Z",
+    updated_at: "2026-12-30T05:20:00Z",
   };
   assert.equal(
-    hasReusableMizuRun(workflowRuns(newerFailure, olderSuccess), sha),
+    hasReusableMizuRun(workflowRuns(olderSuccess, newerFailure), sha),
     false,
-    "a newer failure cannot be masked by an older success later in the response",
-  );
-  assert.equal(
-    hasReusableMizuRun(
-      workflowRuns(
-        { ...goodRun, id: 12, run_number: 12, updated_at: "2026-12-30T05:20:00Z" },
-        newerFailure,
-        { ...olderSuccess, conclusion: "failure" },
-      ),
-      sha,
-    ),
-    true,
-    "the latest successful run is reusable regardless of API array order",
+    "a slower older success cannot override the newer failed invocation",
   );
   assert.equal(
     hasReusableMizuRun(
       workflowRuns(
         olderSuccess,
-        {
-          ...olderSuccess,
-          id: 10,
-          run_attempt: 2,
-          conclusion: "failure",
-          updated_at: "2026-12-30T05:30:00Z",
-        },
-      ),
-      sha,
-    ),
-    false,
-    "a failing rerun is newer than the earlier attempt",
-  );
-  assert.equal(
-    hasReusableMizuRun(
-      workflowRuns(
-        { ...goodRun, id: 11, run_number: 11, updated_at: "2026-12-30T05:20:00Z" },
-        {
-          ...olderSuccess,
-          run_attempt: 2,
-          conclusion: "failure",
-          updated_at: "2026-12-30T05:30:00Z",
-        },
-      ),
-      sha,
-    ),
-    false,
-    "a later rerun outranks a successful run with a higher run number",
-  );
-  assert.equal(
-    hasReusableMizuRun(
-      workflowRuns(
-        { ...olderSuccess, updated_at: "2026-12-30T05:10:00Z" },
-        { ...newerFailure, updated_at: "2026-12-30T05:10:00Z" },
-        { ...goodRun, id: 12, updated_at: "2026-12-30T05:20:00Z" },
+        newerFailure,
+        { ...goodRun, id: 12, run_number: 12, updated_at: "2026-12-30T05:18:00Z" },
       ),
       sha,
     ),
     true,
-    "ties among older runs do not obscure a unique latest pass",
+    "the highest run number wins even when it completed before older runs",
+  );
+});
+
+test("reruns are reused alone but force full CI when competing runs make order ambiguous", () => {
+  const rerunSuccess = { ...goodRun, id: 10, run_number: 10, run_attempt: 2 };
+  assert.equal(hasReusableMizuRun(workflowRuns(rerunSuccess), sha), true);
+  assert.equal(
+    hasReusableMizuRun(
+      workflowRuns(
+        rerunSuccess,
+        { ...goodRun, id: 11, run_number: 11, conclusion: "failure" },
+      ),
+      sha,
+    ),
+    false,
+    "run_number does not order a rerun against another invocation",
   );
 });
 
@@ -124,24 +94,29 @@ test("incomplete or ambiguous run history falls back to full CI", () => {
   assert.equal(
     hasReusableMizuRun(
       workflowRuns(
-        { ...goodRun, id: 10, updated_at: "2026-12-30T05:10:00Z" },
-        { ...goodRun, id: 11, updated_at: "2026-12-30T05:10:00Z" },
+        { ...goodRun, id: 10, run_number: 10 },
+        { ...goodRun, id: 11, run_number: 10 },
       ),
       sha,
     ),
     false,
-    "tied completion times are ambiguous",
+    "duplicate run numbers cannot establish a unique invocation order",
   );
   assert.equal(
     hasReusableMizuRun(
-      workflowRuns(
-        { ...goodRun, id: 10 },
-        { ...goodRun, id: 11, updated_at: undefined },
-      ),
+      workflowRuns({ ...goodRun, id: 10, run_number: undefined }),
       sha,
     ),
     false,
-    "multiple runs without update timestamps are ambiguous",
+    "missing invocation ordering metadata cannot be reused",
+  );
+  assert.equal(
+    hasReusableMizuRun(
+      workflowRuns({ ...goodRun, id: 10, run_attempt: undefined }),
+      sha,
+    ),
+    false,
+    "missing attempt metadata cannot be reused",
   );
   assert.equal(
     hasReusableMizuRun(
@@ -152,18 +127,18 @@ test("incomplete or ambiguous run history falls back to full CI", () => {
       sha,
     ),
     false,
-    "an unexpected nonterminal matching run makes the lookup untrustworthy",
+    "an active matching invocation invalidates a completed pass",
   );
   assert.equal(
     hasReusableMizuRun(
       workflowRuns(
         { ...goodRun, id: 10, run_number: 10 },
-        { ...goodRun, id: undefined, run_number: 11 },
+        { ...goodRun, id: 11, run_number: 11, run_attempt: 2 },
       ),
       sha,
     ),
     false,
-    "a matching run with missing identity metadata cannot be ignored",
+    "a rerun cannot be compared safely against another run from this list",
   );
 });
 
@@ -178,7 +153,7 @@ test("only a main push queries the exact mizu workflow run", async () => {
     assert.equal(url.searchParams.get("branch"), "mizu");
     assert.equal(url.searchParams.get("event"), "workflow_dispatch");
     assert.equal(url.searchParams.get("head_sha"), sha);
-    assert.equal(url.searchParams.get("status"), "completed");
+    assert.equal(url.searchParams.has("status"), false, "active runs must remain visible");
     assert.equal(url.searchParams.get("per_page"), "100");
     assert.equal(options.headers.authorization, "Bearer test-token");
     return { ok: true, json: async () => workflowRuns(goodRun) };
