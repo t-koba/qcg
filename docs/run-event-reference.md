@@ -295,12 +295,14 @@ or secret.
 For steps with a local `max_tokens_total`, `llm_call.tokens_total` reports
 known input and output tokens through this segment of the step attempt or
 specialist invocation, including prior turns, paused segments, failed routes
-and retries. This cumulative value is not an additional run charge.
+and retries. This cumulative value is not an additional run charge. For
+`llm.decide`, its local `max_tokens` ceiling is total input plus output across
+attempts; known failed-retry usage is counted before dispatching the next retry.
 
-On a successful chat route, `llm_call.failed_retry_tokens` reports the sum
-of known, validated usage from failed attempts retried on that route. Missing
-or invalid usage is skipped; explicit zeros are retained. The field is absent
-if no usage is known. Each known retry is priced at its own provider/model
+On a successful chat or decision route, `llm_call.failed_retry_tokens` reports
+the sum of known, validated usage from failed attempts retried on that route.
+Missing or invalid usage is skipped; explicit zeros are retained. The field is
+absent if no usage is known. Each known retry is priced at its own provider/model
 context tier; `failed_retry_cost_microusd` is the sum of those settled charges
 and is absent when no retry usage is known or its price cannot be established.
 `cost_microusd` remains the successful response charge, while run budgets and

@@ -998,13 +998,11 @@ async fn decision_retry_success_is_journaled_and_accounted_once() {
     let secrets = SecretStore::default();
     let gateway = test_gateway(router(primary.clone(), fallback), &secrets, &journal);
     let request = serde_json::from_value(json!({"provider": "primary", "model": "test", "state": {}, "questions": {"accept": {"type": "noul", "instructions": "Accept?"}}})).unwrap();
+    let mut routes = test_routes(&[("primary", "test")]);
+    routes[0].input_cost_per_million_usd = Some(1.0);
+    routes[0].output_cost_per_million_usd = Some(1.0);
     gateway
-        .decide(
-            &test_node(),
-            request,
-            &test_routes(&[("primary", "test")])[0],
-            8,
-        )
+        .decide(&test_node(), request, &routes[0], 8)
         .await
         .unwrap();
     let recorded = events(&dir);
@@ -1015,11 +1013,70 @@ async fn decision_retry_success_is_journaled_and_accounted_once() {
     assert_eq!(call["retry_decisions"][0]["source"], "rule:0");
     assert_eq!(call["failed_retry_tokens"]["input"], 2);
     assert_eq!(call["failed_retry_tokens"]["output"], 1);
-    assert_eq!(call["failed_retry_cost_microusd"], 0);
+    assert_eq!(call["failed_retry_cost_microusd"], 3);
+    assert_eq!(call["cost_microusd"], 5);
     assert_eq!(primary.calls.load(Ordering::SeqCst), 2);
     assert_eq!(journal.state().budget.tokens_input, 5);
     assert_eq!(journal.state().budget.tokens_output, 3);
     api::RunEvent::from_flat(call).unwrap();
+}
+
+#[tokio::test]
+async fn decision_terminal_failure_settles_each_attempt_and_replays() {
+    let mut primary = TransportProvider::new("primary", 10, "retry");
+    primary.policy = retry_sent("retry");
+    primary.failed_usage = vec![
+        Some(TokenUsage {
+            input: 2,
+            output: 1,
+            ..Default::default()
+        }),
+        Some(TokenUsage {
+            input: 3,
+            output: 2,
+            ..Default::default()
+        }),
+        Some(TokenUsage {
+            input: 4,
+            output: 1,
+            ..Default::default()
+        }),
+    ];
+    let primary = Arc::new(primary);
+    let fallback = Arc::new(TransportProvider::new("fallback", 0, "fail_fast"));
+    let dir = test_dir("decision-retry-terminal");
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let journal = test_journal(&dir, &run_id);
+    let secrets = SecretStore::default();
+    let gateway = test_gateway(router(primary.clone(), fallback), &secrets, &journal);
+    let request = serde_json::from_value(json!({"provider": "primary", "model": "test", "state": {}, "questions": {"accept": {"type": "noul", "instructions": "Accept?"}}})).unwrap();
+    let mut routes = test_routes(&[("primary", "test")]);
+    routes[0].input_cost_per_million_usd = Some(1.0);
+    routes[0].output_cost_per_million_usd = Some(1.0);
+    let error = gateway
+        .decide(&test_node(), request, &routes[0], 32)
+        .await
+        .expect_err("exhausted decision retries must fail");
+    assert!(matches!(error, StepError::Failed { .. }));
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 3);
+    let failed = events(&dir)
+        .into_iter()
+        .find(|event| event["t"] == "llm_route_failed")
+        .expect("terminal decision usage must be durable");
+    assert_eq!(failed["tokens"]["input"], 9);
+    assert_eq!(failed["tokens"]["output"], 4);
+    assert_eq!(failed["cost_microusd"], 13);
+    api::RunEvent::from_flat(&failed).expect("route failure must remain a typed public event");
+    assert_eq!(journal.state().budget.tokens_input, 9);
+    assert_eq!(journal.state().budget.tokens_output, 4);
+    assert_eq!(journal.state().budget.cost_microusd, 13);
+    drop(gateway);
+    drop(journal);
+    let replay = JournalWriter::create(&dir.join("journal.jsonl"), &run_id, false, None)
+        .expect("the durable decision failure must replay");
+    assert_eq!(replay.state().budget.tokens_input, 9);
+    assert_eq!(replay.state().budget.tokens_output, 4);
+    assert_eq!(replay.state().budget.cost_microusd, 13);
 }
 
 #[tokio::test]

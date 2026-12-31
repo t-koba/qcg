@@ -3113,7 +3113,7 @@ metadata. Update it with `qcg docs step-schemas`.
   ],
   "properties": {
     "max_tokens": {
-      "description": "Local total input plus output usage ceiling, not sent upstream. Independent of [llm].max_tokens, which limits chat output. No [llm] chat controls are inherited; run-wide budgets remain enforced.",
+      "description": "Local total input plus output usage ceiling across decision attempts, not sent upstream. Validated failed-retry usage counts before another attempt. Independent of [llm].max_tokens, which limits chat output. No [llm] chat controls are inherited; run-wide budgets remain enforced.",
       "maximum": 4294967295,
       "minimum": 1,
       "type": "integer"
