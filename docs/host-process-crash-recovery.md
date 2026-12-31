@@ -123,10 +123,12 @@ confirmation, `cgroup.kill` validation, then post-kill empty confirmation.
 Only then qcg publishes Bound (`prepared: false`) durably before returning a
 launch scope. A Prepared intent never yields a usable scope
 (`binding.scope()` is `None` while `prepared`).
-The root name is `qcg-<sanitized-run-id>-<nonce>`. Legacy v1 records without
-`prepared` remain Bound (default false), never Prepared; v1 with Prepared
-set is refused. Older binaries refuse v2 rather than misreading an intent as
-cleanup authority.
+The root name is `qcg-<sanitized-run-id>-<nonce>`. A valid v1 binding with
+`prepared` absent or false is validated and atomically rewritten to v2 as
+Bound before use. A v1 `prepared: true`, fields outside that migration schema,
+or an invalid stored run/root/nonce identity are refused without cleanup.
+Normal validation accepts only v2. Older binaries refuse v2 rather than
+misreading an intent as cleanup authority.
 
 Only permission-checked `trusted_host` commands and host-mode MCP stdio
 payloads attach this scope. Docker/Podman/Incus clients, lifecycle helpers,

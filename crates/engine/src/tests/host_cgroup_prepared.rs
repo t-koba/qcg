@@ -42,7 +42,7 @@ fn candidate_scope(binding: &HostCgroupBinding) -> HostCgroupScope {
 }
 
 #[test]
-fn legacy_v1_is_bound_not_prepared() {
+fn legacy_v1_is_rewritten_before_use() {
     let meta = meta("legacy");
     let mut binding = prepared("/sys/fs/cgroup/removed-parent".into());
     binding.version = 1;
@@ -51,27 +51,43 @@ fn legacy_v1_is_bound_not_prepared() {
     json.as_object_mut().unwrap().remove("prepared");
     std::fs::create_dir_all(&meta).unwrap();
     std::fs::write(binding_path(&meta), serde_json::to_vec(&json).unwrap()).unwrap();
-    assert_eq!(load_host_binding(&meta).unwrap().unwrap(), binding);
-    validate_binding_record(&binding, "run").unwrap();
+
+    let migrated = load_host_binding(&meta).unwrap().unwrap();
+    assert_eq!(migrated.version, HOST_CGROUP_BINDING_VERSION);
+    assert!(!migrated.prepared);
     assert!(
-        binding.scope().is_some(),
-        "legacy v1 without prepared is Bound"
+        migrated.scope().is_some(),
+        "a valid v1 record is already Bound"
     );
-    binding.cleaned = true;
-    binding.empty_confirmed = true;
-    write_binding_atomically(&meta, &binding).unwrap();
+    validate_binding_record(&migrated, "run").unwrap();
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(binding_path(&meta)).unwrap()).unwrap();
+    assert_eq!(on_disk["version"], HOST_CGROUP_BINDING_VERSION);
+    assert_eq!(on_disk["prepared"], false);
+
+    let mut cleaned = migrated;
+    cleaned.cleaned = true;
+    cleaned.empty_confirmed = true;
+    write_binding_atomically(&meta, &cleaned).unwrap();
     assert_eq!(
         reconcile_host_cgroup(&meta, &HostCgroupConfig::disabled(), "run").unwrap(),
         HostCgroupReconcile::AlreadyCleaned
     );
-    // v1 must never smuggle Prepared semantics into an old binding.
-    binding.prepared = true;
-    assert!(validate_binding_record(&binding, "run").is_err());
-    assert!(binding.scope().is_none(), "Prepared never yields a scope");
-    binding.version = HOST_CGROUP_BINDING_VERSION;
-    binding.cleaned = false;
-    assert!(validate_binding_record(&binding, "run").is_err());
-    assert!(binding.scope().is_none(), "Prepared never yields a scope");
+
+    // Both the original omitted field and an explicit false value migrate as Bound.
+    json["prepared"] = serde_json::Value::Bool(false);
+    std::fs::write(binding_path(&meta), serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(
+        load_host_binding(&meta).unwrap().unwrap().version,
+        HOST_CGROUP_BINDING_VERSION
+    );
+
+    // The old schema cannot smuggle a Prepared claim into its one-time migration.
+    json["prepared"] = serde_json::Value::Bool(true);
+    let invalid = serde_json::to_vec(&json).unwrap();
+    std::fs::write(binding_path(&meta), &invalid).unwrap();
+    assert!(load_host_binding(&meta).is_err());
+    assert_eq!(std::fs::read(binding_path(&meta)).unwrap(), invalid);
     std::fs::remove_dir_all(meta).unwrap();
 }
 
@@ -156,7 +172,7 @@ fn prepared_absent_candidate_retires_only_after_identity_validation() {
     let scope = bind_host_cgroup(&config, &meta, "run").unwrap().unwrap();
     assert_ne!(scope.run_root, binding.run_root);
     assert!(!load_host_binding(&meta).unwrap().unwrap().prepared);
-    // Legacy v1 Bound records retain the normal retirement path.
+    // A valid legacy v1 binding is migrated before the normal retirement path.
     let mut legacy = serde_json::to_value(load_host_binding(&meta).unwrap().unwrap()).unwrap();
     legacy["version"] = serde_json::json!(1);
     legacy.as_object_mut().unwrap().remove("prepared");

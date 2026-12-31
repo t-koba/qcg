@@ -193,6 +193,7 @@ pub struct HostCgroupScope {
 
 /// Durable binding retained in `meta/host-cgroup.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostCgroupBinding {
     /// Schema version (`HOST_CGROUP_BINDING_VERSION`).
     pub version: u32,
@@ -207,14 +208,10 @@ pub struct HostCgroupBinding {
     /// Kernel boot id at bind time.
     pub boot_id: String,
     /// Intent persisted before mkdir; never authorizes killing or removing a candidate.
-    /// Legacy v1 bindings are already Bound, not Prepared.
-    #[serde(default)]
     pub prepared: bool,
     /// Whether the subtree was retired (or a never-launched Prepared root was absent).
-    #[serde(default)]
     pub cleaned: bool,
     /// Durable empty confirmation before directory retirement, or Prepared absence.
-    #[serde(default)]
     pub empty_confirmed: bool,
 }
 
