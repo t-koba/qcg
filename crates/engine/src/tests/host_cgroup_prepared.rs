@@ -122,11 +122,13 @@ fn prepared_absent_candidate_retires_only_after_identity_validation() {
     let scope = bind_host_cgroup(&config, &meta, "run").unwrap().unwrap();
     assert_ne!(scope.run_root, binding.run_root);
     assert!(!load_host_binding(&meta).unwrap().unwrap().prepared);
-    // A valid legacy v1 binding is migrated before the normal retirement path.
+    // A valid legacy v1 binding requires explicit migration before retirement.
     let mut legacy = serde_json::to_value(load_host_binding(&meta).unwrap().unwrap()).unwrap();
     legacy["version"] = serde_json::json!(1);
     legacy.as_object_mut().unwrap().remove("prepared");
     std::fs::write(binding_path(&meta), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(load_host_binding(&meta).is_err());
+    assert!(migrate_host_binding(&meta, "run").unwrap());
     retire_host_scope(&meta, &scope).unwrap();
     std::fs::remove_dir_all(meta).unwrap();
 }
