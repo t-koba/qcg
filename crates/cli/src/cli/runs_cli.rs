@@ -160,6 +160,27 @@ pub(crate) fn migrate_step_budget(runs_dir: &Utf8Path, id: &str, json_output: bo
     Ok(())
 }
 
+/// Offline-converts one valid Bound host-cgroup v1 record to v2.
+/// Stop every qcg writer first; any refused record remains byte-for-byte unchanged.
+pub(crate) fn migrate_host_cgroup(runs_dir: &Utf8Path, id: &str, json_output: bool) -> Result<()> {
+    let run_dir = resolve_run_dir(runs_dir, id)?;
+    let converted =
+        engine::host_cgroup::migrate_host_binding(&run_dir.join("meta"), id).map_err(|error| {
+            anyhow::anyhow!("cannot convert host-cgroup binding for run {id:?}: {error}")
+        })?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"id": id, "converted": converted}))?
+        );
+    } else if converted {
+        println!("converted {id}: host-cgroup binding migrated to v2");
+    } else {
+        println!("unchanged {id}: no legacy host-cgroup binding to migrate");
+    }
+    Ok(())
+}
+
 pub(crate) fn compare_runs(
     runs_dir: &Utf8Path,
     reference_id: &str,

@@ -105,9 +105,11 @@ credential-like values.
 
 Before upgrading an existing run store, stop its writers and follow the
 [operations guide](docs/operations.md) for required journal-identity,
-run-journal budget and idempotency conversions. Valid v1 `host-cgroup.json`
-bindings migrate atomically to v2 as Bound; malformed identities and legacy
-`prepared: true` records remain fail-closed. The idempotency conversion adds
+run-journal budget and idempotency conversions. Existing v1
+`host-cgroup.json` records require the explicit offline
+`qcg runs migrate-host-cgroup` conversion before the v2-only reader starts;
+malformed, duplicate-field, and legacy `prepared: true` records remain
+fail-closed. The idempotency conversion adds
 missing Ready publication identities and upgrades its index without renewing
 TTL. Older unsupported records are not silently adopted. Release uploads handle
 GitHub-renamed assets and ambiguous publish responses on retry.

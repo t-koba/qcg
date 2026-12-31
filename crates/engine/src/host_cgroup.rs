@@ -215,10 +215,23 @@ pub fn binding_path(meta_dir: &Utf8Path) -> Utf8PathBuf {
     meta_dir.join(HOST_CGROUP_BINDING_FILE)
 }
 
-/// Loads the persisted binding when present. Missing means never bound.
+/// Loads only the current persisted binding. Missing means never bound.
 pub fn load_host_binding(
     meta_dir: &Utf8Path,
 ) -> Result<Option<HostCgroupBinding>, HostCgroupError> {
+    let Some(bytes) = read_binding_bytes(meta_dir)? else {
+        return Ok(None);
+    };
+    let binding: HostCgroupBinding = serde_json::from_slice(&bytes)?;
+    if binding.version != HOST_CGROUP_BINDING_VERSION {
+        return Err(HostCgroupError::identity(
+            "unsupported host-cgroup binding version; convert it offline before use",
+        ));
+    }
+    Ok(Some(binding))
+}
+
+fn read_binding_bytes(meta_dir: &Utf8Path) -> Result<Option<Vec<u8>>, HostCgroupError> {
     let path = binding_path(meta_dir);
     // Also refuse reparse/symlink records on non-Unix hosts; Unix's open below
     // is authoritative against leaf replacement between this check and open.
@@ -256,68 +269,115 @@ pub fn load_host_binding(
             "host-cgroup binding exceeds schema bound",
         ));
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let binding = if value.get("version").and_then(serde_json::Value::as_u64) == Some(1) {
-        migrate_legacy_host_binding(meta_dir, value)?
-    } else {
-        serde_json::from_value(value)?
-    };
-    Ok(Some(binding))
+    Ok(Some(bytes))
+}
+
+/// Converts one legacy v1 binding offline on Linux. Stop every qcg writer
+/// first; this operation validates and atomically rewrites the record but
+/// never cleans a cgroup. Returns `false` when absent or already current.
+pub fn migrate_host_binding(
+    meta_dir: &Utf8Path,
+    expected_run_id: &str,
+) -> Result<bool, HostCgroupError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (meta_dir, expected_run_id);
+        Err(HostCgroupError::identity(
+            "host-cgroup binding migration is Linux-only",
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(bytes) = read_binding_bytes(meta_dir)? else {
+            return Ok(false);
+        };
+        let stored: HostCgroupBindingMigrationRecord = serde_json::from_slice(&bytes)?;
+        if stored.run_id != expected_run_id {
+            return Err(HostCgroupError::identity(
+                "host-cgroup binding belongs to another run; refusing migration",
+            ));
+        }
+        let migrate = stored.version == 1;
+        let binding = stored.into_current()?;
+        validate_binding_record(&binding, expected_run_id)?;
+        if migrate {
+            write_binding_atomically(meta_dir, &binding)?;
+        }
+        Ok(migrate)
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LegacyHostCgroupBindingV1 {
+struct HostCgroupBindingMigrationRecord {
     version: u32,
     run_id: String,
     nonce: String,
     delegated_parent: PathBuf,
     run_root: PathBuf,
     boot_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_bool")]
     prepared: Option<bool>,
-    #[serde(default)]
-    cleaned: bool,
-    #[serde(default)]
-    empty_confirmed: bool,
+    #[serde(default, deserialize_with = "deserialize_present_bool")]
+    cleaned: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present_bool")]
+    empty_confirmed: Option<bool>,
 }
 
 #[cfg(target_os = "linux")]
-fn migrate_legacy_host_binding(
-    meta_dir: &Utf8Path,
-    value: serde_json::Value,
-) -> Result<HostCgroupBinding, HostCgroupError> {
-    let legacy: LegacyHostCgroupBindingV1 = serde_json::from_value(value)?;
-    if legacy.version != 1 || legacy.prepared.unwrap_or(false) {
-        return Err(HostCgroupError::identity(
-            "legacy host-cgroup binding claims Prepared; refusing",
-        ));
-    }
-    let binding = HostCgroupBinding {
-        version: HOST_CGROUP_BINDING_VERSION,
-        run_id: legacy.run_id,
-        nonce: legacy.nonce,
-        delegated_parent: legacy.delegated_parent,
-        run_root: legacy.run_root,
-        boot_id: legacy.boot_id,
-        prepared: false,
-        cleaned: legacy.cleaned,
-        empty_confirmed: legacy.empty_confirmed,
-    };
-    validate_binding_record(&binding, &binding.run_id)?;
-    write_binding_atomically(meta_dir, &binding)?;
-    Ok(binding)
+fn deserialize_present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <bool as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn migrate_legacy_host_binding(
-    _meta_dir: &Utf8Path,
-    _value: serde_json::Value,
-) -> Result<HostCgroupBinding, HostCgroupError> {
-    Err(HostCgroupError::identity(
-        "legacy host-cgroup binding must be migrated on Linux; refusing",
-    ))
+#[cfg(target_os = "linux")]
+impl HostCgroupBindingMigrationRecord {
+    fn into_current(self) -> Result<HostCgroupBinding, HostCgroupError> {
+        let (prepared, cleaned, empty_confirmed) = match self.version {
+            1 => {
+                if self.prepared == Some(true) {
+                    return Err(HostCgroupError::identity(
+                        "legacy host-cgroup binding claims Prepared; refusing",
+                    ));
+                }
+                (
+                    false,
+                    self.cleaned.unwrap_or(false),
+                    self.empty_confirmed.unwrap_or(false),
+                )
+            }
+            HOST_CGROUP_BINDING_VERSION => (
+                self.prepared.ok_or_else(|| {
+                    HostCgroupError::identity("current host-cgroup binding lacks prepared")
+                })?,
+                self.cleaned.ok_or_else(|| {
+                    HostCgroupError::identity("current host-cgroup binding lacks cleaned")
+                })?,
+                self.empty_confirmed.ok_or_else(|| {
+                    HostCgroupError::identity("current host-cgroup binding lacks empty_confirmed")
+                })?,
+            ),
+            _ => {
+                return Err(HostCgroupError::identity(
+                    "unsupported host-cgroup binding version; refusing",
+                ));
+            }
+        };
+        Ok(HostCgroupBinding {
+            version: HOST_CGROUP_BINDING_VERSION,
+            run_id: self.run_id,
+            nonce: self.nonce,
+            delegated_parent: self.delegated_parent,
+            run_root: self.run_root,
+            boot_id: self.boot_id,
+            prepared,
+            cleaned,
+            empty_confirmed,
+        })
+    }
 }
 
 /// Binds and records a unique run root before launch; disabled returns `None`.

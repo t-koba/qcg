@@ -185,6 +185,26 @@ cannot prove exact usage are refused unchanged.
    only after every retained run either converts cleanly or is accounted for
    outside the reader.
 
+## Pre-install host-cgroup binding conversion
+
+The current host-cgroup reader accepts only schema v2. If the store contains
+v1 `meta/host-cgroup.json` files, stop every qcg writer on every host and keep
+them stopped through conversion. List candidate files with
+`find /var/lib/qcg/runs -path '*/meta/host-cgroup.json' -type f -print`, then
+invoke the command once for each corresponding run id:
+
+```bash
+qcg runs migrate-host-cgroup --runs-dir /var/lib/qcg/runs <run-id>
+```
+
+This Linux-only offline command parses the record as a typed schema, validates
+its run, nonce and root identity, and atomically rewrites only a valid Bound v1
+record to v2. It never cleans a cgroup. Duplicate or unknown fields, `prepared: true`,
+unsupported versions and invalid identity are refused without changing the
+file. Keep refused runs outside the new reader and handle them separately;
+install or start the v2-only reader only after every retained record is
+converted or accounted for outside the store.
+
 ## Host-process crash containment configuration
 
 Linux cgroup-v2 crash recovery for `trusted_host` commands and host MCP stdio

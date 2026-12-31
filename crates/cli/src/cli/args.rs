@@ -475,6 +475,15 @@ pub(crate) enum RunsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Offline-convert one legacy host-cgroup binding from schema v1 to v2 on Linux.
+    /// Stop every qcg writer first; conversion never performs cgroup cleanup.
+    MigrateHostCgroup {
+        id: String,
+        #[arg(long = "runs-dir", default_value = ".data/runs")]
+        runs_dir: Utf8PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

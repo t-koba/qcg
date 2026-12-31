@@ -41,56 +41,6 @@ fn candidate_scope(binding: &HostCgroupBinding) -> HostCgroupScope {
     }
 }
 
-#[test]
-fn legacy_v1_is_rewritten_before_use() {
-    let meta = meta("legacy");
-    let mut binding = prepared("/sys/fs/cgroup/removed-parent".into());
-    binding.version = 1;
-    binding.prepared = false;
-    let mut json = serde_json::to_value(&binding).unwrap();
-    json.as_object_mut().unwrap().remove("prepared");
-    std::fs::create_dir_all(&meta).unwrap();
-    std::fs::write(binding_path(&meta), serde_json::to_vec(&json).unwrap()).unwrap();
-
-    let migrated = load_host_binding(&meta).unwrap().unwrap();
-    assert_eq!(migrated.version, HOST_CGROUP_BINDING_VERSION);
-    assert!(!migrated.prepared);
-    assert!(
-        migrated.scope().is_some(),
-        "a valid v1 record is already Bound"
-    );
-    validate_binding_record(&migrated, "run").unwrap();
-    let on_disk: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(binding_path(&meta)).unwrap()).unwrap();
-    assert_eq!(on_disk["version"], HOST_CGROUP_BINDING_VERSION);
-    assert_eq!(on_disk["prepared"], false);
-
-    let mut cleaned = migrated;
-    cleaned.cleaned = true;
-    cleaned.empty_confirmed = true;
-    write_binding_atomically(&meta, &cleaned).unwrap();
-    assert_eq!(
-        reconcile_host_cgroup(&meta, &HostCgroupConfig::disabled(), "run").unwrap(),
-        HostCgroupReconcile::AlreadyCleaned
-    );
-
-    // Both the original omitted field and an explicit false value migrate as Bound.
-    json["prepared"] = serde_json::Value::Bool(false);
-    std::fs::write(binding_path(&meta), serde_json::to_vec(&json).unwrap()).unwrap();
-    assert_eq!(
-        load_host_binding(&meta).unwrap().unwrap().version,
-        HOST_CGROUP_BINDING_VERSION
-    );
-
-    // The old schema cannot smuggle a Prepared claim into its one-time migration.
-    json["prepared"] = serde_json::Value::Bool(true);
-    let invalid = serde_json::to_vec(&json).unwrap();
-    std::fs::write(binding_path(&meta), &invalid).unwrap();
-    assert!(load_host_binding(&meta).is_err());
-    assert_eq!(std::fs::read(binding_path(&meta)).unwrap(), invalid);
-    std::fs::remove_dir_all(meta).unwrap();
-}
-
 // Exercise the retirement mechanism without delegation. Public reconciliation's
 // Linux identity/parent checks are exercised separately in delegated tests.
 #[test]
