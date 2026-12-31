@@ -82,7 +82,8 @@ erasing known charges.
 without building the full CLI or writing a second OpenAPI file. Browser CI
 can reuse compiled Rust dependencies across runs. Main promotion reuses only
 the latest complete passing CI run for the same commit; newer failures or
-incomplete evidence run the full suite.
+incomplete evidence run the full suite. The frontend generator uses a patched
+YAML parser.
 The browser uses less memory when reading large live run events and resumes
 from the last valid event after malformed JSON or a missing sequence number.
 `runs compare` verifies recorded generator packages before reporting. OTLP
