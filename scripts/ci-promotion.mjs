@@ -28,33 +28,24 @@ export function hasReusableMizuRun(payload, sha) {
     return false;
   }
   if (matchingRuns.length === 1) return matchingRuns[0].conclusion === "success";
-  if (
-    !matchingRuns.every(
-      (run) =>
-        Number.isSafeInteger(run.run_number) &&
-        run.run_number > 0 &&
-        Number.isSafeInteger(run.run_attempt) &&
-        run.run_attempt > 0,
-    )
-  ) {
-    return false;
-  }
 
-  // The API list order is not evidence of recency; run numbers and attempts are.
-  let latest = matchingRuns[0];
-  for (const run of matchingRuns.slice(1)) {
-    const newer =
-      run.run_number > latest.run_number ||
-      (run.run_number === latest.run_number && run.run_attempt > latest.run_attempt);
-    if (newer) {
-      latest = run;
-      continue;
+  const updateTimes = matchingRuns.map((run) =>
+    typeof run.updated_at === "string" ? Date.parse(run.updated_at) : Number.NaN,
+  );
+  if (!updateTimes.every(Number.isFinite)) return false;
+
+  // A rerun keeps its run_number, so completed update times establish recency.
+  let latest = -1;
+  let tied = false;
+  for (let index = 0; index < matchingRuns.length; index += 1) {
+    if (updateTimes[index] > (latest < 0 ? Number.NEGATIVE_INFINITY : updateTimes[latest])) {
+      latest = index;
+      tied = false;
+    } else if (updateTimes[index] === updateTimes[latest]) {
+      tied = true;
     }
-    const tied =
-      run.run_number === latest.run_number && run.run_attempt === latest.run_attempt;
-    if (tied) return false;
   }
-  return latest.conclusion === "success";
+  return !tied && matchingRuns[latest].conclusion === "success";
 }
 
 export async function hasVerifiedPromotionCi({
