@@ -5,10 +5,11 @@
 Describe a generator in `qcg.toml`: accepted inputs, workflow, resources,
 permissions, approvals, schemas, budgets, and outputs. qcg validates the
 contract before execution, runs its declared workflow, and checks structured
-model results locally. Runs retain their history, artifacts, and usage so that
-results can be inspected, compared, and resumed without repeating settled
-work. The bundled demo and HTTP API expose generator inputs and run progress,
-results, and traces.
+model results locally. Runs retain their history, artifacts, and usage for
+inspection and comparison. Eligible continuations preserve settled work;
+ambiguous recovery is refused rather than risking duplicate effects. The
+bundled demo and HTTP API expose generator inputs and run progress, results,
+and traces.
 
 ## Providers and integrations
 
