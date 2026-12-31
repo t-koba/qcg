@@ -115,6 +115,26 @@ fn valid_content(value: &Value) -> bool {
     matches!(value, Value::String(_) | Value::Object(_) | Value::Array(_))
 }
 
+/// Return protocol-valid token usage from the configured response envelope
+/// even when a separate answer field prevents the full decision from parsing.
+/// Invalid or absent usage is never converted into a charge.
+pub(crate) fn reported_decision_usage(
+    value: &Value,
+    wrapper: DecisionResponseWrapper,
+) -> Option<TokenUsage> {
+    let body = match wrapper {
+        DecisionResponseWrapper::Direct => value,
+        DecisionResponseWrapper::Result => value.get("result")?,
+        DecisionResponseWrapper::Auto => value.get("result").unwrap_or(value),
+    };
+    let usage: DecisionUsage = serde_json::from_value(body.get("usage")?.clone()).ok()?;
+    Some(TokenUsage {
+        input: usage.input_tokens,
+        output: usage.output_tokens,
+        ..TokenUsage::default()
+    })
+}
+
 /// Mechanism mapping from the provider's HTTP JSON body back onto the typed
 /// decision. `wrapper` comes from the registry row: `Direct` accepts only
 /// the top-level TypeSafe shape, `Result` requires the Cloudflare

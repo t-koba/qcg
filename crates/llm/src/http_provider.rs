@@ -1059,11 +1059,17 @@ impl LlmProvider for HttpProvider {
                 self.spec.decision_input_wrapper,
             );
             let (value, _) = self.send_json(payload, &req.model).await?;
+            // Capture only protocol-valid usage, independently of the answer
+            // shape: malformed answers can still follow a billed request.
+            let usage = crate::reported_decision_usage(&value, self.spec.decision_response_wrapper);
             let response =
-                crate::parse_decision_response(value, self.spec.decision_response_wrapper)?;
-            // A rejected decision reply was still billed: keep its validated
-            // usage with the failure, as chat terminals do, so the gateway
-            // can settle it instead of treating the attempt as free.
+                match crate::parse_decision_response(value, self.spec.decision_response_wrapper) {
+                    Ok(response) => response,
+                    Err(mut error) => {
+                        error.failed_usage = usage.map(Box::new);
+                        return Err(error);
+                    }
+                };
             if let Err(mut error) = response.validate(&req) {
                 error.failed_usage = Some(Box::new(response.token_usage()));
                 return Err(error);
@@ -1404,39 +1410,61 @@ mod loopback_stream_tests {
 
     #[tokio::test]
     async fn rejected_decision_response_keeps_validated_usage() {
-        let (base_url, server) = spawn_json_response(
-            r#"{"model":"decision-model","answers":{},"usage":{"input_tokens":7,"output_tokens":3}}"#,
-        );
-        let spec: ProviderSpec = serde_json::from_value(json!({
-            "id": "loopback",
-            "api": "system_one",
-            "base_url": base_url,
-            "retry_attempts": 1,
-            "timeout_seconds": 30,
-        }))
-        .expect("test provider spec should parse");
-        let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
-        let request = crate::DecisionRequest {
-            provider: "loopback".into(),
-            model: "decision-model".into(),
-            state: json!({"ready": true}),
-            questions: BTreeMap::from([(
-                "accept".into(),
-                crate::DecisionQuestion::Noul {
-                    instructions: json!("Accept?"),
-                    criteria: None,
-                },
-            )]),
-        };
-        let error = provider
-            .decide(request)
-            .await
-            .expect_err("a decision answer missing a question must fail");
-        server.join().expect("test server must finish");
-        assert_eq!(
-            error.failed_usage.map(|usage| (usage.input, usage.output)),
-            Some((7, 3))
-        );
+        for (wrapper, body, expected_usage) in [
+            (
+                "auto",
+                r#"{"model":"decision-model","answers":{},"usage":{"input_tokens":7,"output_tokens":3}}"#,
+                Some((7, 3)),
+            ),
+            (
+                "auto",
+                r#"{"model":"decision-model","answers":{"accept":{"type":"noul","noul":"not-a-number"}},"usage":{"input_tokens":7,"output_tokens":3}}"#,
+                Some((7, 3)),
+            ),
+            (
+                "result",
+                r#"{"success":true,"result":{"model":"decision-model","answers":{"accept":{"type":"noul","noul":"not-a-number"}},"usage":{"input_tokens":7,"output_tokens":3}}}"#,
+                Some((7, 3)),
+            ),
+            (
+                "auto",
+                r#"{"model":"decision-model","answers":{},"usage":{"input_tokens":-1,"output_tokens":3}}"#,
+                None,
+            ),
+        ] {
+            let (base_url, server) = spawn_json_response(body);
+            let spec: ProviderSpec = serde_json::from_value(json!({
+                "id": "loopback",
+                "api": "system_one",
+                "base_url": base_url,
+                "decision_response_wrapper": wrapper,
+                "retry_attempts": 1,
+                "timeout_seconds": 30,
+            }))
+            .expect("test provider spec should parse");
+            let provider = HttpProvider::from_spec(spec, &policy::OperationalLimits::default());
+            let request = crate::DecisionRequest {
+                provider: "loopback".into(),
+                model: "decision-model".into(),
+                state: json!({"ready": true}),
+                questions: BTreeMap::from([(
+                    "accept".into(),
+                    crate::DecisionQuestion::Noul {
+                        instructions: json!("Accept?"),
+                        criteria: None,
+                    },
+                )]),
+            };
+            let error = provider
+                .decide(request)
+                .await
+                .expect_err("an invalid decision answer must fail");
+            server.join().expect("test server must finish");
+            assert_eq!(
+                error.failed_usage.map(|usage| (usage.input, usage.output)),
+                expected_usage
+            );
+        }
     }
 
     #[tokio::test]
