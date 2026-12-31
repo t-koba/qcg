@@ -427,6 +427,9 @@ mod tests {
         assert_eq!(fs::read(&marker).unwrap(), b"1");
 
         fs::remove_file(&marker).unwrap();
+        // Marker publication creates this empty staging directory. Remove it
+        // so directory iteration tests the Ready record, not unrelated state.
+        fs::remove_dir(dir.join(".temps")).unwrap();
         let path = dir.join(format!("{}.json", "a".repeat(64)));
         let old = br#"{"key":"old","generation":1}"#;
         fs::write(&path, old).unwrap();
