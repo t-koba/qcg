@@ -926,6 +926,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn input_schema_format_is_an_annotation_not_a_server_constraint() {
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "generator": { "id": "format-test", "name": "Format test", "version": "1.0.0" },
+            "inputs": {
+                "stages": [{
+                    "id": "initial",
+                    "fields": [{
+                        "id": "uri",
+                        "type": "string",
+                        "required": true,
+                        "schema": { "type": "string", "format": "uri" }
+                    }]
+                }]
+            }
+        }))
+        .expect("manifest with a format annotation should parse");
+        let values = manifest
+            .resolve_inputs(BTreeMap::from([(
+                "uri".into(),
+                serde_json::json!("not a URI"),
+            )]))
+            .expect("the default format annotation must not reject a value");
+        assert_eq!(values["uri"], "not a URI");
+    }
+
+    #[test]
     fn inputs_reject_dynamic_options() {
         let field: InputField = serde_json::from_value(serde_json::json!({
             "id": "model",

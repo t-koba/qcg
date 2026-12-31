@@ -296,13 +296,7 @@ export function schemaNumber(ui: JsonObject, schema: JsonObject, uiKey: string, 
 
 export function schemaInputType(schema: JsonSchema, ui: JsonObject, canonicalType?: string): string {
   if (canonicalType === "file" || ui.widget === "file" || schema.contentEncoding === "binary" || schema.contentEncoding === "base64") return "file";
-  const format = typeof ui.format === "string" ? ui.format : schema.format;
-  if (typeof ui.input_type === "string" && INPUT_TYPES.has(ui.input_type) && !(format === "uri-reference" && ui.input_type === "url")) return ui.input_type;
-  if (format === "email" || format === "uri" || format === "url" || format === "date" || format === "date-time" || format === "time" || format === "month" || format === "week") {
-    if (format === "url") return "url";
-    if (format === "uri") return "text";
-    return format === "date-time" ? "datetime-local" : format;
-  }
+  if (typeof ui.input_type === "string" && INPUT_TYPES.has(ui.input_type)) return ui.input_type;
   return "text";
 }
 
@@ -515,7 +509,6 @@ export function validateSchemaValue(schema: JsonSchema, value: unknown, path: Pa
     const length = [...value].length;
     if (typeof schema.minLength === "number" && length < schema.minLength) issues.push({ path, keyword: "minLength", message: `must contain at least ${schema.minLength} characters` });
     if (typeof schema.maxLength === "number" && length > schema.maxLength) issues.push({ path, keyword: "maxLength", message: `must contain at most ${schema.maxLength} characters` });
-    if (typeof schema.format === "string" && !matchesFormat(schema.format, value)) issues.push({ path, keyword: "format", message: `must be a valid ${schema.format}` });
   }
   if (typeof value === "number" && Number.isFinite(value)) {
     if (typeof schema.minimum === "number" && value < schema.minimum) issues.push({ path, keyword: "minimum", message: `must be at least ${schema.minimum}` });
@@ -665,20 +658,6 @@ function matchesType(type: string, value: unknown): boolean {
 
 function isEmptyValue(value: unknown): boolean {
   return value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
-}
-
-function matchesFormat(format: string, value: string): boolean {
-  if (format === "email") return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
-  if (format === "uri" || format === "url") {
-    try { return Boolean(new URL(value)); } catch { return false; }
-  }
-  if (format === "uri-reference") {
-    try { return Boolean(new URL(value, "https://example.invalid")); } catch { return false; }
-  }
-  if (format === "date") return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
-  if (format === "date-time") return !Number.isNaN(Date.parse(value));
-  if (format === "time") return /^\d{2}:\d{2}(:\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/.test(value);
-  return true;
 }
 
 function isMultipleOf(value: number, divisor: number): boolean {

@@ -9,7 +9,9 @@ model results locally. Runs retain their history, artifacts, and usage for
 inspection and comparison. Eligible continuations preserve settled work;
 ambiguous recovery is refused rather than risking duplicate effects. The
 bundled demo and HTTP API expose generator inputs and run progress, results,
-and traces.
+and traces. JSON Schema `format` is annotation-only in the default contract
+validation path; use assertion keywords such as `pattern` for enforced values,
+and use `ui.input_type` only to choose a browser control.
 
 ## Providers and integrations
 

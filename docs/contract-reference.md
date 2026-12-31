@@ -312,9 +312,13 @@ Input field fields:
 - `item_type`
 - `schema`: arbitrary JSON Schema applied after the canonical field-type
   conversion. This is the authoritative extension surface for constraints not
-  represented by the convenience fields above.
+  represented by the convenience fields above. Under qcg's default JSON Schema
+  configuration, `format` is an annotation only and is not asserted by the
+  server or bundled form; use assertion keywords such as `pattern` when the
+  contract must enforce a value.
 - `ui`: renderer-neutral metadata. The bundled Web UI understands `widget`,
-  `input_type`, and `rows`; other clients may define additional keys without
+  `input_type`, and `rows`; `input_type` selects a browser control and does not
+  change server validation. Other clients may define additional keys without
   changing the execution contract.
 
 Only active stages are resolved. A stage is active when `when` is absent or

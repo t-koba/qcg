@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { InputField } from "./api/client";
-import { encodeBase64, fieldKind, fieldSchema, isBlockingSchemaIssue, isSafeFileName, MAX_SCHEMA_NODES, normalizeList, removePath, resolveSchemaReferences, schemaBranchInitialValue, schemaDefaultOr, schemaKind, schemaNodeCount, setPath, validateField, validateInputField, validateSchemaValue, valueNodeCountExceeded } from "./field";
+import { encodeBase64, fieldKind, fieldSchema, isBlockingSchemaIssue, isSafeFileName, MAX_SCHEMA_NODES, normalizeList, removePath, resolveSchemaReferences, schemaBranchInitialValue, schemaDefaultOr, schemaKind, schemaNodeCount, schemaInputType, setPath, validateField, validateInputField, validateSchemaValue, valueNodeCountExceeded } from "./field";
 
 function field(overrides: Partial<InputField> = {}): InputField {
   return { id: "value", label: null, label_i18n: {}, type: "string", required: false, default: null, pattern: null, options: [], option_labels_i18n: {}, min_items: null, item_type: null, ...overrides };
@@ -156,25 +156,22 @@ describe("field contracts", () => {
     expect(removePath(changed, ["service", "ports", 0])).toEqual({ service: { ports: [9090] } });
   });
 
-  it("validates oneOf and format constraints without executing schema content", () => {
+  it("treats format as a schema annotation and leaves control choice to the UI", () => {
+    const schema = { type: "string", format: "uri" };
+    expect(validateSchemaValue(schema, "not a URI")).toEqual([]);
+    expect(schemaInputType(schema, {})).toBe("text");
+    expect(schemaInputType(schema, { input_type: "url" })).toBe("url");
+  });
+
+  it("still validates oneOf branches structurally", () => {
     const schema = {
       oneOf: [
         { type: "object", required: ["kind"], properties: { kind: { const: "local" }, path: { type: "string" } } },
         { type: "object", required: ["kind"], properties: { kind: { const: "remote" }, url: { type: "string", format: "uri" } } },
       ],
     };
-    expect(validateSchemaValue(schema, { kind: "remote", url: "not-a-url" }).some((issue) => issue.keyword === "format")).toBe(true);
+    expect(validateSchemaValue(schema, { kind: "remote", url: "not a URI" })).toEqual([]);
     expect(validateSchemaValue(schema, { kind: "other" })[0]?.keyword).toBe("oneOf");
-  });
-
-  it("requires absolute uri and url values while allowing uri references", () => {
-    const uriSchema = { type: "string", format: "uri" };
-    const urlSchema = { type: "string", format: "url" };
-    const referenceSchema = { type: "string", format: "uri-reference" };
-    expect(validateSchemaValue(uriSchema, "/relative").some((issue) => issue.keyword === "format")).toBe(true);
-    expect(validateSchemaValue(urlSchema, "//host/path").some((issue) => issue.keyword === "format")).toBe(true);
-    expect(validateSchemaValue(uriSchema, "https://example.test/path")).toEqual([]);
-    expect(validateSchemaValue(referenceSchema, "./relative")).toEqual([]);
   });
 
   it("shares file safety rules with nested and top-level controls", () => {
