@@ -1669,6 +1669,51 @@ mod tests {
     }
 
     #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn callback_issuer_mismatch_is_rejected_before_token_exchange() {
+        use crate::test_support::{OAuthFixture, OAuthRefresh};
+        use std::convert::Infallible;
+
+        let fixture = OAuthFixture::start("issuer-mismatch", 60, OAuthRefresh::Transient).await;
+        let prepared = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture
+                .mcp
+                .prepare_authorization(fixture.server_id(), "http://127.0.0.1/callback"),
+        )
+        .await
+        .expect("OAuth preparation must finish before the watchdog")
+        .expect("OAuth preparation must succeed");
+        let state = OAuthFixture::authorization_state(prepared.authorization_url());
+        prepared
+            .commit_with(|_| Ok::<(), Infallible>(()))
+            .await
+            .expect("OAuth preparation must commit");
+
+        let mut callback = Url::parse("http://127.0.0.1/callback").unwrap();
+        callback.query_pairs_mut().extend_pairs([
+            ("code", "test-code"),
+            ("state", state.as_str()),
+            ("iss", "https://wrong.example/issuer"),
+        ]);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture.mcp.complete_authorization(callback.as_str()),
+        )
+        .await
+        .expect("OAuth callback must finish before the watchdog");
+
+        assert!(matches!(result, Err(McpError::Authorization(_))));
+        assert_eq!(
+            fixture
+                .token_posts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "issuer mismatch must be rejected before sending the authorization code"
+        );
+    }
+
+    #[cfg(feature = "mcp-oauth")]
     async fn check_delayed_callback(cancel_caller: bool) {
         use rmcp::transport::auth::{OAuthHttpClient, OAuthHttpClientFuture, OAuthHttpRequest};
         use tokio::{sync::Notify, time::timeout};
