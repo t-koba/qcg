@@ -44,11 +44,13 @@ Each run has its own workspace and durable journal. Current journal identities,
 host-cgroup bindings, and idempotency records use one qcg-owned format; older
 or malformed records are refused without being rewritten. qcg provides no
 conversion commands for unreleased internal formats. Keep such data outside an
-active store for operator handling. Package installs reject ZIP entries with
-overlapping compressed data and accept ZIP64 archives with prepended
-self-extracting data. Package manifest, SBOM, and provenance files are limited
-to 8 MiB each by default, with a configurable override. HTTP requests follow
-at most ten redirects by default; the contract can set a different limit.
+active store for operator handling. If graceful shutdown cannot settle runs,
+qcg returns an error and keeps its best-effort engine-task cleanup armed rather
+than treating them as settled. Package installs reject ZIP entries with overlapping compressed data
+and accept ZIP64 archives with prepended self-extracting data. Package manifest,
+SBOM, and provenance files are limited to 8 MiB each by default, with a
+configurable override. HTTP requests follow at most ten redirects by default;
+the contract can set a different limit.
 External formats and protocols remain supported where documented.
 
 The HTTP API is described by the [published OpenAPI document](docs/openapi.json).

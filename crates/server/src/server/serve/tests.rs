@@ -891,6 +891,31 @@ async fn h04_graceful_join_keeps_guard_until_both_sides_done() {
 }
 
 #[tokio::test]
+async fn failed_run_settlement_keeps_engine_abort_guard_armed() {
+    // A run-settlement error is not proof that all engine tasks ended.
+    // Dropping the coordinator must still abort a live task and release the
+    // store lock, just as the outer-deadline path does.
+    let (_temp_guard, _root, generators, runs) = serve_dirs("e05-run-settlement-error");
+    write_slow_generator(&generators);
+    let service = single_run_service(&generators, &runs);
+    start_live_slow_run(&service).await;
+    let tasks = resident_tasks(Vec::new(), Vec::new(), Some(service.clone()));
+
+    let error = settle_shutdown_with_deadline(
+        tasks,
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(5),
+        async { Err::<(), anyhow::Error>(anyhow::anyhow!("injected run settlement failure")) },
+    )
+    .await
+    .expect_err("run-settlement failure must propagate");
+    assert_eq!(error.to_string(), "injected run settlement failure");
+
+    drop(service);
+    drop(acquire_store_after_release(&generators, &runs).await);
+}
+
+#[tokio::test]
 async fn wedged_shutdown_surfaces_an_error_through_the_deadline_path() {
     // E05: a wedged resident task plus a never-settling run future must
     // surface an error through the shared helper's outer deadline instead

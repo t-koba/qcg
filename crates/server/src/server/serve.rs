@@ -1087,10 +1087,13 @@ where
 {
     match tokio::time::timeout(deadline, async {
         let (tasks_result, runs_result) = tokio::join!(tasks.shutdown(grace), run_settlement);
-        // H04: both sides are done here (join! completed), so the abort
-        // guard is disarmed exactly once. The timeout path drops `tasks`
-        // without reaching this line, preserving forced recovery.
-        tasks.disarm_engine_cleanup();
+        // H04: only successful run settlement proves every engine task has
+        // converged. On a settlement error, leave the guard armed so Drop
+        // performs best-effort abort cleanup for any runs not settled. The timeout path also
+        // drops `tasks` without reaching this line.
+        if runs_result.is_ok() {
+            tasks.disarm_engine_cleanup();
+        }
         tasks_result?;
         runs_result.map_err(Into::into)
     })
