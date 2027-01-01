@@ -300,7 +300,14 @@ pub fn run_event_reference_markdown() -> String {
         };
         markdown.push_str(&format!("| `{event}` | {fields} |\n"));
     }
-    markdown.push_str("\n`agent_failed.tool_call_id` identifies a delegated call. `resource_exhaustion` records `resource`, `used` and `allowed`. An absent `llm_route_failed.cost_microusd` means the attempt was not priced. `llm_cost_unresolved.web_search` marks unresolved search liability with null `calls` and `cost_microusd`.\n");
+    markdown.push_str(
+        "\n`agent_failed.tool_call_id` identifies a delegated call. `resource_exhaustion` \
+         records `resource`, `used` and `allowed`. An absent `llm_route_failed.cost_microusd` \
+         means no settled price is available, not that the provider charged zero. `cost_estimated` \
+         marks incomplete usage/pricing or an estimate; a possibly dispatched failure with missing \
+         or invalid usage keeps cost reports inexact. `llm_cost_unresolved.web_search` marks \
+         unresolved search liability with null `calls` and `cost_microusd`.\n",
+    );
     markdown.push_str(
         "\n`run_error.run_reference` (`resource`, `selector_kind`, `selector_value`) is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.\n",
     );

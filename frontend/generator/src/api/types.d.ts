@@ -565,8 +565,9 @@ type QcgModel64 = {
      */
     cache_write_policy?: QcgModel17 | null;
     /**
-     * True when token pricing is incomplete or estimated, including retries.
-     * Missing rates can understate spend; cache estimates can overstate it.
+     * True when usage or token pricing is incomplete or estimated, including
+     * retries. Missing usage/rates can understate spend; cache estimates can
+     * overstate it.
      */
     cost_estimated: boolean;
     /**
@@ -823,8 +824,9 @@ type QcgModel77 = {
 type QcgModel78 = {
     attempt: number;
     /**
-     * True when token pricing is incomplete or estimated, including retries.
-     * Missing rates can understate spend; cache estimates can overstate it.
+     * True when usage or token pricing is incomplete or estimated, including
+     * retries. Missing usage/rates can understate spend; cache estimates can
+     * overstate it.
      */
     cost_estimated: boolean;
     /**
@@ -1153,9 +1155,9 @@ type QcgModel111 = {
     cost_usd: number | null;
     metrics: QcgModel123 | null;
     /**
-     * False when a billed call lacked contract pricing, search is unmetered,
-     * a settled cache-split charge is a conservative estimate, or the
-     * pricing contract cannot be resolved; the total is not exact.
+     * False when usage or pricing is incomplete, a charge is estimated,
+     * search is unmetered, or the pricing contract cannot be resolved; the
+     * total is not exact.
      */
     priced: boolean;
     run_id: string;

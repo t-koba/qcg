@@ -4178,10 +4178,10 @@
       },
       "RunReferenceContext": {
         "additionalProperties": false,
-        "description": "Bounded, validated `run_ref` source that failed to resolve. The context\ncarries only bounded tokens (1\u2013128 ASCII letters/digits or `._-`) for\nthe resource and selector value plus the selector kind; artifact names,\ndigests, filesystem paths, and underlying error text never enter this\nshape.",
+        "description": "Bounded, validated `run_ref` source that failed to resolve. The context\ncarries only bounded tokens (1–128 ASCII letters/digits or `._-`) for\nthe resource and selector value plus the selector kind; artifact names,\ndigests, filesystem paths, and underlying error text never enter this\nshape.",
         "properties": {
           "resource": {
-            "description": "Validated resource token: 1\u2013128 ASCII letters/digits or `._-`.",
+            "description": "Validated resource token: 1–128 ASCII letters/digits or `._-`.",
             "maxLength": 128,
             "minLength": 1,
             "pattern": "^[A-Za-z0-9._-]+$",
