@@ -172,6 +172,13 @@ pub(super) fn proves_failed_history(
             // model, token usage and a settled cost; ownership of the charge
             // is proved separately against preserved outcomes by the planner.
             RunEventData::LlmCall(_) if started && active.is_some() => {}
+            // Failed-route records are accounting evidence within the active
+            // step, not lifecycle transitions; bind them to that owner.
+            RunEventData::LlmRouteFailed(_)
+                if started
+                    && active
+                        .as_ref()
+                        .is_some_and(|(owner, _)| event["node"].as_str() == Some(*owner)) => {}
             // A fresh memo write records the response of the active call; it
             // is not a cross-run reuse. Reused responses remain unproven here
             // because their parent journal is outside this source.
