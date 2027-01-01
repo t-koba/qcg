@@ -454,16 +454,12 @@ fn continuations_keep_provider_call_ids_and_reasoning_state() {
 }
 
 #[test]
-fn completion_output_limit_is_required_for_chat_apis_only() {
+fn chat_output_limits_are_positive_and_system_one_is_not_chat() {
     let mut request = sample_request();
     request.max_tokens = 0;
-    for api in [
-        ApiFlavor::ChatCompletions,
-        ApiFlavor::Responses,
-        ApiFlavor::AnthropicMessages,
-    ] {
+    for api in [ApiFlavor::ChatCompletions, ApiFlavor::AnthropicMessages] {
         let error = validate_chat_request(&request, api)
-            .expect_err("every chat API requires a positive output limit");
+            .expect_err("chat APIs require a positive output limit");
         assert!(
             error
                 .to_string()
@@ -471,9 +467,36 @@ fn completion_output_limit_is_required_for_chat_apis_only() {
         );
     }
 
+    let error = validate_chat_request(&request, ApiFlavor::Responses)
+        .expect_err("the Responses API has a protocol minimum of 16");
+    assert!(error.to_string().contains("max_tokens must be at least 16"));
+
     let error = validate_chat_request(&sample_request(), ApiFlavor::SystemOne)
         .expect_err("system_one uses typed decisions rather than chat requests");
     assert!(error.to_string().contains("system_one requires llm.decide"));
+}
+
+#[tokio::test]
+async fn responses_output_limit_minimum_is_enforced_before_dispatch() {
+    let mut spec = spec_with_base_url("openai", "http://127.0.0.1:9/v1/");
+    spec.api = ApiFlavor::Responses;
+    let mut request = transport_request();
+    request.max_tokens = 15;
+    let error = http_from_spec(spec)
+        .complete(request)
+        .await
+        .expect_err("a subminimum Responses limit must fail before HTTP dispatch");
+    assert!(error.to_string().contains("max_tokens must be at least 16"));
+
+    let mut request = transport_request();
+    request.max_tokens = 15;
+    for api in [ApiFlavor::ChatCompletions, ApiFlavor::AnthropicMessages] {
+        validate_chat_request(&request, api)
+            .expect("the Responses minimum does not apply to other chat APIs");
+    }
+    request.max_tokens = 16;
+    validate_chat_request(&request, ApiFlavor::Responses)
+        .expect("the Responses protocol minimum is inclusive");
 }
 
 #[test]

@@ -79,9 +79,11 @@ Fields:
   when `reasoning_effort` is set.
 - `top_p`: optional nucleus sampling value from `0` through `1`. It is mutually
   exclusive with `temperature` and `reasoning_effort`.
-- `max_tokens`: required positive output limit. For reasoning models this
-  includes both hidden reasoning tokens and visible output tokens; qcg maps it
-  to the field required by the selected API.
+- `max_tokens`: required positive output limit. The Responses API protocol
+  additionally requires at least 16 for `max_output_tokens`; qcg rejects smaller
+  values before dispatch ([Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)).
+  For reasoning models this includes both hidden reasoning tokens and visible
+  output tokens; qcg maps it to the field required by the selected API.
 - `cache_read_input_cost_per_million_usd` /
   `cache_creation_input_cost_per_million_usd` on `model`: optional USD/1M
   rates for cache reads and cache creation. Missing base cache rates use the

@@ -18,7 +18,8 @@ decides final input acceptance. `ui.input_type` only chooses a browser control.
 
 Configure LLM, search, and MCP connections through the provider registry.
 Requests fail closed when a provider cannot honor the declared capabilities or
-controls; retries, fallbacks, and known usage remain subject to the run's
+controls; Responses requests also reject output limits below 16 before
+dispatch. Retries, fallbacks, and known usage remain subject to the run's
 budgets. `llm.decide` counts validated failed-retry usage against its local
 total-token ceiling and run budgets, whether later attempts succeed or fail.
 Cost reports flag possibly dispatched provider attempts with missing or invalid

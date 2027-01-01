@@ -5,6 +5,9 @@ use crate::payload::native_response_schema;
 use crate::provider::ApiFlavor;
 use crate::types::{Capabilities, ChatContentPart, ChatRequest, LlmError};
 
+// The Responses API request schema sets this minimum for `max_output_tokens`.
+const MIN_RESPONSES_OUTPUT_TOKENS: u32 = 16;
+
 pub(crate) fn validate_chat_request(req: &ChatRequest, api: ApiFlavor) -> Result<(), LlmError> {
     validate_profile_request(req, api, &Capabilities::default()).map(|_| ())
 }
@@ -18,7 +21,14 @@ pub(crate) fn validate_profile_request(
         api == ApiFlavor::SystemOne,
         "system_one requires llm.decide, not a chat request",
     )?;
-    reject_if(req.max_tokens == 0, "max_tokens must be greater than zero")?;
+    if api == ApiFlavor::Responses {
+        reject_if(
+            req.max_tokens < MIN_RESPONSES_OUTPUT_TOKENS,
+            "max_tokens must be at least 16 for the Responses API",
+        )?;
+    } else {
+        reject_if(req.max_tokens == 0, "max_tokens must be greater than zero")?;
+    }
     reject_if(
         req.temperature
             .is_some_and(|value| !value.is_finite() || !(0.0..=2.0).contains(&value)),
