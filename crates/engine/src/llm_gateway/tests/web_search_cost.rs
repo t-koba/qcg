@@ -1016,6 +1016,7 @@ async fn anthropic_paused_search_resumes_from_the_acknowledged_segment_without_r
     assert_eq!(state[0]["paused"], false);
     assert_eq!(state[0]["turn_open"], false);
     assert_eq!(completed.usage.input, 30);
+    assert_eq!(completed.usage.output, 12);
     assert_eq!(completed.web_search.as_ref().unwrap().calls, Some(2));
     assert_eq!(
         completed.web_search.as_ref().unwrap().citations[0].url,
@@ -1056,4 +1057,50 @@ async fn anthropic_paused_search_resumes_from_the_acknowledged_segment_without_r
     drop((journal, replay_journal));
     std::fs::remove_dir_all(source_dir).unwrap();
     std::fs::remove_dir_all(replay_dir).unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_paused_search_stops_before_continuation_when_local_tokens_are_spent() {
+    let (provider, server) = anthropic_http_fixture(vec![json!({
+        "content": [
+            {"type":"thinking","thinking":"plan","signature":"signature"},
+            {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"query"}},
+            {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://example.com","title":"Example","encrypted_content":"raw-result","page_age":null}]}
+        ],
+        "stop_reason":"pause_turn",
+        "usage":{"input_tokens":10,"output_tokens":4,"server_tool_use":{"web_search_requests":1}}
+    })]);
+    let dir = test_dir("anthropic-pause-token-limit");
+    let journal = test_journal(&dir, "anthropic-pause-token-limit");
+    let secrets = SecretStore::default();
+    let gateway = anthropic_gateway(provider, &secrets, &journal, &dir, None);
+    let failure = match gateway
+        .complete_with_reuse_and_exposure(
+            &test_node(),
+            search_request(),
+            &[search_pricing(Some(0.01))],
+            Some(LocalTokenBudget {
+                used: 0,
+                allowed: 14,
+                message: "max_tokens_total",
+            }),
+            None,
+        )
+        .await
+    {
+        Ok(_) => panic!("a spent local token allowance must stop the paused continuation"),
+        Err(failure) => failure,
+    };
+    assert!(failure.fresh_segment_received);
+    assert!(failure.error.to_string().contains("max_tokens_total"));
+    assert_eq!(
+        server.join().unwrap().len(),
+        1,
+        "no continuation is dispatched"
+    );
+    let event = llm_call_event(&dir);
+    assert_eq!(event["tokens_total"], 14);
+    assert_eq!(event["max_tokens_total"], 14);
+    drop(journal);
+    std::fs::remove_dir_all(dir).unwrap();
 }
