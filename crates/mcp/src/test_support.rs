@@ -39,6 +39,19 @@ impl Drop for OAuthFixture {
 impl OAuthFixture {
     /// Start the issuer and build a runtime whose `server_id` server points at it.
     pub async fn start(server_id: &str, initial_expires_in: u64, refresh: OAuthRefresh) -> Self {
+        Self::start_with_authorization_host(server_id, initial_expires_in, refresh, "127.0.0.1")
+            .await
+    }
+
+    /// Start the fixture with an authorization endpoint on the named host.
+    /// The host changes only the advertised browser endpoint; the local issuer
+    /// and token endpoint remain on the fixture listener.
+    pub async fn start_with_authorization_host(
+        server_id: &str,
+        initial_expires_in: u64,
+        refresh: OAuthRefresh,
+        authorization_host: &str,
+    ) -> Self {
         use axum::response::IntoResponse as _;
 
         let mcp_posts = Arc::new(AtomicU64::new(0));
@@ -48,6 +61,13 @@ impl OAuthFixture {
         let base = format!("http://{address}");
         let resource = format!("{base}/mcp");
         let issuer = format!("{base}/issuer");
+        let authorization_endpoint = format!(
+            "http://{authorization_host}:{}/issuer/authorize",
+            address.port()
+        );
+        let mut allowed_hosts = vec!["127.0.0.1".to_owned(), authorization_host.to_owned()];
+        allowed_hosts.sort();
+        allowed_hosts.dedup();
         let app = axum::Router::new()
             .route(
                 "/mcp",
@@ -93,10 +113,11 @@ impl OAuthFixture {
                 "/.well-known/oauth-authorization-server/issuer",
                 axum::routing::get({
                     let issuer = issuer.clone();
+                    let authorization_endpoint = authorization_endpoint.clone();
                     move || async move {
                         axum::Json(json!({
                             "issuer": issuer,
-                            "authorization_endpoint": format!("{issuer}/authorize"),
+                            "authorization_endpoint": authorization_endpoint,
                             "token_endpoint": format!("{issuer}/token"),
                             "registration_endpoint": format!("{issuer}/register")
                         }))
@@ -161,7 +182,7 @@ impl OAuthFixture {
             "url": resource,
             "auth": "oauth",
             "oauth_store": "memory",
-            "allowed_hosts": ["127.0.0.1"],
+            "allowed_hosts": allowed_hosts,
             "timeout_seconds": 10
         }))
         .unwrap();

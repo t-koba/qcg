@@ -31,7 +31,8 @@ spending guarantees. Search and tool access must be declared in the contract.
 qcg enforces network and command permissions for REST and MCP calls.
 Provider-hosted search runs at the provider. MCP OAuth callback issuers are
 checked against discovery metadata, and `iss` is required when the server
-advertises issuer responses. OAuth credentials are stored in the
+advertises issuer responses or the authorization endpoint is on another origin.
+OAuth credentials are stored in the
 operating-system keyring, while credential-like values are kept out of
 public run records.
 

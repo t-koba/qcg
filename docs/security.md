@@ -588,8 +588,9 @@ cannot be resumed.
 
 MCP OAuth uses authorization-server discovery, PKCE, state validation, and
 single-use callback state. The callback `iss` is checked against the
-discovered authorization-server issuer; a missing `iss` is rejected when
-metadata advertises issuer responses as supported. Stored credentials are
+discovered authorization-server issuer; it is required when metadata advertises
+issuer responses or when the authorization endpoint is on a different origin
+from the issuer. Stored credentials are
 bound to the discovered authorization-server issuer; records without an
 issuer are treated as absent, and credentials from a changed issuer are not
 reused. The default

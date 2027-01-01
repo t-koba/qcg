@@ -1714,6 +1714,57 @@ mod tests {
     }
 
     #[cfg(feature = "mcp-oauth")]
+    #[tokio::test]
+    async fn cross_origin_callback_requires_issuer_before_token_exchange() {
+        use crate::test_support::{OAuthFixture, OAuthRefresh};
+        use std::convert::Infallible;
+
+        let fixture = OAuthFixture::start_with_authorization_host(
+            "cross-origin-missing-issuer",
+            60,
+            OAuthRefresh::Transient,
+            "localhost",
+        )
+        .await;
+        let prepared = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture
+                .mcp
+                .prepare_authorization(fixture.server_id(), "http://127.0.0.1/callback"),
+        )
+        .await
+        .expect("OAuth preparation must finish before the watchdog")
+        .expect("OAuth preparation must succeed");
+        assert!(
+            prepared
+                .authorization_url()
+                .starts_with("http://localhost:")
+        );
+        let state = OAuthFixture::authorization_state(prepared.authorization_url());
+        prepared
+            .commit_with(|_| Ok::<(), Infallible>(()))
+            .await
+            .expect("OAuth preparation must commit");
+
+        let callback = format!("http://127.0.0.1/callback?code=test-code&state={state}");
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture.mcp.complete_authorization(&callback),
+        )
+        .await
+        .expect("OAuth callback must finish before the watchdog");
+
+        assert!(matches!(result, Err(McpError::Authorization(_))));
+        assert_eq!(
+            fixture
+                .token_posts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "missing issuer on a cross-origin callback must be rejected before code exchange"
+        );
+    }
+
+    #[cfg(feature = "mcp-oauth")]
     async fn check_delayed_callback(cancel_caller: bool) {
         use rmcp::transport::auth::{OAuthHttpClient, OAuthHttpClientFuture, OAuthHttpRequest};
         use tokio::{sync::Notify, time::timeout};

@@ -412,9 +412,10 @@ impl CredentialStore for AuthorizationSessionCredentialStore {
                         "refusing to store MCP OAuth credentials for a mismatched authorization-server issuer".into(),
                     ));
                 }
-                (None, None) => {
-                    // Legacy endpoint fallback has no issuer to bind. Keep its token
-                    // usable only by this manager; never write it to persistent storage.
+                (None, _) => {
+                    // With no validated issuer, the SDK may record the token endpoint
+                    // as a fallback identity. Keep that token session-local; never
+                    // write it to persistent storage.
                     *self.volatile.lock().await = Some(credentials);
                     return Ok(());
                 }
