@@ -31,6 +31,19 @@ const SCHEMA_CHILD_SINGLE_KEYS = new Set([
   "additionalProperties", "contains", "contentSchema", "else", "if", "items", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties",
 ]);
 
+// A silent keyword must not count as a successful match inside a combinator.
+// This set covers assertions handled below and annotations that cannot affect
+// validity; every other keyword makes the browser result incomplete.
+const KNOWN_SCHEMA_KEYWORDS = new Set([
+  "$anchor", "$comment", "$defs", "$dynamicAnchor", "$id", "$schema",
+  "additionalProperties", "allOf", "anyOf", "const", "contains", "default", "definitions", "deprecated",
+  "dependentRequired", "dependentSchemas", "description", "else", "enum", "examples", "exclusiveMaximum",
+  "exclusiveMinimum", "format", "if", "items", "maxContains", "maximum", "maxItems", "maxLength",
+  "maxProperties", "minContains", "minimum", "minItems", "minLength", "minProperties", "multipleOf",
+  "not", "oneOf", "pattern", "patternProperties", "prefixItems", "properties", "propertyNames",
+  "readOnly", "required", "then", "title", "type", "uniqueItems", "writeOnly",
+]);
+
 export function isSafeFileName(name: string): boolean {
   return name.length > 0
     && name !== "."
@@ -501,6 +514,9 @@ export function validateSchemaValue(schema: JsonSchema, value: unknown, path: Pa
   if (types.length > 0 && !types.some((type) => type === "null" && value === null || type !== "null" && matchesType(type, value))) {
     issues.push({ path, keyword: "type", message: `must be ${types.join(" or ")}` });
     return issues;
+  }
+  if (Object.keys(schema).some((keyword) => !KNOWN_SCHEMA_KEYWORDS.has(keyword))) {
+    issues.push(serverValidationIssue(path));
   }
   if (Array.isArray(schema.enum) && !schema.enum.some((candidate) => deepEqual(candidate, value))) issues.push({ path, keyword: "enum", message: "must be one of the available options" });
   if (schema.const !== undefined && !deepEqual(schema.const, value)) issues.push({ path, keyword: "const", message: `must equal ${stringifyValue(schema.const)}` });

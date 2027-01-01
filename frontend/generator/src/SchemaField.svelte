@@ -90,7 +90,7 @@
     schemaDepth: "Schema の深さ制限に達したため、この部分は JSON エディターに切り替えました。",
     valueLimit: "入力値が大きいため、この部分は JSON エディターに切り替えました。",
     validationLimit: "入力値の検証が上限に達しました。最終検証はサーバーで行われます。",
-    serverValidation: "パターン制約はサーバーで検証されます。",
+    serverValidation: "一部のスキーマ項目はブラウザーで検証できず、サーバーで最終検証されます。",
     required: "必須です",
     value: "値",
     setNull: "null を設定",
@@ -113,7 +113,7 @@
     schemaDepth: "The schema depth limit was reached, so this part uses a JSON editor.",
     valueLimit: "This value is too large, so this part uses a JSON editor.",
     validationLimit: "Client-side validation reached its bound. The server will perform final validation.",
-    serverValidation: "Pattern constraints are validated by the server.",
+    serverValidation: "Some schema keywords are not checked in the browser; the server performs final validation.",
     required: "is required",
     value: "Value",
     setNull: "Set null",
@@ -203,7 +203,7 @@
   let constraintHint = $derived(buildConstraintHint(schema, language));
   let describedBy = $derived([description ? descriptionId : "", constraintHint ? hintId : "", localIssues.length > 0 || rawError ? errorId : "", fileError ? fileErrorId : ""].filter(Boolean).join(" ") || undefined);
   let valueSizeLimit = $derived(valueLimitReached ?? valueNodeCountExceeded(value));
-  let serverPatternNotice = $derived(hasServerPatternConstraint(schema) || allIssues.some((issue) => issue.keyword === "server"));
+  let serverValidationNotice = $derived(hasServerPatternConstraint(schema) || allIssues.some((issue) => issue.keyword === "server"));
   let atLimit = $derived(schemaNodeCount(schema) > MAX_SCHEMA_NODES || nodeCount >= MAX_SCHEMA_NODES || path.length >= MAX_SCHEMA_DEPTH);
   let usesImplicitList = $derived(canonicalType === "list" && !explicitSchema && ui.widget === undefined);
   let usesImplicitJson = $derived(canonicalType === "json" && !explicitSchema && ui.widget === undefined);
@@ -437,11 +437,10 @@
   function hasServerPatternConstraint(schema: JsonSchema): boolean {
     return typeof schema.pattern === "string" || Object.keys(asJsonObject(schema.patternProperties) || {}).length > 0;
   }
-
 </script>
 
 {#if !schemaBoolean(ui, "hidden")}
-{#if serverPatternNotice}<p class="schema-limit schema-server-validation" role="status">{copy.serverValidation}</p>{/if}
+{#if serverValidationNotice}<p class="schema-limit schema-server-validation" role="status">{copy.serverValidation}</p>{/if}
 {#if needsJsonFallback}
   <div class="schema-node schema-json-fallback">
     <label for={inputId}>{label}{#if required}<span class="schema-required">*</span>{/if}</label>

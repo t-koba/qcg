@@ -11,8 +11,8 @@ ambiguous recovery is refused rather than risking duplicate effects. The
 bundled demo and HTTP API expose generator inputs and run progress, results,
 and traces. JSON Schema `format` is annotation-only in the default contract
 validation path; use assertion keywords such as `pattern` for enforced values.
-The browser leaves unresolved schema checks advisory and the server decides
-final input acceptance; `ui.input_type` only chooses a browser control.
+Browser checks for unsupported schema constraints are advisory; the server
+decides final input acceptance. `ui.input_type` only chooses a browser control.
 
 ## Providers and integrations
 

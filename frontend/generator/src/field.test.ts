@@ -179,6 +179,27 @@ describe("field contracts", () => {
     }, ["local:notes", "remote:notes"]);
     expect(contains.filter(isBlockingSchemaIssue)).toEqual([]);
 
+    const unevaluatedProperties = validateSchemaValue({
+      type: "object",
+      oneOf: [
+        { properties: { local: { type: "string" } }, required: ["local"] },
+        { unevaluatedProperties: false },
+      ],
+    }, { local: "notes" });
+    expect(unevaluatedProperties.map((issue) => issue.keyword)).toEqual(["server"]);
+    expect(unevaluatedProperties.filter(isBlockingSchemaIssue)).toEqual([]);
+
+    const unevaluatedItems = validateSchemaValue({
+      type: "array",
+      oneOf: [{ prefixItems: [{ const: "local" }] }, { unevaluatedItems: false }],
+    }, ["local"]);
+    expect(unevaluatedItems.map((issue) => issue.keyword)).toEqual(["server"]);
+    expect(unevaluatedItems.filter(isBlockingSchemaIssue)).toEqual([]);
+
+    const unknownKeyword = validateSchemaValue({ type: "string", customConstraint: true }, "value");
+    expect(unknownKeyword.map((issue) => issue.keyword)).toEqual(["server"]);
+    expect(unknownKeyword.filter(isBlockingSchemaIssue)).toEqual([]);
+
     const definiteFailure = validateSchemaValue({ oneOf: [{ const: "local" }, { const: "remote" }] }, "other");
     expect(definiteFailure.some((issue) => isBlockingSchemaIssue(issue) && issue.keyword === "oneOf")).toBe(true);
   });

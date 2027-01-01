@@ -55,22 +55,25 @@ describe("SchemaField", () => {
     expect(rendered.body).toContain("name: is required");
   });
 
-  it("keeps pattern-constrained union diagnostics advisory", () => {
+  it("keeps incomplete schema union diagnostics advisory", () => {
     const rendered = render(SchemaField, {
       props: {
         schema: {
-          type: "string",
-          oneOf: [{ pattern: "^local:" }, { pattern: "^remote:" }],
+          type: "object",
+          oneOf: [
+            { properties: { local: { type: "string" } }, required: ["local"] },
+            { unevaluatedProperties: false },
+          ],
         },
-        value: "local:notes",
-        idPrefix: "schema-pattern-union",
+        value: { local: "notes" },
+        idPrefix: "schema-unevaluated-union",
         language: "en",
         onValue: () => undefined,
         onFile: async () => undefined,
       },
     });
 
-    expect(rendered.body).toContain("Pattern constraints are validated by the server.");
+    expect(rendered.body).toContain("Some schema keywords are not checked in the browser; the server performs final validation.");
     expect(rendered.body).not.toContain("must match exactly one option");
     expect(rendered.body).not.toContain('role="alert"');
   });
