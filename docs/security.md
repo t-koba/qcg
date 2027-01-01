@@ -587,9 +587,12 @@ contain URL-mode values. A pending URL interaction without its exact URL set
 cannot be resumed.
 
 MCP OAuth uses authorization-server discovery, PKCE, state validation, and
-single-use callback state. Stored credentials are bound to the discovered
-authorization-server issuer; records without an issuer are treated as absent,
-and credentials from a changed issuer are not reused. The default
+single-use callback state. The callback `iss` is checked against the
+discovered authorization-server issuer; a missing `iss` is rejected when
+metadata advertises issuer responses as supported. Stored credentials are
+bound to the discovered authorization-server issuer; records without an
+issuer are treated as absent, and credentials from a changed issuer are not
+reused. The default
 `oauth_store = "keyring"` keeps access and refresh credentials in the OS
 credential store; `memory` is an explicit ephemeral alternative. Tokens are
 never serialized into registry files, generator packages, prompts, journals,

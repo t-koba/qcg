@@ -29,8 +29,10 @@ Cost reports flag possibly dispatched provider attempts with missing or invalid
 usage as unpriced, not zero; admission budgets remain estimates, not provider
 spending guarantees. Search and tool access must be declared in the contract.
 qcg enforces network and command permissions for REST and MCP calls.
-Provider-hosted search runs at the provider. OAuth credentials are stored in
-the operating-system keyring, while credential-like values are kept out of
+Provider-hosted search runs at the provider. MCP OAuth callback issuers are
+checked against discovery metadata, and `iss` is required when the server
+advertises issuer responses. OAuth credentials are stored in the
+operating-system keyring, while credential-like values are kept out of
 public run records.
 
 ChatGPT subscription sign-in and inference are not supported: the documented
