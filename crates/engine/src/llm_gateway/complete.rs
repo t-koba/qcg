@@ -405,25 +405,52 @@ impl<'a> LlmGateway<'a> {
                 },
             )
         });
+        let mut request_started = false;
         let (response, inference) = timed_route(LlmInferenceOperation::Decision, async {
             tokio::select! {
                 biased;
-                _ = self.cancellation.cancelled() => Err(LlmError { kind: LlmErrorKind::Canceled, message: "LLM decision canceled".into(), ..Default::default() }),
-                result = self.provider.decide_observed(request.clone(), admission) => result,
+                _ = self.cancellation.cancelled() => {
+                    let mut error = LlmError {
+                        kind: LlmErrorKind::Canceled,
+                        message: "LLM decision canceled".into(),
+                        ..Default::default()
+                    };
+                    if !request_started {
+                        error.facts.dispatch = llm::RequestDispatch::NotSent;
+                    }
+                    Err(error)
+                },
+                result = async {
+                    request_started = true;
+                    self.provider.decide_observed(request.clone(), admission).await
+                } => result,
             }
-        }).await;
+        })
+        .await;
         let response = match response {
             Ok(response) => response,
             Err(error) => {
                 let inference = inference.filter(|_| trace.proves_dispatch(&error));
+                let attempt_usages = trace.attempt_usages();
+                let error = trace.finish_error(self.provider.as_ref(), error, false);
+                if error.kind == LlmErrorKind::Canceled
+                    && error.facts.dispatch == llm::RequestDispatch::NotSent
+                    && error.failed_usage.is_none()
+                    && attempt_usages.is_empty()
+                    && !trace.has_unreported_usage()
+                    && !error.unresolved_hosted_search
+                {
+                    if let Some(admission_error) = trace.take_admission_error() {
+                        return Err(admission_error);
+                    }
+                    return Err(StepError::Cancelled);
+                }
                 let usage_unreported = trace.has_unreported_usage()
                     || (error.facts.dispatch != llm::RequestDispatch::NotSent
                         && error
                             .failed_usage
                             .as_deref()
                             .is_none_or(|usage| usage.ordinary_input().is_err()));
-                let attempt_usages = trace.attempt_usages();
-                let error = trace.finish_error(self.provider.as_ref(), error, false);
                 self.settle_route_failure(
                     node,
                     routes,
