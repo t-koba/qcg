@@ -454,6 +454,29 @@ fn continuations_keep_provider_call_ids_and_reasoning_state() {
 }
 
 #[test]
+fn completion_output_limit_is_required_for_chat_apis_only() {
+    let mut request = sample_request();
+    request.max_tokens = 0;
+    for api in [
+        ApiFlavor::ChatCompletions,
+        ApiFlavor::Responses,
+        ApiFlavor::AnthropicMessages,
+    ] {
+        let error = validate_chat_request(&request, api)
+            .expect_err("every chat API requires a positive output limit");
+        assert!(
+            error
+                .to_string()
+                .contains("max_tokens must be greater than zero")
+        );
+    }
+
+    let error = validate_chat_request(&sample_request(), ApiFlavor::SystemOne)
+        .expect_err("system_one uses typed decisions rather than chat requests");
+    assert!(error.to_string().contains("system_one requires llm.decide"));
+}
+
+#[test]
 fn provider_payloads_map_request_fields_parts_and_policy() {
     let tool = tool_spec("fetch", "fetch something", json!({ "type": "object" }));
     let formatted = openai_tool(&tool);
@@ -550,6 +573,7 @@ fn provider_payloads_map_request_fields_parts_and_policy() {
     assert_eq!(responses["text"]["verbosity"], "high");
 
     let anthropic = anthropic_payload(&request, None, None, None);
+    assert_eq!(anthropic["max_tokens"], 128);
     assert_eq!(anthropic["top_p"], 0.25);
     assert_eq!(anthropic["stop_sequences"], json!(["END"]));
     assert_eq!(anthropic["tool_choice"]["type"], "any");
