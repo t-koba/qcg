@@ -2753,17 +2753,18 @@ async fn elapsed_overrun_skips_failure_hooks() {
     let _ = std::fs::remove_dir_all(&run_dir);
 }
 
-#[tokio::test]
-async fn elapsed_run_settlement_records_the_run_scope_breach() {
-    // E11: a run stopped by the elapsed deadline settles with the node
-    // failure and the run-scope breach. The run scope reports that the
-    // limit expired before the next step could start, but the settlement
-    // must still record the overrun it shows.
+#[tokio::test(start_paused = true)]
+async fn elapsed_run_failure_settles_durably() {
+    // E11: an elapsed deadline that interrupts a started step still reaches
+    // failed settlement. Paused time keeps setup from consuming the budget;
+    // the call count proves the step, rather than a pre-start checkpoint,
+    // observed the deadline.
     let mut flow = manifest(vec![node("slow", "test.cooperative_wait")]);
     flow.budget.max_elapsed_seconds = Some(3);
     let run_dir = temp_run_dir("elapsed-run-scope-breach");
     let mut registry = StepRegistry::new();
-    registry.register(CooperativeWaitStep::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    registry.register(CooperativeWaitStep::counting(Arc::clone(&calls)));
     let error = run_engine_with(flow, registry, BTreeMap::new(), run_dir.clone(), 100)
         .await
         .expect_err("the elapsed limit must fail the run");
@@ -2771,6 +2772,7 @@ async fn elapsed_run_settlement_records_the_run_scope_breach() {
         is_elapsed_failure(&error, 3),
         "the run must fail as elapsed: {error}"
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the slow step must start");
     let events = journal_events(&run_dir);
     let finished = events
         .iter()
@@ -2781,10 +2783,15 @@ async fn elapsed_run_settlement_records_the_run_scope_breach() {
         .and_then(Value::as_array)
         .expect("the terminal event must carry the failure list");
     assert!(
-        failures
-            .iter()
-            .any(|failure| failure.get("path").and_then(Value::as_str) == Some("runtime")),
-        "the settlement must record the run-scope breach: {failures:?}"
+        failures.iter().any(|failure| {
+            failure.get("path").and_then(Value::as_str) == Some("slow")
+                && failure
+                    .get("failure")
+                    .and_then(|detail| detail.get("code"))
+                    .and_then(Value::as_str)
+                    == Some("elapsed_exceeded")
+        }),
+        "the terminal event must preserve the elapsed node failure: {failures:?}"
     );
     let _ = std::fs::remove_dir_all(&run_dir);
 }
