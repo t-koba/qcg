@@ -32,6 +32,9 @@ preview stored credentials, remove its `qcg.chatgpt.oauth` keyring entries and
 `[subscription_auth]` registry sections; deleting them locally does not revoke
 provider-side grants.
 
+The Linux Secret Service keyring backend now resolves to patched zbus
+6.12.0.
+
 ## Durable runs and upgrades
 
 Each run has its own workspace and durable journal. Current journal identities,
