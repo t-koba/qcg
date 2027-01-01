@@ -137,6 +137,13 @@ fn overlapping_compressed_data_is_rejected_before_extraction() {
     assert_eq!(extracted, 0, "overlapping data must fail before extraction");
 }
 
+#[test]
+fn zip64_archives_with_prelude_data_are_accepted() {
+    let mut bytes = b"self-extracting prelude".to_vec();
+    bytes.extend_from_slice(&inventory(&["payload"], 1, true));
+    assert_accepted(&bytes, None, 1);
+}
+
 fn append_footer(bytes: &mut Vec<u8>, count: u64, start: u64, size: u64, zip64: bool) {
     if zip64 {
         let offset = start + size;
@@ -192,8 +199,8 @@ fn entry_budget_boundaries_and_none_for_zip32_and_zip64() {
 
         let empty = inventory(&[], 0, zip64);
         if zip64 {
-            // rawzip 0.5.2 treats a ZIP64 EOCD at offset 0 as a central
-            // entry; this metadata-free generic ZIP is not an installable package.
+            // rawzip treats a ZIP64 EOCD at offset 0 as a central entry; this
+            // metadata-free generic ZIP is not an installable package.
             assert_invalid_zip(&empty, Some(0));
             assert_invalid_zip(&empty, None);
         } else {

@@ -57,7 +57,7 @@ minijinja = { version = "2", features = ["loader", "json", "fuel"] }
 mime = "0.3"
 oauth2 = { version = "5", default-features = false }
 pin-project-lite = "0.2"
-rawzip = "=0.5.2"
+rawzip = "=0.5.3"
 regex = "1"
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "rustls", "stream"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
