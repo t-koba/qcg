@@ -155,7 +155,8 @@ JSON event output go to stdout.
   and output paths inside the source tree are rejected. Package limits come
   from `[operational_limits]` in `providers.toml`: `package_max_entries`
   (default 1000), `package_max_bytes` (default 10 MiB expanded), and
-  `package_max_metadata_bytes` (default: no cap).
+  `package_max_metadata_bytes` (default 8 MiB per manifest/SBOM/provenance
+  file).
 - `qcg install <path-or-url> [--sha256 HEX] [--signature HEX --public-key HEX]
   [--generators-dir dir] [--yes] [--force]` verifies, stages, validates,
   summarizes permissions, and installs a package. Remote packages must be
@@ -166,7 +167,8 @@ JSON event output go to stdout.
   include `[dependencies]` recursively (see below). Package limits come
   from `[operational_limits]` in `providers.toml`: `package_max_entries`
   (default 1000), `package_max_bytes` (default 10 MiB expanded),
-  `package_max_metadata_bytes` (default: no cap), and
+  `package_max_metadata_bytes` (default 8 MiB per manifest/SBOM/provenance
+  file), and
   `package_max_archive_bytes` (provisional default **16 MiB**, 16777216
   bytes, for compressed bytes buffered for HTTP and local install archives).
   The archive default is provisional policy, not an established

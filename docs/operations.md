@@ -475,8 +475,9 @@ oversized input, artifact, or LLM context can exhaust memory or disk. Minimum se
   `skill_library`).
 - Generator packages: `[operational_limits]` in `providers.toml` is the one
   policy source for `package_max_entries` (default 1000), `package_max_bytes`
-  (default 10 MiB expanded), `package_max_metadata_bytes` (default: no cap),
-  and `package_max_archive_bytes` (provisional default 16 MiB compressed).
+  (default 10 MiB expanded), `package_max_metadata_bytes` (default 8 MiB
+  per manifest/SBOM/provenance file), and `package_max_archive_bytes`
+  (provisional default 16 MiB compressed).
   The same policy applies to `qcg package`, install, admission, run-package
   verification and copying, fork, and continuation. The archive cap bounds
   compressed bytes buffered for HTTP and local install archives; it is an

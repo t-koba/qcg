@@ -49,13 +49,17 @@ pub const DEFAULT_PACKAGE_MAX_ENTRIES: usize = 1000;
 /// Default expanded-bytes bound for package archives (bomb gate, 10 MiB).
 pub const DEFAULT_PACKAGE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
+/// Default per-file bound for package manifest, SBOM, and provenance metadata
+/// (8 MiB).
+pub const DEFAULT_PACKAGE_MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
+
 /// Provisional compressed install-archive buffer bound (transport policy, 16 MiB).
 pub const DEFAULT_PACKAGE_MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Bounded by default: 1000 entries, 10 MiB expanded, and 16 MiB compressed
-/// install-archive bytes. The archive cap bounds transport memory, not bombs;
-/// entry/expanded gates remain independent. Explicit overrides may raise/lower
-/// these defaults; `max_metadata_bytes` stays explicit-only (uncalibrated).
+/// Bounded by default: 1000 entries, 10 MiB expanded, 8 MiB per metadata file,
+/// and 16 MiB compressed install-archive bytes. The archive cap bounds transport
+/// memory, not bombs; entry/expanded gates remain independent. Explicit
+/// overrides may raise or lower these defaults.
 #[derive(Debug, Clone, Copy)]
 pub struct PackageLimits {
     /// Raw ZIP entries (including duplicate names), checked before inventory allocation.
@@ -70,7 +74,7 @@ impl Default for PackageLimits {
         Self {
             max_entries: Some(DEFAULT_PACKAGE_MAX_ENTRIES),
             max_bytes: Some(DEFAULT_PACKAGE_MAX_BYTES),
-            max_metadata_bytes: None,
+            max_metadata_bytes: Some(DEFAULT_PACKAGE_MAX_METADATA_BYTES),
             max_archive_bytes: Some(DEFAULT_PACKAGE_MAX_ARCHIVE_BYTES),
         }
     }
@@ -815,6 +819,35 @@ mod tests {
             .write_all(br#"{"_type":"https://in-toto.io/Statement/v1"}"#)
             .expect("provenance body");
         writer.finish().expect("archive should finish")
+    }
+
+    #[test]
+    fn default_metadata_limit_is_finite_and_deployment_override_is_preserved() {
+        assert_eq!(
+            PackageLimits::default().max_metadata_bytes,
+            Some(DEFAULT_PACKAGE_MAX_METADATA_BYTES)
+        );
+        let configured = policy::OperationalLimits {
+            package_max_metadata_bytes: Some(4096),
+            ..policy::OperationalLimits::default()
+        };
+        assert_eq!(
+            PackageLimits::from_operational(&configured).max_metadata_bytes,
+            Some(4096)
+        );
+
+        let root = temp_dir("metadata-limit");
+        let _temp_guard = TempGuard(root.clone());
+        std::fs::create_dir_all(&root).expect("root should be created");
+        let oversized = vec![b' '; DEFAULT_PACKAGE_MAX_METADATA_BYTES + 1];
+        std::fs::write(root.join("SBOM.spdx.json"), oversized)
+            .expect("oversized metadata should be written");
+        let error = verify_installed_package(&root, &PackageLimits::default())
+            .expect_err("default metadata cap must reject oversized SBOM before parsing");
+        assert!(
+            error.to_string().contains("exceeds"),
+            "refusal should identify the size limit: {error}"
+        );
     }
 
     #[test]

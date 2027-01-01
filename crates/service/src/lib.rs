@@ -4,7 +4,7 @@ pub mod package;
 mod run_package;
 pub use package::{
     ArtifactZipLimits, DEFAULT_PACKAGE_MAX_ARCHIVE_BYTES, DEFAULT_PACKAGE_MAX_BYTES,
-    DEFAULT_PACKAGE_MAX_ENTRIES, PackageLimits,
+    DEFAULT_PACKAGE_MAX_ENTRIES, DEFAULT_PACKAGE_MAX_METADATA_BYTES, PackageLimits,
 };
 
 mod artifacts;

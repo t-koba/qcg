@@ -321,8 +321,9 @@ pub struct OperationalLimits {
     /// shipped package default (10 MiB expanded).
     #[serde(default)]
     pub package_max_bytes: Option<u64>,
-    /// Metadata-bytes bound for one generator package manifest or SBOM.
-    /// Absent keeps the shipped package default (no metadata cap).
+    /// Per-file metadata-bytes bound for a generator package manifest, SBOM,
+    /// or provenance file.
+    /// Absent keeps the shipped package default (8 MiB per file).
     #[serde(default)]
     pub package_max_metadata_bytes: Option<usize>,
     /// Compressed install-archive transport bound. Absent keeps the shipped

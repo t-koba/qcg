@@ -318,7 +318,7 @@ audit_tool_value_bytes = 32768  # 32 KiB general tool-call detail ceiling
 direct_mcp_tool_value_bytes = 65536  # 64 KiB direct mcp.call detail ceiling
 package_max_entries = 1000      # entries in one generator package
 package_max_bytes = 10485760    # expanded bytes in one generator package
-# package_max_metadata_bytes = 8388608 # explicit only; omitted means no cap
+package_max_metadata_bytes = 8388608 # 8 MiB per manifest/SBOM/provenance file
 package_max_archive_bytes = 16777216 # compressed install-archive transport
 ```
 

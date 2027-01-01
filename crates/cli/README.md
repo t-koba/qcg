@@ -27,8 +27,9 @@ exports use the CLI-owned client in `src/http.rs`:
   envelope: local fixture/stress samples are not a production distribution.
   The independent **10 MiB expanded-size / 1000-entry** gates
   (`package_max_bytes` / `package_max_entries`) still defend against
-  decompression bombs and entry floods; `package_max_metadata_bytes` defaults
-  to no cap.
+  decompression bombs and entry floods. Manifest, SBOM, and provenance files
+  have a separate **8 MiB per-file** default via `package_max_metadata_bytes`;
+  the policy value can raise or lower that cap.
 - Trace export checks the response status and does not buffer its body.
 
 Initial endpoint support is unchanged: registry indexes use `file://` or
