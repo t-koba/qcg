@@ -113,9 +113,11 @@ event, artifact, and journal routes. Principal paths include:
 - `GET /api/runs/{id}/journal`
 - `GET /api/runs/{id}/metrics` returns cost totals (`tokens_*`,
   `llm_calls`, `cost_microusd`, `cost_usd`, `duration_ms`) with a `priced`
-  flag that is false when billed calls lacked contract pricing, the run
-  recorded an unmetered hosted-search charge, or its pricing contract cannot
-  be resolved. `metrics` and `cost_usd` are null when a terminal record has no
+  flag that is false when usage or pricing is incomplete, a charge is
+  estimated, the run recorded an unmetered hosted-search charge, or its
+  pricing contract cannot be resolved. This includes possibly dispatched
+  attempts with missing or invalid usage; the API does not invent tokens or
+  charges. `metrics` and `cost_usd` are null when a terminal record has no
   recorded totals; the API never substitutes zero for unknown accounting.
 - `GET /api/runs/{id}/diagnostics` returns the run's static typed
   diagnostic cause categories (`RunDiagnostics`). Disabled by default: without
