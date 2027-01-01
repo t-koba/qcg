@@ -1056,11 +1056,11 @@ impl LocalService {
             .await
             .get(&id)
             .map(|record| record.state);
-        // A partial or estimated charge, unresolved liability or unavailable
-        // pricing contract must not turn a subtotal into an exact total.
+        // Partial charges, unresolved liabilities, incomplete usage or
+        // unavailable pricing must not turn a subtotal into an exact total.
         let priced = !state.budget.unresolved_search_cost
             && !state.budget.unresolved_llm_cost
-            && !settled_cost_is_estimated(journal_events)
+            && !cost_metrics_are_inexact(journal_events)
             && pricing_coverage_or_unpriced(
                 &id,
                 self.pricing_covered(journal_events, &run_dir).await,
@@ -1081,8 +1081,9 @@ impl LocalService {
         })
     }
 
-    /// True when every billed LLM call resolves to contract pricing; unpriced
-    /// calls may understate the total. Takes already-read events.
+    /// True when every billed LLM call or failed route with known usage
+    /// resolves to contract pricing; unpriced usage may understate the total.
+    /// Takes already-read events.
     pub(super) async fn pricing_covered(
         &self,
         events: &[api::RunEvent],
@@ -1097,6 +1098,14 @@ impl LocalService {
                     data.tokens.input.saturating_add(data.tokens.output),
                     data.cost_microusd,
                 )),
+                RunEventData::LlmRouteFailed(data) => data.tokens.as_ref().map(|tokens| {
+                    (
+                        data.provider.as_str(),
+                        data.model.as_str(),
+                        tokens.input.saturating_add(tokens.output),
+                        data.cost_microusd.unwrap_or(0),
+                    )
+                }),
                 _ => None,
             })
             .collect();
@@ -1156,15 +1165,14 @@ fn pricing_contract_failure(error: ContractError) -> RunFailure {
     }
 }
 
-/// True when any settled LLM charge is partial or estimated
-/// rather than an exact metering. Both settled call charges and settled
-/// failed-attempt charges carry the marker; an unpriced (absent) charge is
-/// not estimated, it is unknown.
-fn settled_cost_is_estimated(events: &[api::RunEvent]) -> bool {
+/// True when a charge is estimated or its usage/pricing is incomplete.
+/// Unknown usage is not a zero charge, and known billed usage without a
+/// journaled price is not an exact total either.
+fn cost_metrics_are_inexact(events: &[api::RunEvent]) -> bool {
     events.iter().any(|event| match &event.data {
         api::RunEventData::LlmCall(data) => data.cost_estimated,
         api::RunEventData::LlmRouteFailed(data) => {
-            data.cost_estimated && data.cost_microusd.is_some()
+            crate::summaries::failed_route_cost_is_inexact(data)
         }
         _ => false,
     })

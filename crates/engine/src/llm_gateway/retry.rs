@@ -11,6 +11,7 @@ struct Observations {
     decisions: Vec<RetryDecision>,
     failed_retry_tokens: Result<Option<TokenUsage>, ()>,
     attempt_usages: Vec<TokenUsage>,
+    unreported_usage: bool,
     admission_error: Option<StepError>,
 }
 
@@ -20,6 +21,7 @@ impl Default for Observations {
             decisions: Vec::new(),
             failed_retry_tokens: Ok(None),
             attempt_usages: Vec::new(),
+            unreported_usage: false,
             admission_error: None,
         }
     }
@@ -39,6 +41,12 @@ impl RetryTrace {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 trace.decisions.push(decision.clone());
+                // A dispatched attempt without validated usage is an unknown
+                // charge, not known zero. Keep that fact even when a later
+                // retry succeeds and its usage is settled normally.
+                if decision.facts.dispatch != llm::RequestDispatch::NotSent && usage.is_none() {
+                    trace.unreported_usage = true;
+                }
                 // Per-attempt usage for failed-route pricing: every observed
                 // attempt (including the terminal one) prices at its own tier,
                 // while the aggregate stays journaled as `tokens`.
@@ -95,6 +103,13 @@ impl RetryTrace {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .attempt_usages
             .clone()
+    }
+
+    pub fn has_unreported_usage(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unreported_usage
     }
 
     pub fn failed_retry_tokens(&self) -> Result<Option<TokenUsage>, ()> {

@@ -291,12 +291,14 @@ JSON event output go to stdout.
   other rows, so the base prices need not multiply the cost. Failed-attempt
   token charges with journaled usage are included in totals and breakdowns
   exactly once, while known usage without a journaled charge is flagged as
-  unpriced rather than dropped. Every run is
-  checked for unpriced billed calls and unmetered hosted-search charges and
-  flagged, since its total may understate spend. The metrics endpoint is
-  stricter: it also reports `priced: false` when the run's pricing contract
-  cannot be resolved, so its flag can be false where `runs costs` finds no
-  unpriced call.
+  unpriced rather than dropped. A possibly dispatched attempt with missing or
+  invalid usage is also flagged unpriced, never treated as zero, including
+  failed retries followed by a successful call. Every run is checked for
+  unpriced billed or possibly billed calls and unmetered hosted-search charges,
+  since its total may understate spend. The metrics endpoint also reports
+  `priced: false` for incomplete usage or pricing and when the run's pricing
+  contract cannot be resolved, so its flag can be false where `runs costs`
+  finds no unpriced call.
 - `qcg runs replay <id> [generator] [--runs-dir dir] [--output dir]
   [--reuse-seed] [--answer id=value]... [--confirm id=approve|deny]...
   [--confirmations-file file.json] [--json]` re-executes the recorded inputs

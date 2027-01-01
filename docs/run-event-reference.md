@@ -215,7 +215,13 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | `run_finished` | `status`; optional: `failures`, `metrics`, `reason` |
 | `lagged` | `action` |
 
-`agent_failed.tool_call_id` identifies a delegated call. `resource_exhaustion` records `resource`, `used` and `allowed`. An absent `llm_route_failed.cost_microusd` means the attempt was not priced. `llm_cost_unresolved.web_search` marks unresolved search liability with null `calls` and `cost_microusd`.
+`agent_failed.tool_call_id` identifies a delegated call. `resource_exhaustion`
+records `resource`, `used` and `allowed`. An absent
+`llm_route_failed.cost_microusd` means no settled price is available, not that
+the provider charged zero. `cost_estimated` marks incomplete usage/pricing or an
+estimate; a possibly dispatched failure with no valid usage keeps cost reports
+unpriced. `llm_cost_unresolved.web_search` marks unresolved search liability
+with null `calls` and `cost_microusd`.
 
 `run_error.run_reference` (`resource`, `selector_kind`, `selector_value`) is present only when a `run_ref` source selector fails to resolve and its resource and selector values are bounded identifiers (1–128 ASCII bytes matching `[A-Za-z0-9._-]+`). The context omits artifact names, paths, raw manifest text, and underlying errors; `run_error.error` remains generic.
 
@@ -307,15 +313,22 @@ context tier; `failed_retry_cost_microusd` is the sum of those settled charges
 and is absent when no retry usage is known or its price cannot be established.
 `cost_microusd` remains the successful response charge, while run budgets and
 `runs costs` include both fields. `cost_estimated` is true if either settled
-portion is partial or estimated. `tokens` still describes only the successful attempt;
-`failed_retry_tokens` remains separate for attribution and trace projection.
+portion is partial or estimated, or any possibly dispatched attempt lacked
+valid usage. Such missing usage stays out of token/cost totals but makes the
+run inexact: the API reports `priced: false` and `runs costs` reports
+`unpriced: true`, without inventing a charge. `tokens` still describes only
+the successful attempt; `failed_retry_tokens` remains separate for attribution
+and trace projection.
 If known retry token totals overflow the journal's u64 counters, the gateway
 records an `llm_cost_unresolved` liability with `retry_usage_unrepresentable`
 and stops further budgeted work rather than treating the missing aggregate as
 zero.
 
 `llm_route_failed.attempt` remains the one-based route position, not an internal
-transport-attempt count. `fallback_index` is its zero-based equivalent;
+transport-attempt count. A possibly dispatched failure with no valid usage is
+journaled with `cost_estimated: true`; missing `cost_microusd` is not proof of
+zero spend. The report stays unpriced while leaving token budgets and settled
+cost totals unchanged. `fallback_index` is its zero-based equivalent;
 `routes_total` counts declared routes. `fallback_taken` means the gateway
 selected the next declared route, not that it sent a request. The gateway
 records this choice when settling the failed attempt. Budget admission or

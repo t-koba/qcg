@@ -366,9 +366,9 @@ pub struct RunCostMetrics {
     /// are unavailable.
     #[serde(default)]
     pub cost_usd: Option<f64>,
-    /// False when a billed call lacked contract pricing, search is unmetered,
-    /// a settled cache-split charge is a conservative estimate, or the
-    /// pricing contract cannot be resolved; the total is not exact.
+    /// False when usage or pricing is incomplete, a charge is estimated,
+    /// search is unmetered, or the pricing contract cannot be resolved; the
+    /// total is not exact.
     pub priced: bool,
 }
 

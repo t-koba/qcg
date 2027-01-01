@@ -712,6 +712,107 @@ async fn cost_metrics_treat_unresolved_llm_liability_as_unpriced() {
 }
 
 #[tokio::test]
+async fn cost_metrics_flag_unreported_or_unpriced_failed_usage() {
+    let root = fresh_run_dir("failed-usage-inexact");
+    let service = test_service(vec![], root.clone());
+    let contract = llm_contract(
+        &root,
+        "failed-usage-fixture",
+        "Failed Usage Fixture",
+        "input_cost_per_million_usd = 2.0\noutput_cost_per_million_usd = 10.0",
+    );
+    for (id, extra) in [
+        (
+            "unreported",
+            json!({
+                "inference": {"operation": "chat", "started_at": "2026-11-02T00:00:00Z", "duration_ns": 3},
+                "cost_estimated": true
+            }),
+        ),
+        (
+            "unpriced",
+            json!({"tokens": {"input": 100, "output": 20, "cached_input": 0}}),
+        ),
+    ] {
+        let journal = create_journal(&root, id);
+        write_run_started(
+            &journal,
+            "failed-usage-fixture@0.1.0",
+            &contract.root,
+            &contract.sha256,
+        );
+        if id == "unreported" {
+            journal
+                .durable_event(
+                    "llm_route_failed",
+                    json!({"node": "generate", "provider": "provider", "model": "model",
+                        "attempt": 1, "kind": "network", "retry_decisions": [],
+                        "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                        "cost_microusd": 0_u64}),
+                )
+                .unwrap();
+        }
+        let mut route = json!({
+            "node": "generate", "provider": "provider", "model": "model",
+            "attempt": 2, "kind": "network", "retry_decisions": []
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            route[key] = value.clone();
+        }
+        journal.durable_event("llm_route_failed", route).unwrap();
+        journal
+            .event("run_finished", json!({"status": "success"}))
+            .unwrap();
+
+        let costs = service
+            .run_cost_metrics(id.into())
+            .await
+            .expect("cost metrics should load");
+        assert!(!costs.priced, "{id} usage must not look like exact zero");
+        assert_eq!(
+            costs.metrics.as_ref().map(|metrics| metrics.cost_microusd),
+            Some(0),
+            "unknown/unpriced charges do not invent a dollar amount"
+        );
+    }
+
+    let no_rate_contract = llm_contract(
+        &root.join("no-rate"),
+        "failed-usage-no-rate",
+        "Failed Usage Without Rates",
+        "",
+    );
+    let journal = create_journal(&root, "zero-unpriced");
+    write_run_started(
+        &journal,
+        "failed-usage-no-rate@0.1.0",
+        &no_rate_contract.root,
+        &no_rate_contract.sha256,
+    );
+    journal
+        .durable_event(
+            "llm_route_failed",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "attempt": 1, "kind": "network", "retry_decisions": [],
+                "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "cost_microusd": 0_u64}),
+        )
+        .unwrap();
+    journal
+        .event("run_finished", json!({"status": "success"}))
+        .unwrap();
+    let costs = service
+        .run_cost_metrics("zero-unpriced".into())
+        .await
+        .expect("cost metrics should load");
+    assert!(
+        !costs.priced,
+        "a zero-priced failed route without contract rates is unpriced"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn cost_metrics_treat_conservative_cache_settlement_as_estimate() {
     // The gateway settles an omitted cache split at the dearest candidate
     // rate: the journaled figure is exact-or-higher, never an exact

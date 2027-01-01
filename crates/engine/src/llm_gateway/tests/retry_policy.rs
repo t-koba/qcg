@@ -405,11 +405,12 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
         ..Default::default()
     });
     let success = &[("input_tokens", 3), ("output_tokens", 2)][..];
-    for (attempts, expected, expected_retry_cost, projected) in [
+    for (attempts, expected, expected_retry_cost, expected_cost_estimated, projected) in [
         (
             vec![valid, usage(7)],
             Some((20, 4, 2, 3, 5)),
             Some(145),
+            false,
             &[
                 ("input_tokens", 23),
                 ("output_tokens", 6),
@@ -418,11 +419,12 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
                 ("cache_write.input_tokens", 5),
             ][..],
         ),
-        (vec![None, invalid.clone()], None, None, success),
+        (vec![None, invalid.clone()], None, None, true, success),
         (
             vec![invalid, usage(0)],
             Some((0, 0, 0, 0, 0)),
             Some(0),
+            true,
             success,
         ),
     ] {
@@ -516,6 +518,7 @@ async fn successful_stream_retry_usage_is_settled_per_attempt_and_replayed() {
             (3, 2, 7)
         );
         assert_eq!(data.failed_retry_cost_microusd, expected_retry_cost);
+        assert_eq!(data.cost_estimated, expected_cost_estimated);
         assert_eq!(
             call.get("failed_retry_tokens").is_some(),
             expected.is_some()
@@ -680,6 +683,50 @@ async fn successful_retry_usage_overflow_is_durable_and_blocks_budgeted_work() {
 }
 
 #[tokio::test]
+async fn dispatched_failure_without_usage_is_durable_and_inexact() {
+    let mut primary = TransportProvider::new("primary", 1, "fail_fast");
+    primary.policy = retry_sent("fail_fast");
+    primary.failed_usage = vec![None];
+    let primary = Arc::new(primary);
+    let dir = test_dir("unreported-failed-usage");
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let journal = test_journal(&dir, &run_id);
+    let secrets = SecretStore::default();
+    let gateway = test_gateway(primary.clone(), &secrets, &journal);
+
+    assert!(
+        gateway
+            .complete(
+                &test_node(),
+                request_for("primary", true),
+                &test_routes(&[("primary", "test")]),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+    let recorded = events(&dir);
+    let failure = recorded
+        .iter()
+        .find(|event| event["t"] == "llm_route_failed")
+        .expect("unknown usage must remain journaled");
+    assert!(failure["cost_estimated"].as_bool() == Some(true));
+    assert!(failure.get("tokens").is_none());
+    assert!(failure.get("inference").is_some());
+    assert_eq!(journal.state().budget.tokens_input, 0);
+    assert!(!journal.state().budget.unresolved_llm_cost);
+
+    drop(gateway);
+    drop(journal);
+    let replay = JournalWriter::create(&dir.join("journal.jsonl"), &run_id, false, None)
+        .expect("the unknown-cost evidence must survive replay");
+    assert!(!replay.state().budget.unresolved_llm_cost);
+    assert!(events(&dir).iter().any(|event| {
+        event["t"] == "llm_route_failed" && event["cost_estimated"].as_bool() == Some(true)
+    }));
+}
+
+#[tokio::test]
 async fn failed_stream_route_settles_known_usage_exactly_once() {
     for (input, expected) in [(13, Some(20)), (u64::MAX, None)] {
         let mut primary = TransportProvider::new("primary", 3, "retry");
@@ -725,11 +772,16 @@ async fn failed_stream_route_settles_known_usage_exactly_once() {
                 panic!("route failure expected")
             };
             assert!(data.inference.is_some());
+            assert!(
+                data.cost_estimated,
+                "an unreported retry makes the route inexact"
+            );
             assert_eq!(
                 data.tokens.map(|t| (t.input, t.output, t.cached_input)),
                 expected.map(|n| (n, 0, 5))
             );
             assert!(failures[1].get("tokens").is_none());
+            assert_ne!(failures[1]["cost_estimated"].as_bool(), Some(true));
             assert_eq!(failures[0]["cost_microusd"], 0);
             assert_eq!(journal.state().budget.tokens_input, 20);
             assert_eq!(journal.state().budget.tokens_output, 0);

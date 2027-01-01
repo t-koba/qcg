@@ -21,10 +21,13 @@ Requests fail closed when a provider cannot honor the declared capabilities or
 controls; retries, fallbacks, and known usage remain subject to the run's
 budgets. `llm.decide` counts validated failed-retry usage against its local
 total-token ceiling and run budgets, whether later attempts succeed or fail.
-Search and tool access must be declared in the contract. qcg enforces
-network and command permissions for REST and MCP calls; provider-hosted search
-runs at the provider. OAuth credentials are stored in the operating-system
-keyring, while credential-like values are kept out of public run records.
+Cost reports flag possibly dispatched provider attempts with missing or invalid
+usage as unpriced, not zero; admission budgets remain estimates, not provider
+spending guarantees. Search and tool access must be declared in the contract.
+qcg enforces network and command permissions for REST and MCP calls.
+Provider-hosted search runs at the provider. OAuth credentials are stored in
+the operating-system keyring, while credential-like values are kept out of
+public run records.
 
 ChatGPT subscription sign-in and inference are not supported: the documented
 route cannot enforce qcg's required per-request output limit. If an earlier

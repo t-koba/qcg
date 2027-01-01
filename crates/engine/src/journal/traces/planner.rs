@@ -955,9 +955,9 @@ fn preserved_model_charges(events: &[Value], preserved: &[String]) -> Result<(),
         // `llm_cost_unresolved` is refused by the budget gate above; include
         // it here so a future accounting event cannot escape the ownership
         // proof without an explicit change to this allowlist.
-        // Usage-bearing `llm_route_failed` events now settle into the budget
-        // exactly like calls; token-less failures stay budget-neutral and
-        // skip ownership proof.
+        // Usage-bearing `llm_route_failed` events settle into the budget like
+        // calls. Token-less failures, including durable inexact-cost evidence,
+        // remain budget-neutral and do not require ownership proof.
         if event["t"].as_str() == Some("llm_route_failed") && event.get("tokens").is_none() {
             continue;
         }

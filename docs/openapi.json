@@ -1693,7 +1693,7 @@
           },
           "cost_estimated": {
             "default": false,
-            "description": "True when token pricing is incomplete or estimated, including retries.\nMissing rates can understate spend; cache estimates can overstate it.",
+            "description": "True when usage or token pricing is incomplete or estimated, including\nretries. Missing usage/rates can understate spend; cache estimates can\noverstate it.",
             "type": "boolean"
           },
           "cost_microusd": {
@@ -2424,7 +2424,7 @@
           },
           "cost_estimated": {
             "default": false,
-            "description": "True when token pricing is incomplete or estimated, including retries.\nMissing rates can understate spend; cache estimates can overstate it.",
+            "description": "True when usage or token pricing is incomplete or estimated, including\nretries. Missing usage/rates can understate spend; cache estimates can\noverstate it.",
             "type": "boolean"
           },
           "cost_microusd": {
@@ -3317,7 +3317,7 @@
             "default": null
           },
           "priced": {
-            "description": "False when a billed call lacked contract pricing, search is unmetered,\na settled cache-split charge is a conservative estimate, or the\npricing contract cannot be resolved; the total is not exact.",
+            "description": "False when usage or pricing is incomplete, a charge is estimated,\nsearch is unmetered, or the pricing contract cannot be resolved; the\ntotal is not exact.",
             "type": "boolean"
           },
           "run_id": {
@@ -4178,10 +4178,10 @@
       },
       "RunReferenceContext": {
         "additionalProperties": false,
-        "description": "Bounded, validated `run_ref` source that failed to resolve. The context\ncarries only bounded tokens (1–128 ASCII letters/digits or `._-`) for\nthe resource and selector value plus the selector kind; artifact names,\ndigests, filesystem paths, and underlying error text never enter this\nshape.",
+        "description": "Bounded, validated `run_ref` source that failed to resolve. The context\ncarries only bounded tokens (1\u2013128 ASCII letters/digits or `._-`) for\nthe resource and selector value plus the selector kind; artifact names,\ndigests, filesystem paths, and underlying error text never enter this\nshape.",
         "properties": {
           "resource": {
-            "description": "Validated resource token: 1–128 ASCII letters/digits or `._-`.",
+            "description": "Validated resource token: 1\u2013128 ASCII letters/digits or `._-`.",
             "maxLength": 128,
             "minLength": 1,
             "pattern": "^[A-Za-z0-9._-]+$",

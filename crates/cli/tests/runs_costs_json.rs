@@ -429,6 +429,62 @@ fn failed_attempt_without_charge_is_flagged_unpriced_not_dropped() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn write_unreported_failed_route_run(root: &Utf8PathBuf, name: &str) -> Utf8PathBuf {
+    let runs = root.join("runs");
+    let meta = runs.join(name).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), name, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
+        )
+        .unwrap();
+    // Dispatch was observed, but the provider returned no valid usage. Keep
+    // the event durable and flag the report without inventing tokens or cost.
+    journal
+        .durable_event(
+            "llm_route_failed",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "attempt": 1, "kind": "network", "retry_decisions": [],
+                "inference": {"operation": "chat", "started_at": "2026-11-02T00:00:00Z", "duration_ns": 3},
+                "cost_estimated": true}),
+        )
+        .unwrap();
+    journal
+        .event("run_finished", json!({"status": "failed"}))
+        .unwrap();
+    drop(journal);
+    runs
+}
+
+#[test]
+fn dispatched_failed_route_without_usage_is_unpriced_in_both_modes() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-costs-unreported-{}", uuid::Uuid::now_v7()));
+    let runs = write_unreported_failed_route_run(&root, "unreported-run");
+
+    let plain = costs(&runs, false);
+    assert_eq!(plain["total_cost_microusd"], 0);
+    assert_eq!(plain["runs"][0]["unpriced"], true);
+
+    let with_models = costs(&runs, true);
+    assert_eq!(with_models["runs"][0]["unpriced"], true);
+    assert_eq!(with_models["models"].as_array().unwrap().len(), 1);
+    assert_eq!(with_models["models"][0]["llm_calls"], 1);
+    assert_eq!(with_models["models"][0]["tokens_input"], 0);
+    assert_eq!(with_models["models"][0]["cost_microusd"], 0);
+    assert_eq!(with_models["models"][0]["unpriced_calls"], 1);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn write_omitted_split_run(root: &Utf8PathBuf, name: &str, estimated: bool) -> Utf8PathBuf {
     let runs = root.join("runs");
     let meta = runs.join(name).join("meta");

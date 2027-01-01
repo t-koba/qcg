@@ -1241,9 +1241,10 @@ pub(crate) fn show_costs(
     /// One shared per-model aggregation for every priced-or-liability LLM
     /// row: model lookup, call/token counters, settled-charge merge, and
     /// the base-rate merge from the run contract. Callers keep their own
-    /// run-level `unpriced` accounting and their own audit-only skips
-    /// (token-less `llm_route_failed` never reaches this operation);
-    /// `charge_microusd: None` settles zero cost (unresolved liability).
+    /// run-level `unpriced` accounting and their own audit-only skips;
+    /// token-less failed routes reach this operation only when their unknown
+    /// usage/charge makes the run inexact. `charge_microusd: None` settles
+    /// zero known cost, never a fabricated charge.
     fn record_model_call(
         models: &mut BTreeMap<(String, String), ModelAggregate>,
         contract: Option<&Contract>,
@@ -1359,10 +1360,33 @@ pub(crate) fn show_costs(
             // provider/model aggregates as settled calls. Successful calls
             // aggregate their separate retry usage and charge below.
             if let api::RunEventData::LlmRouteFailed(data) = &event.data {
-                unpriced |= data.web_search.is_some();
                 let Some(tokens) = data.tokens.as_ref() else {
+                    let unpriced_call = data.web_search.is_some()
+                        || data.inference.is_some()
+                        || data.cost_estimated;
+                    unpriced |= unpriced_call;
+                    if by_model && unpriced_call {
+                        record_model_call(
+                            &mut models,
+                            contract.as_ref(),
+                            &data.provider,
+                            &data.model,
+                            &api::TokenUsageEventData {
+                                input: 0,
+                                output: 0,
+                                reasoning: 0,
+                                cached_input: 0,
+                                cache_creation_input: 0,
+                                cached_input_omitted: false,
+                                cache_creation_input_omitted: false,
+                            },
+                            data.cost_microusd,
+                            true,
+                        );
+                    }
                     continue;
                 };
+                unpriced |= data.web_search.is_some();
                 let cost = data.cost_microusd.unwrap_or(0);
                 let billed = tokens.input.saturating_add(tokens.output) > 0;
                 let pricing = contract
@@ -1374,8 +1398,7 @@ pub(crate) fn show_costs(
                 // it joins the same not-exact signal via the existing flag.
                 let unpriced_call = (billed && data.cost_microusd.is_none())
                     || (billed && cost == 0 && pricing.is_none());
-                let unpriced_call =
-                    unpriced_call || (data.cost_estimated && data.cost_microusd.is_some());
+                let unpriced_call = unpriced_call || data.cost_estimated;
                 unpriced |= unpriced_call;
                 if !by_model {
                     continue;

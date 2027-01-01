@@ -20,6 +20,16 @@ pub fn read_run_metrics(run_dir: &Utf8Path) -> Result<Option<RunMetrics>, Servic
     read_run_metrics_from_view(&events, &state)
 }
 
+/// A failed route makes displayed cost inexact when its usage or price is
+/// incomplete, or when the gateway marked an estimate.
+pub(crate) fn failed_route_cost_is_inexact(data: &api::LlmRouteFailedEventData) -> bool {
+    data.cost_estimated
+        || (data.inference.is_some() && data.tokens.is_none())
+        || data.tokens.as_ref().is_some_and(|tokens| {
+            tokens.input.saturating_add(tokens.output) > 0 && data.cost_microusd.is_none()
+        })
+}
+
 /// Metrics from one journal read: typed events plus their fold. Callers
 /// that already hold both never re-read the journal per metric.
 pub fn read_run_metrics_from_view(

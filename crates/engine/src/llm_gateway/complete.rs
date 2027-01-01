@@ -416,6 +416,12 @@ impl<'a> LlmGateway<'a> {
             Ok(response) => response,
             Err(error) => {
                 let inference = inference.filter(|_| trace.proves_dispatch(&error));
+                let usage_unreported = trace.has_unreported_usage()
+                    || (error.facts.dispatch != llm::RequestDispatch::NotSent
+                        && error
+                            .failed_usage
+                            .as_deref()
+                            .is_none_or(|usage| usage.ordinary_input().is_err()));
                 let attempt_usages = trace.attempt_usages();
                 let error = trace.finish_error(self.provider.as_ref(), error, false);
                 self.settle_route_failure(
@@ -424,6 +430,7 @@ impl<'a> LlmGateway<'a> {
                     0,
                     &error,
                     false,
+                    usage_unreported,
                     inference,
                     None,
                     &attempt_usages,
@@ -542,7 +549,7 @@ impl<'a> LlmGateway<'a> {
             "max_tokens": max_tokens, "tokens": usage, "cost_microusd": settled.microusd,
             "retry_decisions": trace.decisions(), "inference": inference
         });
-        if settled.estimated || retry_cost_estimated {
+        if settled.estimated || retry_cost_estimated || trace.has_unreported_usage() {
             decision_event["cost_estimated"] = json!(true);
         }
         if let Some(cost) = retry_cost {
@@ -887,7 +894,12 @@ impl<'a> LlmGateway<'a> {
                     )
                     .await
                 }
-                Err(error) => (Err(error), None),
+                Err(mut error) => {
+                    // This validation path precedes any provider poll, so its
+                    // dispatch fact is known-not-sent rather than unknown.
+                    error.facts.dispatch = llm::RequestDispatch::NotSent;
+                    (Err(error), None)
+                }
             };
             segment.active = None;
             if let Some(completion) =
@@ -927,6 +939,10 @@ impl<'a> LlmGateway<'a> {
                     .failed_usage
                     .take()
                     .filter(|usage| usage.ordinary_input().is_ok());
+                let usage_unreported = trace.has_unreported_usage()
+                    || ((error.facts.dispatch != llm::RequestDispatch::NotSent
+                        || acc.provider_event_seen)
+                        && usage.is_none());
                 // Cancellation can discard the router result. A missing
                 // aggregate can also mean the terminal attempt overflowed
                 // the total. Recover all observations, not just retries.
@@ -964,6 +980,7 @@ impl<'a> LlmGateway<'a> {
                     attempt,
                     &error,
                     unknown_search,
+                    usage_unreported,
                     inference,
                     request.cache_retention,
                     &attempt_usages,
@@ -1128,7 +1145,7 @@ impl<'a> LlmGateway<'a> {
             "stop_reason": response.stop,
             "cost_microusd": settled.microusd,
         });
-        if settled.estimated || retry_cost_estimated {
+        if settled.estimated || retry_cost_estimated || trace.has_unreported_usage() {
             event["cost_estimated"] = json!(true);
         }
         if let Some(cost) = retry_cost {
@@ -1289,6 +1306,7 @@ impl<'a> LlmGateway<'a> {
         index: usize,
         error: &LlmError,
         unknown_search: bool,
+        usage_unreported: bool,
         inference: Option<LlmInferenceEventData>,
         retention: Option<llm::CacheRetention>,
         attempt_usages: &[llm::TokenUsage],
@@ -1311,6 +1329,9 @@ impl<'a> LlmGateway<'a> {
         });
         if let Some(inference) = inference {
             event["inference"] = json!(inference);
+        }
+        if usage_unreported {
+            event["cost_estimated"] = json!(true);
         }
         // Pricing classification mirrors the success path: `Invalid` (missing,
         // incomplete or malformed pricing, or malformed usage) leaves the
@@ -1445,10 +1466,13 @@ impl<'a> LlmGateway<'a> {
             route_result?;
             return Ok(fallback);
         }
-        // Ordinary failures remain optional audit records; a usage-bearing
-        // failure or search liability settles into the run budget and must
-        // survive audit filtering and replay.
-        if unknown_search || event.get("tokens").is_some() {
+        // Ordinary failures with no possible dispatch remain optional audit
+        // records. Usage-bearing charges, unresolved search and uncertain
+        // provider usage must survive audit filtering and replay.
+        if unknown_search
+            || event.get("tokens").is_some()
+            || event["cost_estimated"].as_bool() == Some(true)
+        {
             self.journal.durable_event("llm_route_failed", event)
         } else {
             self.journal.event("llm_route_failed", event)

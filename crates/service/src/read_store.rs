@@ -429,6 +429,12 @@ pub(crate) enum StampValidation {
     Pending { facts: RunFacts, revision: u64 },
 }
 
+fn failed_route_needs_price_coverage(data: &api::LlmRouteFailedEventData) -> bool {
+    data.tokens.as_ref().is_some_and(|tokens| {
+        tokens.input.saturating_add(tokens.output) > 0 && data.cost_microusd == Some(0)
+    })
+}
+
 impl ReadStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.entries
@@ -1024,11 +1030,18 @@ impl ReadStore {
                     })
                 }
                 api::RunEventData::LlmRouteFailed(failed)
-                    if failed.cost_estimated && failed.cost_microusd.is_some() =>
+                    if crate::summaries::failed_route_cost_is_inexact(failed)
+                        || failed_route_needs_price_coverage(failed) =>
                 {
-                    !view.events.iter().any(|prior| {
-                        matches!(&prior.data,
-                        api::RunEventData::LlmRouteFailed(old) if old.provider == failed.provider && old.model == failed.model)
+                    let inexact = crate::summaries::failed_route_cost_is_inexact(failed);
+                    !view.events.iter().any(|prior| match &prior.data {
+                        api::RunEventData::LlmRouteFailed(old)
+                            if old.provider == failed.provider && old.model == failed.model =>
+                        {
+                            crate::summaries::failed_route_cost_is_inexact(old)
+                                || (!inexact && failed_route_needs_price_coverage(old))
+                        }
+                        _ => false,
                     })
                 }
                 _ => false,

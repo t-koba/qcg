@@ -1166,9 +1166,14 @@ every selectable tier, including the base row. Without a cost cap or required
 pricing, missing rates can understate reported spend.
 
 Token-dense input and attempts without reported usage can exceed the
-estimate. Validated usage from a failed chat or decision attempt is added to
-the run reservation before a same-route retry is dispatched; known usage that
-leaves no room for the next attempt refuses that retry. For `llm.decide`, the
+estimate. A possibly dispatched failure without valid usage is not treated as
+zero: its journal event marks cost reporting inexact, even when a later retry
+succeeds. `runs costs` and the run-cost API report the run as unpriced without
+inventing tokens or a charge. Admission still uses estimates and known usage;
+this reporting signal does not make the budget a provider-enforced cap.
+Validated usage from a failed chat or decision attempt is added to the run
+reservation before a same-route retry is dispatched; known usage that leaves
+no room for the next attempt refuses that retry. For `llm.decide`, the
 step's local `max_tokens` total input-plus-output ceiling also counts known
 failed-retry usage. Failed retries are settled with a later successful result,
 or as route-failure usage when the call fails. This includes valid counts on
