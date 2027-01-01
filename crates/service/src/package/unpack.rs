@@ -1,9 +1,9 @@
 use super::*;
 
-/// Validate raw records and their namespace before extraction mutates the target. The EOCD/ZIP64
-/// hint is a gate, not a trusted iterator length; duplicates count separately.
+/// Validate raw records, their namespace, and payload ranges before extraction mutates the target.
+/// The EOCD/ZIP64 hint is a gate, not a trusted iterator length; duplicates count separately.
 /// Extraction makes a second streaming pass with the same parser and handle.
-fn validate_entry_count<R: rawzip::ReaderAt>(
+fn validate_archive_entries<R: rawzip::ReaderAt>(
     archive: &rawzip::ZipArchive<R>,
     buffer: &mut [u8],
     limit: Option<usize>,
@@ -21,6 +21,7 @@ fn validate_entry_count<R: rawzip::ReaderAt>(
     check(archive.entries_hint())?;
     let mut count = 0_u64;
     let mut paths = Vec::new();
+    let mut compressed_ranges = Vec::new();
     let mut entries = archive.entries(buffer);
     while let Some(header) = entries.next_entry().map_err(invalid_zip)? {
         count = count
@@ -31,6 +32,24 @@ fn validate_entry_count<R: rawzip::ReaderAt>(
         if !rel.as_str().is_empty() {
             paths.push((rel, header.is_dir()));
         }
+        let entry = archive.get_entry(header.wayfinder()).map_err(invalid_zip)?;
+        compressed_ranges.push(entry.compressed_data_range());
+    }
+    compressed_ranges.sort_unstable();
+    let mut furthest_end = 0;
+    let mut has_data = false;
+    for (start, end) in compressed_ranges {
+        // Empty entries have no payload and therefore cannot overlap data.
+        if start == end {
+            continue;
+        }
+        if has_data && start < furthest_end {
+            return Err(ServiceError::Invalid(
+                "archive contains overlapping compressed data ranges".into(),
+            ));
+        }
+        furthest_end = furthest_end.max(end);
+        has_data = true;
     }
     policy::path::validate_path_tree_set(paths.iter().map(|(p, d)| (p.as_str(), *d)))?;
     if count != archive.entries_hint() {
@@ -123,7 +142,7 @@ pub fn unpack_package(
     // u16-length fields plus the fixed header), not an archive-size policy.
     let mut buffer = vec![0; 46 + 3 * usize::from(u16::MAX)];
     let archive = rawzip::ZipArchive::from_file(file, &mut buffer).map_err(invalid_zip)?;
-    validate_entry_count(&archive, &mut buffer, limits.max_entries)?;
+    validate_archive_entries(&archive, &mut buffer, limits.max_entries)?;
     let mut unpacked_bytes = 0_u64;
     let mut directories = Vec::new();
     // Pin the target directory once (Unix): every parent creation and file

@@ -89,6 +89,54 @@ fn inventory(names: &[&str], raw_count: u64, zip64: bool) -> Vec<u8> {
     bytes
 }
 
+fn overlapping_payloads() -> Vec<u8> {
+    let first = b"first";
+    let second = b"second";
+    let payload = b"x";
+    let mut crc = rawzip::Crc32::new();
+    crc.update(payload);
+    let crc = crc.checksum();
+
+    let mut bytes = vec![0_u8; 30];
+    bytes[..4].copy_from_slice(&0x0403_4b50_u32.to_le_bytes());
+    bytes[4..6].copy_from_slice(&20_u16.to_le_bytes());
+    bytes[14..18].copy_from_slice(&crc.to_le_bytes());
+    bytes[18..22].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[22..26].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[26..28].copy_from_slice(&u16::try_from(first.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(first);
+    bytes.extend_from_slice(payload);
+
+    let start = bytes.len() as u64;
+    for name in [first.as_slice(), second.as_slice()] {
+        let mut header = [0_u8; 46];
+        header[..4].copy_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        header[4..6].copy_from_slice(&0x0314_u16.to_le_bytes());
+        header[6..8].copy_from_slice(&20_u16.to_le_bytes());
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+        header[20..24].copy_from_slice(&1_u32.to_le_bytes());
+        header[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        header[28..30].copy_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        header[38..42].copy_from_slice(&(0o100644_u32 << 16).to_le_bytes());
+        header[42..46].copy_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(name);
+    }
+    let size = bytes.len() as u64 - start;
+    append_footer(&mut bytes, 2, start, size, false);
+    bytes
+}
+
+#[test]
+fn overlapping_compressed_data_is_rejected_before_extraction() {
+    let (error, extracted) = unpack(&overlapping_payloads(), None);
+    assert!(
+        error.contains("overlapping compressed data ranges"),
+        "{error}"
+    );
+    assert_eq!(extracted, 0, "overlapping data must fail before extraction");
+}
+
 fn append_footer(bytes: &mut Vec<u8>, count: u64, start: u64, size: u64, zip64: bool) {
     if zip64 {
         let offset = start + size;

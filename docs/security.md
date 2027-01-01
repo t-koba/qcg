@@ -251,7 +251,9 @@ their own sanitized modes. On non-Unix targets the same archive maps only
 onto the read-only flag (an archived mode without any write bit lands
 read-only; executable bits do not round-trip), and implicit parents use
 platform defaults. Deterministic 0644/0755 modes are a Unix guarantee only.
-Packing reads the author's live input tree and refuses any symlink inside it; a
+Archive preflight rejects overlapping compressed payload ranges before
+extraction mutates the target. Packing reads the author's live input tree and
+refuses any symlink inside it; a
 non-cooperative same-user writer racing the pack is outside the boundary,
 exactly like the Windows workspace boundary above.
 

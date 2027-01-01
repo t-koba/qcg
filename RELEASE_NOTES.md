@@ -41,8 +41,9 @@ Each run has its own workspace and durable journal. Current journal identities,
 host-cgroup bindings, and idempotency records use one qcg-owned format; older
 or malformed records are refused without being rewritten. qcg provides no
 conversion commands for unreleased internal formats. Keep such data outside an
-active store for operator handling. External formats and protocols remain
-supported where documented.
+active store for operator handling. Package installs reject ZIP entries with
+overlapping compressed data. External formats and protocols remain supported
+where documented.
 
 The HTTP API is described by the [published OpenAPI document](docs/openapi.json).
 The optional API
