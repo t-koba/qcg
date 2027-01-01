@@ -83,7 +83,11 @@ Fields:
   additionally requires at least 16 for `max_output_tokens`; qcg rejects smaller
   values before dispatch ([Responses API reference](https://developers.openai.com/api/reference/resources/responses/methods/create)).
   For reasoning models this includes both hidden reasoning tokens and visible
-  output tokens; qcg maps it to the field required by the selected API.
+  output tokens; qcg maps it to the output-limit field required by the selected
+  API. On Anthropic Messages the limit applies per model call; server tools can
+  trigger multiple calls within one request, so `usage.output_tokens` can exceed
+  `max_tokens`. qcg accounts reported usage but cannot cap provider-internal
+  calls already dispatched.
 - `cache_read_input_cost_per_million_usd` /
   `cache_creation_input_cost_per_million_usd` on `model`: optional USD/1M
   rates for cache reads and cache creation. Missing base cache rates use the

@@ -19,9 +19,12 @@ decides final input acceptance. `ui.input_type` only chooses a browser control.
 Configure LLM, search, and MCP connections through the provider registry.
 Requests fail closed when a provider cannot honor the declared capabilities or
 controls; Responses requests also reject output limits below 16 before
-dispatch. Retries, fallbacks, and known usage remain subject to the run's
-budgets. `llm.decide` counts validated failed-retry usage against its local
-total-token ceiling and run budgets, whether later attempts succeed or fail.
+dispatch. Anthropic server tools can make multiple model calls per request, so
+aggregate output usage may exceed the per-call cap; local budgets cannot cap
+provider-internal work already dispatched. Retries, fallbacks, and known usage
+remain subject to the run's budgets. `llm.decide` counts validated failed-retry
+usage against its local total-token ceiling and run budgets, whether later
+attempts succeed or fail.
 Cost reports flag possibly dispatched provider attempts with missing or invalid
 usage as unpriced, not zero; admission budgets remain estimates, not provider
 spending guarantees. Search and tool access must be declared in the contract.

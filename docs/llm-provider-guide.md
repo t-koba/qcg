@@ -1885,8 +1885,12 @@ counts prior requests in the same turn. Client-tool-result continuations keep
 the cap and preserve pending server calls; a turn cannot close while a server
 search result is still pending. Once the cap is spent and no call is pending,
 qcg no longer offers the search tool. Failed attempts consume the
-turn cap, while billing uses only Anthropic's reported request count. Streaming
-retains the same assistant blocks, including citations and signed thinking.
+turn cap, while billing uses only Anthropic's reported request count. Anthropic's
+`max_tokens` applies per model call; server tools can trigger multiple model
+calls in one request, so aggregate `usage.output_tokens` can exceed that value.
+qcg accounts reported usage but cannot cap provider-internal calls already
+started. Streaming retains the same assistant blocks, including citations and
+signed thinking.
 With matching reuse, acknowledged segments can be reused even if the source
 step did not finish. An ambiguous failure during a provider dispatch is not
 automatically retried because qcg cannot establish what the provider executed.
