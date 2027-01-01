@@ -5180,11 +5180,12 @@ fields are rejected when their structs define a closed schema.
    only in private run metadata, never in public results or events.
    `journal_event_count_limit` defaults to 1000000 events; `state_limit_bytes`
    defaults to 16777216 bytes (16 MiB) and also bounds operation-result
-   sidecars. Explicit values override these defaults. Remaining optional
-   byte/count limits are unbounded when omitted (`None`); the effective 8 MiB
-   patch-target ceiling above still applies. Set an explicit max in
-   `qcg.toml` `[runtime]` for remaining fields when a bound is wanted;
-   `http_redirect_limit = 0` follows no redirects. Timeouts, `template_fuel`,
+   sidecars. Explicit values override these defaults. `http_redirect_limit`
+   defaults to 10 redirects; set it to `0` to follow no redirects or to another
+   positive value for a different cap. Remaining optional byte/count limits
+   are unbounded when omitted (`None`); the effective 8 MiB patch-target ceiling
+   above still applies. Set an explicit max in `qcg.toml` `[runtime]` for
+   remaining fields when a bound is wanted. Timeouts, `template_fuel`,
    and budget counters keep greater-than-zero sanity checks but no hard ceiling.
    Confirmation plans display the command limits used by execution.
 

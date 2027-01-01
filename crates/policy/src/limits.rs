@@ -61,6 +61,9 @@ pub const DEFAULT_MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// default bounds both directions of one HTTP exchange.
 pub const DEFAULT_HTTP_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default maximum redirect hops for contract HTTP requests when omitted.
+pub const DEFAULT_HTTP_REDIRECT_LIMIT: usize = 10;
+
 /// Default combined stdout and stderr capture per command.
 pub const DEFAULT_COMMAND_OUTPUT_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 

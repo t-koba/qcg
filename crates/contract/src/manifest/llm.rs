@@ -336,6 +336,10 @@ impl ModelRef {
     }
 }
 
+fn default_http_redirect_limit() -> Option<usize> {
+    Some(policy::DEFAULT_HTTP_REDIRECT_LIMIT)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeLimits {
@@ -353,8 +357,8 @@ pub struct RuntimeLimits {
     /// for one HTTP request or response body.
     #[serde(default)]
     pub http_body_limit_bytes: Option<usize>,
-    /// Explicit max only. `None` means no mechanistic limit.
-    #[serde(default)]
+    /// Omission uses the finite policy default. `None` means no mechanistic limit.
+    #[serde(default = "default_http_redirect_limit")]
     pub http_redirect_limit: Option<usize>,
     /// Explicit max only. `None` means no mechanistic limit.
     #[serde(default)]
@@ -512,7 +516,7 @@ impl Default for RuntimeLimits {
             command_output_limit_bytes: None,
             http_timeout_seconds: default_timeout_seconds(),
             http_body_limit_bytes: None,
-            http_redirect_limit: None,
+            http_redirect_limit: Some(policy::DEFAULT_HTTP_REDIRECT_LIMIT),
             file_input_limit_bytes: None,
             file_count_limit: None,
             input_total_limit_bytes: None,
@@ -593,6 +597,20 @@ mod tests {
             ..RuntimeLimits::default()
         };
         assert_eq!(explicit.effective_http_body_limit_bytes(), 1024);
+    }
+
+    #[test]
+    fn omitted_http_redirect_limit_uses_a_finite_policy_default() {
+        let omitted: RuntimeLimits = toml::from_str("").unwrap();
+        let configured: RuntimeLimits = toml::from_str("http_redirect_limit = 3").unwrap();
+        let disabled: RuntimeLimits = toml::from_str("http_redirect_limit = 0").unwrap();
+        let default = Some(policy::DEFAULT_HTTP_REDIRECT_LIMIT);
+
+        assert_eq!(policy::DEFAULT_HTTP_REDIRECT_LIMIT, 10);
+        assert_eq!(omitted.http_redirect_limit, default);
+        assert_eq!(RuntimeLimits::default().http_redirect_limit, default);
+        assert_eq!(configured.http_redirect_limit, Some(3));
+        assert_eq!(disabled.http_redirect_limit, Some(0));
     }
 
     #[test]

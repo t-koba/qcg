@@ -261,8 +261,8 @@ impl HttpGateway {
         let mut url = request.url.clone();
         let mut method = request.method.clone();
         let mut body = request.body.clone();
-        // An omitted redirect cap means redirects are followed without a
-        // numeric bound; the bound, when set, counts every dispatch.
+        // A `None` gateway cap is unlimited. Otherwise the cap counts
+        // redirects after the initial dispatch.
         let mut redirects = 0_usize;
         loop {
             if let Some(limit) = self.redirect_limit
@@ -860,6 +860,27 @@ mod tests {
         serve_once_on("127.0.0.1", response).await
     }
 
+    async fn serve_redirect_loop(requests: usize) -> (u16, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local listener should bind");
+        let port = listener.local_addr().expect("listener has address").port();
+        let task = tokio::spawn(async move {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().await.expect("request should connect");
+                let _ = read_request(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .expect("redirect response should write");
+            }
+            requests
+        });
+        (port, task)
+    }
+
     fn gateway() -> HttpGateway {
         HttpGateway::new(
             Permissions {
@@ -1041,6 +1062,43 @@ mod tests {
             "the followed request must not declare the dropped body: {head}"
         );
         redirect_task.await.expect("redirect server should finish");
+    }
+
+    #[tokio::test]
+    async fn omitted_redirect_limit_stops_a_local_redirect_loop() {
+        let redirect_limit = contract::RuntimeLimits::default()
+            .http_redirect_limit
+            .expect("omitted runtime policy has a redirect limit");
+        let (port, server) = serve_redirect_loop(redirect_limit + 1).await;
+        let gateway = HttpGateway::new(
+            Permissions {
+                network: vec!["127.0.0.1".into()],
+                ..Permissions::default()
+            },
+            Duration::from_secs(2),
+            None,
+            Some(redirect_limit),
+        )
+        .expect("test gateway should build");
+        let error = gateway
+            .request(request(
+                "GET",
+                format!("http://127.0.0.1:{port}/loop"),
+                None,
+            ))
+            .await
+            .expect_err("the default redirect bound must stop a loop");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("redirects exceed the limit of {redirect_limit}")),
+            "{error}"
+        );
+        let requests = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the bounded redirect loop should finish")
+            .expect("local server should finish");
+        assert_eq!(requests, redirect_limit + 1);
     }
 
     /// Serves headers promising 10 bytes and then closes after 2, so the
