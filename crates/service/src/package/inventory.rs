@@ -17,15 +17,10 @@ pub(super) fn verify_package_inventory(
 ) -> Result<(), ServiceError> {
     let sbom_path = root.join("SBOM.spdx.json");
     let provenance_path = root.join("PROVENANCE.intoto.json");
-    let sbom_bytes = read_bounded(&sbom_path, limits.max_metadata_bytes).map_err(|error| {
-        ServiceError::Invalid(format!("package is missing SBOM.spdx.json: {error}"))
-    })?;
-    let provenance_bytes =
-        read_bounded(&provenance_path, limits.max_metadata_bytes).map_err(|error| {
-            ServiceError::Invalid(format!(
-                "package is missing PROVENANCE.intoto.json: {error}"
-            ))
-        })?;
+    let sbom_bytes = read_bounded(&sbom_path, limits.max_metadata_bytes)
+        .map_err(|error| metadata_read_error("SBOM.spdx.json", error))?;
+    let provenance_bytes = read_bounded(&provenance_path, limits.max_metadata_bytes)
+        .map_err(|error| metadata_read_error("PROVENANCE.intoto.json", error))?;
     let sbom: serde_json::Value =
         serde_json::from_slice(&sbom_bytes).map_err(ServiceError::Json)?;
     let provenance: serde_json::Value =
@@ -166,6 +161,15 @@ pub(super) fn verify_package_inventory(
         }
     }
     Ok(())
+}
+
+fn metadata_read_error(name: &str, error: std::io::Error) -> ServiceError {
+    let context = if error.kind() == std::io::ErrorKind::NotFound {
+        format!("package is missing {name}")
+    } else {
+        format!("failed to read package metadata {name}")
+    };
+    ServiceError::Invalid(format!("{context}: {error}"))
 }
 
 /// Opens a package file for verification without following a terminal

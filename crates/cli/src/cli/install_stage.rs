@@ -201,8 +201,15 @@ pub(crate) fn load_verified_contract(
     let contract = contract_from_pinned_bytes(root, &source, operational_limits)?;
     // The pinned bytes must hash to the SBOM-listed qcg.toml digest.
     let sbom_path = root.join("SBOM.spdx.json");
-    let sbom_bytes = files::read_bounded(&sbom_path, limits.max_metadata_bytes)
-        .with_context(|| format!("package is missing SBOM.spdx.json in `{root}`"))?;
+    let sbom_bytes =
+        files::read_bounded(&sbom_path, limits.max_metadata_bytes).map_err(|error| {
+            let message = if error.kind() == std::io::ErrorKind::NotFound {
+                format!("package is missing SBOM.spdx.json in `{root}`: {error}")
+            } else {
+                format!("failed to read package SBOM.spdx.json in `{root}`: {error}")
+            };
+            anyhow::Error::msg(message)
+        })?;
     let sbom: serde_json::Value = serde_json::from_slice(&sbom_bytes)
         .with_context(|| format!("package SBOM in `{root}` is not valid JSON"))?;
     let expected = sbom

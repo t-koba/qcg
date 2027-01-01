@@ -844,9 +844,11 @@ mod tests {
             .expect("oversized metadata should be written");
         let error = verify_installed_package(&root, &PackageLimits::default())
             .expect_err("default metadata cap must reject oversized SBOM before parsing");
+        let error = error.to_string();
         assert!(
-            error.to_string().contains("exceeds"),
-            "refusal should identify the size limit: {error}"
+            error.contains("failed to read package metadata SBOM.spdx.json")
+                && error.contains("exceeds"),
+            "refusal should identify the metadata size limit, not claim the file is missing: {error}"
         );
     }
 
