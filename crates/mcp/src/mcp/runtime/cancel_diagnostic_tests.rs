@@ -86,7 +86,7 @@ async fn cancel_fixture(
                         "jsonrpc": "2.0",
                         "id": request["id"],
                         "result": {
-                            "protocolVersion": request["params"]["protocolVersion"],
+                            "protocolVersion": rmcp::model::ProtocolVersion::V_2025_11_25.as_str(),
                             "capabilities": {"extensions": {(TASKS_EXTENSION_ID): {}}},
                             "serverInfo": {"name": "cancel-canary", "version": "1"}
                         }
@@ -244,7 +244,7 @@ async fn serve_reset_on_cancel(stream: tokio::net::TcpStream) {
                 "jsonrpc": "2.0",
                 "id": request["id"],
                 "result": {
-                    "protocolVersion": request["params"]["protocolVersion"],
+                    "protocolVersion": rmcp::model::ProtocolVersion::V_2025_11_25.as_str(),
                     "capabilities": {"extensions": {(TASKS_EXTENSION_ID): {}}},
                     "serverInfo": {"name": "cancel-canary", "version": "1"}
                 }

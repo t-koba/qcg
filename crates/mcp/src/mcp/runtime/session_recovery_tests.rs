@@ -51,7 +51,7 @@ async fn check_session_recovery(auth: McpAuth) {
                         new_session =
                             Some(events.iter().filter(|(m, _)| m == "initialize").count());
                         json!({
-                            "protocolVersion": request["params"]["protocolVersion"],
+                            "protocolVersion": rmcp::model::ProtocolVersion::V_2025_11_25.as_str(),
                             "capabilities": {"extensions": {(TASKS_EXTENSION_ID): {}}},
                             "serverInfo": {"name": "session-expiry-test", "version": "1"}
                         })
@@ -228,7 +228,7 @@ async fn oauth_update_and_cancel_404s_are_not_retried() {
                                     .count(),
                             );
                             json!({
-                                "protocolVersion": request["params"]["protocolVersion"],
+                                "protocolVersion": rmcp::model::ProtocolVersion::V_2025_11_25.as_str(),
                                 "capabilities": {"extensions": {(TASKS_EXTENSION_ID): {}}},
                                 "serverInfo": {"name": "task-method-404-test", "version": "1"}
                             })

@@ -1950,7 +1950,7 @@ mod tests {
                 let method = request["method"].as_str().unwrap();
                 let result = match method {
                     "initialize" => json!({
-                        "protocolVersion": request["params"]["protocolVersion"],
+                        "protocolVersion": rmcp::model::ProtocolVersion::V_2025_11_25.as_str(),
                         "capabilities": {"extensions": {(rmcp::model::TASKS_EXTENSION_ID): {}}},
                         "serverInfo": {"name": "test-stdio", "version": "1"}
                     }),

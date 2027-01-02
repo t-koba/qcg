@@ -260,7 +260,7 @@ async fn issuerless_fallback_callback_keeps_tokens_in_session_only() {
 }
 
 #[tokio::test]
-async fn session_store_requires_both_issuer_values_for_token_persistence_or_fallback() {
+async fn session_store_uses_volatile_fallback_when_issuer_is_unknown() {
     let backing = InMemoryCredentialStore::new();
     let persistent = ProfileCredentialStore::Memory(backing.clone());
     let bound_manager = AuthorizationSessionCredentialStore::new(
@@ -270,14 +270,16 @@ async fn session_store_requires_both_issuer_values_for_token_persistence_or_fall
     assert!(bound_manager.save(stored_credentials(None)).await.is_err());
     assert!(backing.load().await.unwrap().is_none());
 
-    let unknown_manager = AuthorizationSessionCredentialStore::new(persistent, None);
-    assert!(
-        unknown_manager
-            .save(stored_credentials(Some("https://auth.example.com")))
-            .await
-            .is_err()
-    );
+    let unknown_manager = AuthorizationSessionCredentialStore::new(persistent.clone(), None);
+    unknown_manager
+        .save(stored_credentials(Some("https://auth.example.com")))
+        .await
+        .unwrap();
     assert!(backing.load().await.unwrap().is_none());
+    assert!(unknown_manager.load().await.unwrap().is_some());
+
+    let next_manager = AuthorizationSessionCredentialStore::new(persistent, None);
+    assert!(next_manager.load().await.unwrap().is_none());
 }
 
 #[tokio::test]
