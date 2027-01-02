@@ -301,9 +301,10 @@ JSON event output go to stdout.
   failed retries followed by a successful call. Every run is checked for
   unpriced billed or possibly billed calls and unmetered hosted-search charges,
   since its total may understate spend. The metrics endpoint also reports
-  `priced: false` for incomplete usage or pricing and when the run's pricing
-  contract cannot be resolved, so its flag can be false where `runs costs`
-  finds no unpriced call.
+  `priced: false` when terminal totals are missing, for incomplete usage or
+  pricing, and when the run's pricing contract cannot be resolved; its
+  `known_cost_microusd` field preserves the journaled subtotal without claiming
+  it is a complete total.
 - `qcg runs replay <id> [generator] [--runs-dir dir] [--output dir]
   [--reuse-seed] [--answer id=value]... [--confirm id=approve|deny]...
   [--confirmations-file file.json] [--json]` re-executes the recorded inputs

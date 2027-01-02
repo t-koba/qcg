@@ -355,20 +355,23 @@ pub struct RunListItem {
     pub seq: u64,
 }
 
-/// Per-run cost metrics with nullable totals and a USD estimate for display.
+/// Per-run cost report with complete totals when available and known journaled charges.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RunCostMetrics {
     pub run_id: String,
     pub state: RunStatus,
     #[serde(default)]
     pub metrics: Option<RunMetrics>,
+    /// Known journaled charge subtotal in microUSD. It may understate actual
+    /// spend; `priced` reports whether the run's cost coverage is complete.
+    pub known_cost_microusd: u64,
     /// `cost_microusd / 1_000_000`, for display only; absent when metrics
     /// are unavailable.
     #[serde(default)]
     pub cost_usd: Option<f64>,
-    /// False when usage or pricing is incomplete, a charge is estimated,
-    /// search is unmetered, or the pricing contract cannot be resolved; the
-    /// total is not exact.
+    /// False when terminal totals, usage, or pricing are incomplete, a charge
+    /// is estimated, search is unmetered, or the pricing contract cannot be
+    /// resolved; the total is not exact.
     pub priced: bool,
 }
 

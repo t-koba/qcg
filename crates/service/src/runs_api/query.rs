@@ -1041,7 +1041,7 @@ impl LocalService {
         })
     }
 
-    /// Cost metrics for one run with a USD estimate and pricing coverage.
+    /// Known charges and complete cost totals when available for one run.
     pub async fn run_cost_metrics(&self, id: String) -> Result<RunCostMetrics, ApiError> {
         let run_dir = self.run_dir_for(&id).await?;
         let view = self.read_view(run_dir.clone()).await?;
@@ -1058,7 +1058,9 @@ impl LocalService {
             .map(|record| record.state);
         // Partial charges, unresolved liabilities, incomplete usage or
         // unavailable pricing must not turn a subtotal into an exact total.
-        let priced = !state.budget.unresolved_search_cost
+        let terminal_totals_available = metrics.is_some() || state.terminal.is_none();
+        let priced = terminal_totals_available
+            && !state.budget.unresolved_search_cost
             && !state.budget.unresolved_llm_cost
             && !cost_metrics_are_inexact(journal_events)
             && pricing_coverage_or_unpriced(
@@ -1076,6 +1078,7 @@ impl LocalService {
             cost_usd: metrics
                 .as_ref()
                 .map(|metrics| metrics.cost_microusd as f64 / 1_000_000.0),
+            known_cost_microusd: state.budget.cost_microusd,
             metrics,
             priced,
         })

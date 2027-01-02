@@ -26,8 +26,9 @@ remain subject to the run's budgets. `llm.decide` counts validated failed-retry
 usage against its local total-token ceiling and run budgets, whether later
 attempts succeed or fail.
 Cost reports retain journaled charges from terminal runs without aggregate
-metrics, including cancellations and interruptions. They mark incomplete charge
-coverage as unpriced; totals and per-success figures identify known subtotals.
+metrics, including cancellations and interruptions. The run-cost API exposes
+`known_cost_microusd` as that journaled subtotal while keeping incomplete totals
+unpriced; totals and per-success figures identify known subtotals.
 Possibly dispatched provider attempts with missing or invalid usage are also
 unpriced, never zero. Admission budgets remain estimates, not provider spending
 guarantees. Search and tool access must be declared in the contract.

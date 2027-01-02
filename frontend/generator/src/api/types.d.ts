@@ -1145,7 +1145,7 @@ type QcgModel110 = 'success' | 'failed';
 /**
  * RunCostMetrics
  *
- * Per-run cost metrics with nullable totals and a USD estimate for display.
+ * Per-run cost report with complete totals when available and known journaled charges.
  */
 type QcgModel111 = {
     /**
@@ -1153,11 +1153,16 @@ type QcgModel111 = {
      * are unavailable.
      */
     cost_usd: number | null;
+    /**
+     * Known journaled charge subtotal in microUSD. It may understate actual
+     * spend; `priced` reports whether the run's cost coverage is complete.
+     */
+    known_cost_microusd: number;
     metrics: QcgModel123 | null;
     /**
-     * False when usage or pricing is incomplete, a charge is estimated,
-     * search is unmetered, or the pricing contract cannot be resolved; the
-     * total is not exact.
+     * False when terminal totals, usage, or pricing are incomplete, a charge
+     * is estimated, search is unmetered, or the pricing contract cannot be
+     * resolved; the total is not exact.
      */
     priced: boolean;
     run_id: string;

@@ -151,6 +151,7 @@ async fn snapshot_and_cost_endpoint_expose_terminal_metrics() {
         .await
         .expect("cost metrics should load");
     assert_eq!(costs.cost_usd, Some(0.0));
+    assert_eq!(costs.known_cost_microusd, 0);
     assert!(costs.priced);
     assert_eq!(costs.metrics.unwrap().tokens_total, 0);
     let _ = std::fs::remove_dir_all(&root);
@@ -182,6 +183,17 @@ async fn cost_endpoint_preserves_missing_terminal_metrics_as_unavailable() {
             &crate::DIRECT_FIXTURE.root,
             &crate::DIRECT_FIXTURE.sha256,
         );
+        if id == "recovery-error" {
+            journal
+                .event(
+                    "llm_call",
+                    json!({"node": "generate", "provider": "provider", "model": "model",
+                        "max_tokens": 16,
+                        "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                        "cost_microusd": 42_u64}),
+                )
+                .unwrap();
+        }
         drop(journal);
         engine::JournalWriter::append_single_event(
             &journal_path,
@@ -205,10 +217,18 @@ async fn cost_endpoint_preserves_missing_terminal_metrics_as_unavailable() {
             .expect("terminal run cost metrics should load");
         assert!(costs.metrics.is_none());
         assert!(costs.cost_usd.is_none());
-        assert!(costs.priced);
+        assert_eq!(
+            costs.known_cost_microusd,
+            if id == "recovery-error" { 42 } else { 0 }
+        );
+        assert!(
+            !costs.priced,
+            "missing terminal totals are incomplete coverage"
+        );
         let response = serde_json::to_value(&costs).unwrap();
         assert!(response["metrics"].is_null());
         assert!(response["cost_usd"].is_null());
+        assert_eq!(response["known_cost_microusd"], costs.known_cost_microusd);
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -707,6 +727,7 @@ async fn cost_metrics_treat_unresolved_llm_liability_as_unpriced() {
         Some(42),
         "the liability settles no dollars: the settled amount is unchanged"
     );
+    assert_eq!(costs.known_cost_microusd, 42);
     assert_eq!(costs.cost_usd, Some(42_f64 / 1_000_000.0));
     let _ = std::fs::remove_dir_all(&root);
 }

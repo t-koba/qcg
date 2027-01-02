@@ -662,7 +662,7 @@ pub const API_ROUTES: &[ApiRoute] = &[
         summary: "Read run cost metrics",
         response: ApiResponse {
             status: 200,
-            description: "Run cost metrics with USD estimate",
+            description: "Run cost totals and journaled known-charge subtotal",
             body: ResponseBody::Json(Some(ResponseSchema::Ref("RunCostMetrics"))),
             headers: NO_HEADERS,
         },

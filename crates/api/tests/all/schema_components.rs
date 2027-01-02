@@ -312,7 +312,7 @@ fn queue_positions_are_schema_constrained_to_one_based_values() {
 }
 
 #[test]
-fn terminal_metric_presence_is_nullable_and_cost_totals_remain_unknown() {
+fn terminal_metrics_stay_nullable_with_a_separate_known_cost_total() {
     let schemas = &api::openapi_components()["schemas"];
     for name in [
         "RunFinishedEventData",
@@ -340,6 +340,12 @@ fn terminal_metric_presence_is_nullable_and_cost_totals_remain_unknown() {
                 .is_some_and(|required| required.contains(&Value::String(field.into())))
         );
     }
+    assert_eq!(cost["properties"]["known_cost_microusd"]["type"], "integer");
+    assert!(
+        cost["required"]
+            .as_array()
+            .is_some_and(|required| required.contains(&Value::String("known_cost_microusd".into())))
+    );
     let finished: api::RunFinishedEventData =
         serde_json::from_value(serde_json::json!({"status": "success"})).unwrap();
     assert!(finished.metrics.is_none());

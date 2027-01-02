@@ -112,13 +112,16 @@ event, artifact, and journal routes. Principal paths include:
 - `GET /api/runs/{id}/bundle` (self-contained zip: snapshot, inputs, journal, outputs, verified artifacts)
 - `GET /api/runs/{id}/journal`
 - `GET /api/runs/{id}/metrics` returns cost totals (`tokens_*`,
-  `llm_calls`, `cost_microusd`, `cost_usd`, `duration_ms`) with a `priced`
-  flag that is false when usage or pricing is incomplete, a charge is
-  estimated, the run recorded an unmetered hosted-search charge, or its
-  pricing contract cannot be resolved. This includes possibly dispatched
-  attempts with missing or invalid usage; the API does not invent tokens or
-  charges. `metrics` and `cost_usd` are null when a terminal record has no
-  recorded totals; the API never substitutes zero for unknown accounting.
+  `llm_calls`, `cost_microusd`, `cost_usd`, `known_cost_microusd`,
+  `duration_ms`) with a `priced`
+  flag that is false when terminal totals are missing, usage or pricing is
+  incomplete, a charge is estimated, the run recorded an unmetered hosted-search
+  charge, or its pricing contract cannot be resolved. This includes possibly
+  dispatched attempts with missing or invalid usage; the API does not invent
+  tokens or charges. `known_cost_microusd` always reports the journaled known
+  charge subtotal, even when terminal `metrics` and `cost_usd` are null. That
+  subtotal can understate spend when `priced` is false; the API never promotes
+  it to a complete total or substitutes zero for unavailable totals.
 - `GET /api/runs/{id}/diagnostics` returns the run's static typed
   diagnostic cause categories (`RunDiagnostics`). Disabled by default: without
   an API token the route answers `404`; with one configured it requires the

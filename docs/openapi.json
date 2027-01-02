@@ -3294,7 +3294,7 @@
       },
       "RunCostMetrics": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Per-run cost metrics with nullable totals and a USD estimate for display.",
+        "description": "Per-run cost report with complete totals when available and known journaled charges.",
         "properties": {
           "cost_usd": {
             "default": null,
@@ -3304,6 +3304,12 @@
               "number",
               "null"
             ]
+          },
+          "known_cost_microusd": {
+            "description": "Known journaled charge subtotal in microUSD. It may understate actual\nspend; `priced` reports whether the run's cost coverage is complete.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "metrics": {
             "anyOf": [
@@ -3317,7 +3323,7 @@
             "default": null
           },
           "priced": {
-            "description": "False when usage or pricing is incomplete, a charge is estimated,\nsearch is unmetered, or the pricing contract cannot be resolved; the\ntotal is not exact.",
+            "description": "False when terminal totals, usage, or pricing are incomplete, a charge\nis estimated, search is unmetered, or the pricing contract cannot be\nresolved; the total is not exact.",
             "type": "boolean"
           },
           "run_id": {
@@ -3330,6 +3336,7 @@
         "required": [
           "run_id",
           "state",
+          "known_cost_microusd",
           "priced"
         ],
         "title": "RunCostMetrics",
@@ -7409,7 +7416,7 @@
                 }
               }
             },
-            "description": "Run cost metrics with USD estimate"
+            "description": "Run cost totals and journaled known-charge subtotal"
           },
           "400": {
             "content": {
