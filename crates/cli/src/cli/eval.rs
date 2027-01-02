@@ -424,7 +424,7 @@ fn compare_eval_baseline(
     })
 }
 
-/// Median (p50) of recorded values; no observations stays unavailable.
+/// Middle recorded value, choosing the upper middle for even counts. No observations stays unavailable.
 pub(crate) fn percentile_u64(values: &[u64]) -> Option<u64> {
     if values.is_empty() {
         return None;
@@ -953,6 +953,11 @@ mod tests {
         assert!(case.duration_ms.is_some());
         assert_eq!(case.llm_calls, Some(0));
         std::fs::remove_dir_all(root).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn eval_p50_uses_upper_middle_for_even_samples() {
+        assert_eq!(percentile_u64(&[40, 10, 30, 20]), Some(30));
     }
 
     #[test]

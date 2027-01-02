@@ -102,8 +102,9 @@ JSON event output go to stdout.
   plus recorded metric ceilings. Reports include per-case pass counts across
   repetitions with flaky detection, per-case terminal metrics
   (`tokens_total`, `cost_microusd`, `duration_ms`, `llm_calls`; null when
-  unavailable), and baseline p50 cost/duration deltas over recorded values only
-  (null when either side has no observations). A baseline comparison fails on
+  unavailable), and baseline p50 cost/duration deltas over recorded values
+  only. For even counts p50 selects the upper middle recorded value; deltas
+  are null when either side has no observations. A baseline comparison fails on
   pass-rate or case regressions. Suite schema: `{ name, min_pass_rate = 1.0,
   repetitions = 1, cases: [{ name, inputs = {}, answers = {},
   confirmations = {}, seed?, assertions: [...] }] }`. Assertion `type` values:
