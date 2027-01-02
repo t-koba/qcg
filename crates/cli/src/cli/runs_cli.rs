@@ -1325,10 +1325,15 @@ pub(crate) fn show_costs(
         if !run_dir.is_dir() {
             continue;
         }
-        let summary = match run_summary(&run_dir) {
-            Ok(summary) => summary,
-            Err(_) => continue,
+        let Some(run_id) = run_dir.file_name() else {
+            continue;
         };
+        let run_dir = match resolve_run_dir(runs_dir, run_id) {
+            Ok(run_dir) => run_dir,
+            Err(service::ServiceError::Invalid(_)) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let summary = run_summary(&run_dir)?;
         if let Some(want) = state_filter
             && summary.status != *want
         {

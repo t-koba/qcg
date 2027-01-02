@@ -150,6 +150,41 @@ fn costs(runs: &Utf8PathBuf, by_model: bool) -> Value {
 }
 
 #[test]
+fn costs_ignore_unrelated_directories_but_reject_corrupt_journals() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-costs-corrupt-{}", uuid::Uuid::now_v7()));
+    let runs = write_cost_run(
+        &root,
+        "valid-run",
+        42,
+        &service::DIRECT_FIXTURE,
+        false,
+        false,
+    );
+    std::fs::create_dir_all(runs.join("unrelated-directory")).unwrap();
+
+    let valid = costs(&runs, false);
+    assert_eq!(valid["total_cost_microusd"], 42);
+
+    let corrupt_meta = runs.join("corrupt-run").join("meta");
+    std::fs::create_dir_all(&corrupt_meta).unwrap();
+    std::fs::write(corrupt_meta.join("journal.jsonl"), "not a journal\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .args(["runs", "costs", "--runs-dir"])
+        .arg(&runs)
+        .arg("--json")
+        .env_remove("PROVIDERS")
+        .env("AUTO_GC", "false")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn by_model_json_carries_the_breakdown_and_only_with_the_flag() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()
