@@ -417,6 +417,45 @@ fn canceled_and_interrupted_runs_keep_journaled_charges_without_terminal_metrics
 }
 
 #[test]
+fn resumed_active_run_uses_live_metrics_not_stale_terminal_timestamp() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!("runs-costs-resumed-{}", uuid::Uuid::now_v7()));
+    let runs = write_terminal_cost_run(&root, "resumed-run", "run_interrupted");
+    let meta = runs.join("resumed-run").join("meta");
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), "resumed-run", false, None)
+            .unwrap();
+    journal
+        .event(
+            "run_resumed",
+            json!({"step_budget_baseline": api::StepBudgetBaseline::INITIAL}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_call",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "seed": 2_u64, "max_tokens": 16,
+                "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "cost_microusd": 30_u64}),
+        )
+        .unwrap();
+    drop(journal);
+
+    let value = costs(&runs, false);
+    let run = &value["runs"][0];
+    assert_eq!(run["state"], "running");
+    assert_eq!(run["cost_microusd"], 72);
+    assert_eq!(run["tokens_input"], 200);
+    assert_eq!(run["tokens_output"], 40);
+    assert_eq!(run["llm_calls"], 2);
+    assert_eq!(run["unpriced"], false);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn by_model_rates_require_one_base_row() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()

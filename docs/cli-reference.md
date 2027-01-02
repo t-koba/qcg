@@ -282,8 +282,9 @@ JSON event output go to stdout.
   [--by-model] [--json]` prints per-run cost totals plus a grand total.
   Directories without a regular run journal are ignored; if a run journal
   exists but cannot be summarized, the command fails rather than silently
-  omitting it from the totals. The grand total always includes failed,
-  canceled, and interrupted runs in
+  omitting it from the totals. Active runs use live metrics, including after
+  resumption, and those values may change before completion. The grand total
+  always includes failed, canceled, and interrupted runs in
   scope. Journaled charges from terminal records without aggregate metrics are
   kept, but those runs are marked unpriced because coverage cannot be
   established; unavailable usage and call fields are `n/a` in text and `null`

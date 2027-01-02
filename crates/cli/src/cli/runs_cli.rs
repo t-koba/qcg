@@ -1346,8 +1346,12 @@ pub(crate) fn show_costs(
         }
         let events = read_run_events(&run_dir)?;
         // The event read is already needed for charges; reuse its terminal
-        // totals instead of scanning the terminal journal a second time.
-        let metrics = if summary.finished_at.is_some() {
+        // totals instead of scanning the terminal journal a second time. A
+        // resumed run can retain an old finished_at, so use current status.
+        let metrics = if matches!(
+            summary.status.as_str(),
+            service::SUCCEEDED_STATUS_NAME | "failed" | "canceled" | "interrupted"
+        ) {
             service::terminal_metrics(&events)
         } else {
             service::read_run_metrics(&run_dir)?
