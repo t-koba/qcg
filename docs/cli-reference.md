@@ -279,10 +279,13 @@ JSON event output go to stdout.
   counts. Neither format includes private continuation state or recommendations.
 - `qcg runs costs [--runs-dir dir] [--state <s>] [--generator <id>]
   [--by-model] [--json]` prints per-run cost totals plus a grand total.
-  The grand total always includes failed runs in scope. When any run is
-  unpriced, text labels the amount as a `known subtotal` and labels the
-  per-success figure as based on that subtotal; JSON reports `unpriced_runs`
-  to qualify `total_cost_microusd`, `total_cost_usd`, and
+  The grand total always includes failed, canceled, and interrupted runs in
+  scope. Journaled charges from terminal records without aggregate metrics are
+  kept, but those runs are marked unpriced because coverage cannot be
+  established; unavailable usage and call fields are `n/a` in text and `null`
+  in JSON. With unpriced runs, text labels the amount a `known subtotal` and
+  the per-success figure as based on it; JSON uses `unpriced_runs` to qualify
+  `total_cost_microusd`, `total_cost_usd`, and
   `cost_per_succeeded_run_usd` (which stays null when no run succeeded).
   Only journaled charges are summed; unknown provider charges are never
   invented. `--by-model` adds a provider/model breakdown with tokens, calls, the

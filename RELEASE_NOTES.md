@@ -25,10 +25,12 @@ provider-internal work already dispatched. Retries, fallbacks, and known usage
 remain subject to the run's budgets. `llm.decide` counts validated failed-retry
 usage against its local total-token ceiling and run budgets, whether later
 attempts succeed or fail.
-Cost reports flag possibly dispatched provider attempts with missing or invalid
-usage as unpriced, not zero; aggregated totals and per-success figures identify
-when they are based on a known subtotal. Admission budgets remain estimates, not
-provider spending guarantees. Search and tool access must be declared in the contract.
+Cost reports retain journaled charges from terminal runs without aggregate
+metrics, including cancellations and interruptions. They mark incomplete charge
+coverage as unpriced; totals and per-success figures identify known subtotals.
+Possibly dispatched provider attempts with missing or invalid usage are also
+unpriced, never zero. Admission budgets remain estimates, not provider spending
+guarantees. Search and tool access must be declared in the contract.
 qcg enforces network and command permissions for REST and MCP calls.
 Provider-hosted search runs at the provider. MCP OAuth callback issuers are
 checked against discovery metadata, and `iss` is required when the server

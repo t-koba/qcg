@@ -50,6 +50,55 @@ fn write_cost_run(
     runs
 }
 
+fn write_terminal_cost_run(root: &Utf8PathBuf, name: &str, terminal_kind: &str) -> Utf8PathBuf {
+    let runs = root.join("runs");
+    let meta = runs.join(name).join("meta");
+    std::fs::create_dir_all(&meta).unwrap();
+    let journal =
+        engine::JournalWriter::create(&meta.join("journal.jsonl"), name, false, None).unwrap();
+    journal
+        .event(
+            "run_started",
+            json!({"generator": "demo@1.0.0", "generator_path": service::DIRECT_FIXTURE.root,
+                "contract_sha256": service::DIRECT_FIXTURE.sha256, "inputs": {}, "resource_hashes": [],
+                "step_budget_baseline": api::StepBudgetBaseline::INITIAL,
+                "schema_version": api::JOURNAL_SCHEMA_VERSION,
+                "elapsed_budget_mode": "wall_clock", "retention_days": 10}),
+        )
+        .unwrap();
+    journal
+        .event(
+            "llm_call",
+            json!({"node": "generate", "provider": "provider", "model": "model",
+                "seed": 1_u64, "max_tokens": 16,
+                "tokens": {"input": 100, "output": 20, "cached_input": 0},
+                "cost_microusd": 42_u64}),
+        )
+        .unwrap();
+    let reason = match terminal_kind {
+        "run_canceled" => {
+            model::FailureDetail::new(model::FailureCode::Canceled, "cancellation requested")
+        }
+        "run_interrupted" => {
+            model::FailureDetail::new(model::FailureCode::Interrupted, "service shutdown")
+        }
+        _ => panic!("unsupported service terminal kind: {terminal_kind}"),
+    };
+    // Service cancellation and shutdown use this reason-only terminal record;
+    // the single-append path preserves the absence of aggregate metrics.
+    drop(journal);
+    engine::JournalWriter::append_single_event(
+        &meta.join("journal.jsonl"),
+        name,
+        terminal_kind,
+        json!({"reason": reason}),
+        engine::JournalLimits::default(),
+        None,
+    )
+    .unwrap();
+    runs
+}
+
 fn write_contract(dir: &Utf8PathBuf, input: f64, output: f64) -> contract::Contract {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
@@ -261,6 +310,72 @@ fn aggregate_costs_label_known_subtotal_when_any_run_is_unpriced() {
     assert!(
         stdout.contains("42 microUSD"),
         "do not invent a charge: {stdout}"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn canceled_and_interrupted_runs_keep_journaled_charges_without_terminal_metrics() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "runs-costs-terminal-without-metrics-{}",
+            uuid::Uuid::now_v7()
+        ));
+    let runs = write_terminal_cost_run(&root, "canceled-run", "run_canceled");
+    write_terminal_cost_run(&root, "interrupted-run", "run_interrupted");
+    for run in ["canceled-run", "interrupted-run"] {
+        assert!(
+            service::read_run_metrics(&runs.join(run))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let value = costs(&runs, true);
+    let items = value["runs"].as_array().expect("runs array");
+    assert_eq!(items.len(), 2);
+    for run in items {
+        assert!(matches!(
+            run["state"].as_str(),
+            Some("canceled" | "interrupted")
+        ));
+        assert_eq!(run["cost_microusd"], 42);
+        assert!(run["tokens_input"].is_null(), "{run}");
+        assert!(run["llm_calls"].is_null());
+        assert!(run["duration_ms"].is_null());
+        assert_eq!(run["unpriced"], true);
+    }
+    assert_eq!(value["total_cost_microusd"], 84);
+    assert_eq!(value["succeeded_runs"], 0);
+    assert!(value["cost_per_succeeded_run_usd"].is_null());
+    assert_eq!(value["unpriced_runs"], 2);
+    let models = value["models"].as_array().expect("model breakdown");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["llm_calls"], 2);
+    assert_eq!(models[0]["cost_microusd"], 84);
+
+    let text = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .args(["runs", "costs", "--runs-dir"])
+        .arg(&runs)
+        .env_remove("PROVIDERS")
+        .env("AUTO_GC", "false")
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        stdout.contains("n/a/n/a/n/a/n/a"),
+        "missing metrics need a visible marker: {stdout}"
+    );
+    assert!(
+        stdout.contains("known subtotal (unpriced run count: 2)"),
+        "missing metrics must qualify totals: {stdout}"
+    );
+    assert!(
+        stdout.contains("84 microUSD"),
+        "journaled charges must remain in the total: {stdout}"
     );
 
     std::fs::remove_dir_all(root).unwrap();

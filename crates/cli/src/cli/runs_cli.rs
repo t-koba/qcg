@@ -1250,7 +1250,8 @@ pub(crate) fn show_costs(
         run_id: String,
         state: String,
         generator: String,
-        metrics: model::RunMetrics,
+        metrics: Option<model::RunMetrics>,
+        cost_microusd: u64,
         unpriced: bool,
     }
 
@@ -1338,12 +1339,13 @@ pub(crate) fn show_costs(
         {
             continue;
         }
-        let metrics = match service::read_run_metrics(&run_dir)? {
-            Some(metrics) => metrics,
-            None => continue,
-        };
+        let metrics = service::read_run_metrics(&run_dir)?;
         let contract = load_run_contract_with_operational_limits(&run_dir, operational_limits).ok();
-        let mut unpriced = false;
+        // A terminal record can intentionally omit aggregate metrics, notably
+        // cancellation and shutdown. Keep journaled charges in the report,
+        // while marking coverage unknown rather than presenting an exact total.
+        let mut unpriced = metrics.is_none();
+        let mut journaled_cost_microusd = 0_u64;
         for event in read_run_events(&run_dir)? {
             // An unrepresentable failed charge journals its liability FIRST
             // (`llm_cost_unresolved`, durable) and then its token-less
@@ -1376,6 +1378,8 @@ pub(crate) fn show_costs(
             // provider/model aggregates as settled calls. Successful calls
             // aggregate their separate retry usage and charge below.
             if let api::RunEventData::LlmRouteFailed(data) = &event.data {
+                journaled_cost_microusd =
+                    journaled_cost_microusd.saturating_add(data.cost_microusd.unwrap_or(0));
                 let Some(tokens) = data.tokens.as_ref() else {
                     let unpriced_call = data.web_search.is_some()
                         || data.inference.is_some()
@@ -1433,6 +1437,9 @@ pub(crate) fn show_costs(
             let api::RunEventData::LlmCall(data) = &event.data else {
                 continue;
             };
+            journaled_cost_microusd = journaled_cost_microusd
+                .saturating_add(data.cost_microusd)
+                .saturating_add(data.failed_retry_cost_microusd.unwrap_or(0));
             let mut tokens = data.tokens.clone();
             if let Some(retry) = &data.failed_retry_tokens {
                 tokens.input = tokens.input.saturating_add(retry.input);
@@ -1475,11 +1482,15 @@ pub(crate) fn show_costs(
                 unpriced_call,
             );
         }
+        let cost_microusd = metrics
+            .as_ref()
+            .map_or(journaled_cost_microusd, |metrics| metrics.cost_microusd);
         runs.push(RunCost {
             run_id: summary.run_id,
             state: summary.status,
             generator: summary.generator,
             metrics,
+            cost_microusd,
             unpriced,
         });
     }
@@ -1488,18 +1499,19 @@ pub(crate) fn show_costs(
         let items = runs
             .iter()
             .map(|run| {
+                let metrics = run.metrics.as_ref();
                 json!({
                     "run_id": run.run_id,
                     "state": run.state,
                     "generator": run.generator,
-                    "tokens_input": run.metrics.tokens_input,
-                    "tokens_output": run.metrics.tokens_output,
-                    "tokens_cached_input": run.metrics.tokens_cached_input,
-                    "tokens_cache_creation_input": run.metrics.tokens_cache_creation_input,
-                    "llm_calls": run.metrics.llm_calls,
-                    "cost_microusd": run.metrics.cost_microusd,
-                    "cost_usd": run.metrics.cost_microusd as f64 / 1_000_000.0,
-                    "duration_ms": run.metrics.duration_ms,
+                    "tokens_input": metrics.map(|metrics| metrics.tokens_input),
+                    "tokens_output": metrics.map(|metrics| metrics.tokens_output),
+                    "tokens_cached_input": metrics.map(|metrics| metrics.tokens_cached_input),
+                    "tokens_cache_creation_input": metrics.map(|metrics| metrics.tokens_cache_creation_input),
+                    "llm_calls": metrics.map(|metrics| metrics.llm_calls),
+                    "cost_microusd": run.cost_microusd,
+                    "cost_usd": run.cost_microusd as f64 / 1_000_000.0,
+                    "duration_ms": metrics.map(|metrics| metrics.duration_ms),
                     "unpriced": run.unpriced,
                 })
             })
@@ -1509,7 +1521,7 @@ pub(crate) fn show_costs(
             .map(|run| {
                 (
                     run.state == service::SUCCEEDED_STATUS_NAME,
-                    run.metrics.cost_microusd,
+                    run.cost_microusd,
                     run.unpriced,
                 )
             })
@@ -1558,17 +1570,29 @@ pub(crate) fn show_costs(
     }
     println!("run\tstate\tgenerator\ttokens(in/out/cached/creation)\tcalls\tcost\tunpriced");
     for run in &runs {
+        let (tokens, calls) = run.metrics.as_ref().map_or_else(
+            || ("n/a/n/a/n/a/n/a".to_owned(), "n/a".to_owned()),
+            |metrics| {
+                (
+                    format!(
+                        "{}/{}/{}/{}",
+                        metrics.tokens_input,
+                        metrics.tokens_output,
+                        metrics.tokens_cached_input,
+                        metrics.tokens_cache_creation_input,
+                    ),
+                    metrics.llm_calls.to_string(),
+                )
+            },
+        );
         println!(
-            "{}\t{}\t{}\t{}/{}/{}/{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             run.run_id,
             run.state,
             run.generator,
-            run.metrics.tokens_input,
-            run.metrics.tokens_output,
-            run.metrics.tokens_cached_input,
-            run.metrics.tokens_cache_creation_input,
-            run.metrics.llm_calls,
-            format_usd(run.metrics.cost_microusd),
+            tokens,
+            calls,
+            format_usd(run.cost_microusd),
             if run.unpriced { "yes" } else { "no" },
         );
     }
@@ -1577,7 +1601,7 @@ pub(crate) fn show_costs(
         .map(|run| {
             (
                 run.state == service::SUCCEEDED_STATUS_NAME,
-                run.metrics.cost_microusd,
+                run.cost_microusd,
                 run.unpriced,
             )
         })
