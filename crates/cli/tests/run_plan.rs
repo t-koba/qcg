@@ -1,0 +1,79 @@
+use std::process::Command;
+
+struct Fixture(std::path::PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("qcg-run-plan-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(root.join("generator")).unwrap();
+        std::fs::write(
+            root.join("generator/qcg.toml"),
+            r#"[generator]
+id = "plan-check"
+name = "Plan Check"
+version = "1.0.0"
+[permissions]
+fs_read = []
+fs_write = ["workspace"]
+network = []
+commands = []
+side_effects = "none"
+side_effects_scope = "invocation"
+[permissions.containers]
+enabled = false
+[[flow]]
+id = "write"
+type = "write"
+[flow.params]
+content = "must not be written by a plan"
+output_file = "sentinel.txt"
+"#,
+        )
+        .unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn run_plan_forecasts_without_creating_run_or_output_files() {
+    let fixture = Fixture::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .current_dir(&fixture.0)
+        .args([
+            "run",
+            "generator",
+            "--output",
+            "out",
+            "--plan",
+            "--diff",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["steps"][0]["id"], "write");
+    assert_eq!(
+        plan["steps"][0]["forecast"]["writes"],
+        serde_json::json!(["sentinel.txt"])
+    );
+    assert!(
+        !fixture.0.join("out").exists(),
+        "planning must not create the run output directory"
+    );
+    assert!(
+        !fixture.0.join(".data/runs").exists(),
+        "planning must not create the direct-run store"
+    );
+}
