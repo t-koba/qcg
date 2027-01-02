@@ -67,7 +67,7 @@ async fn serve_request(socket: TcpStream, events: &Mutex<Vec<&'static str>>) {
                     };
                     events.push(session);
                     header = format!("Mcp-Session-Id: {session}\r\n");
-                    json!({"protocolVersion": request["params"]["protocolVersion"],
+                    json!({"protocolVersion": "2025-11-25",
                         "capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}},
                         "serverInfo":{"name":"retained-mock","version":"1"}})
                 }
