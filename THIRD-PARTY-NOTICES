@@ -215,7 +215,7 @@ Rust packages (including build and verification dependencies):
 - regex-syntax@0.8.11 — MIT OR Apache-2.0
 - reqwest@0.13.5 — MIT OR Apache-2.0
 - ring@0.17.14 — Apache-2.0 AND ISC
-- rmcp@3.12.1 — Apache-2.0
+- rmcp@3.17.1 — Apache-2.0
 - rustc_version@0.4.1 — MIT OR Apache-2.0
 - rustc-hash@2.1.3 — Apache-2.0 OR MIT
 - rustix@1.1.6 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
