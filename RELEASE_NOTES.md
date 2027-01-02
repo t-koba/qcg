@@ -30,7 +30,8 @@ attempts succeed or fail.
 Cost reports retain journaled charges from terminal runs without aggregate
 metrics, including cancellations and interruptions, and fail rather than omit
 unreadable run journals from totals. Resumed active runs use current live
-metrics rather than stale interruption totals. The run-cost API exposes
+metrics rather than stale interruption totals, and active summaries do not
+show an earlier finish timestamp. The run-cost API exposes
 `known_cost_microusd` as that journaled subtotal while keeping incomplete totals
 unpriced; totals and per-success figures identify known subtotals.
 Possibly dispatched provider attempts with missing or invalid usage are also

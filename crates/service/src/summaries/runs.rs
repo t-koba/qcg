@@ -222,7 +222,11 @@ pub(crate) fn run_summary_from_state(
         contract_sha256: started.contract_sha256.clone(),
         inputs: started.inputs.clone(),
         started_at: started_event.ts.clone(),
-        finished_at: state.finished_at.clone(),
+        finished_at: state
+            .terminal
+            .as_ref()
+            .and(state.finished_at.as_ref())
+            .cloned(),
         artifacts,
         retention_days,
         unresolved_effect: state.has_unresolved_effect_diagnostic() && !state.effects.is_empty(),

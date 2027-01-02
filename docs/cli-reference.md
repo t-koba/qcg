@@ -204,8 +204,9 @@ JSON event output go to stdout.
   dead owner's journal can still say `running`. It is not a service queue entry.
 - `qcg runs show <id> [--runs-dir dir] [--json] [--diagnose]` prints status, inputs,
   artifacts, and cost metrics (tokens in/out/cached, LLM calls, microUSD with
-  a USD estimate, duration). A terminal run whose external effect recovery could
-  not confirm stopped prints a short warning carrying the exact marker
+  a USD estimate, duration). `finished_at` is present only while the current
+  run status is terminal. When external effect recovery cannot confirm that a
+  terminal run stopped, `show` prints a short warning carrying the exact marker
   `qcg has not proved that the effect stopped`, and show JSON carries
   `unresolved_effect: true`; both are derived from already-folded state, not a
   second journal scan, and never change the recorded terminal outcome. `--diagnose`

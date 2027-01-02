@@ -417,11 +417,24 @@ fn canceled_and_interrupted_runs_keep_journaled_charges_without_terminal_metrics
 }
 
 #[test]
-fn resumed_active_run_uses_live_metrics_not_stale_terminal_timestamp() {
+fn resumed_active_run_uses_live_metrics_and_hides_stale_finish_time() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()
         .join(format!("runs-costs-resumed-{}", uuid::Uuid::now_v7()));
     let runs = write_terminal_cost_run(&root, "resumed-run", "run_interrupted");
+    let terminal = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .args(["runs", "show", "resumed-run", "--runs-dir"])
+        .arg(&runs)
+        .arg("--json")
+        .env_remove("PROVIDERS")
+        .env("AUTO_GC", "false")
+        .output()
+        .unwrap();
+    assert!(terminal.status.success());
+    let terminal: Value = serde_json::from_slice(&terminal.stdout).unwrap();
+    assert_eq!(terminal["status"], "interrupted");
+    assert!(terminal["finished_at"].is_string());
+
     let meta = runs.join("resumed-run").join("meta");
     let journal =
         engine::JournalWriter::create(&meta.join("journal.jsonl"), "resumed-run", false, None)
@@ -442,6 +455,19 @@ fn resumed_active_run_uses_live_metrics_not_stale_terminal_timestamp() {
         )
         .unwrap();
     drop(journal);
+
+    let shown = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .args(["runs", "show", "resumed-run", "--runs-dir"])
+        .arg(&runs)
+        .arg("--json")
+        .env_remove("PROVIDERS")
+        .env("AUTO_GC", "false")
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["status"], "running");
+    assert!(shown["finished_at"].is_null());
 
     let value = costs(&runs, false);
     let run = &value["runs"][0];
