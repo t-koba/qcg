@@ -5,6 +5,14 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, Read as _, Write};
 
+fn print_permission_block<T: serde::Serialize>(permissions: &T) -> Result<()> {
+    println!("permissions:");
+    for line in serde_json::to_string_pretty(permissions)?.lines() {
+        println!("  {line}");
+    }
+    Ok(())
+}
+
 /// Converts a serialized enum to its contract wire name.
 fn enum_wire<T: serde::Serialize>(value: &T) -> Result<String> {
     serde_json::to_value(value)?
@@ -29,7 +37,6 @@ pub(crate) fn print_run_plan(
 ) -> Result<()> {
     let manifest = &contract.manifest;
     let permissions = serde_json::to_value(&manifest.permissions)?;
-    let side_effects = enum_wire(&manifest.permissions.side_effects)?;
     let mut missing_answers = Vec::new();
     let mut steps = Vec::new();
     let parallel_set: std::collections::BTreeSet<&str> =
@@ -201,10 +208,8 @@ pub(crate) fn print_run_plan(
             );
         }
     }
-    println!(
-        "side_effects policy: {side_effects}; pre-provisioned confirmations: {}",
-        confirmations.len()
-    );
+    print_permission_block(&manifest.permissions)?;
+    println!("pre-provisioned confirmations: {}", confirmations.len());
     if !missing_answers.is_empty() {
         println!(
             "warning: missing pre-provisioned answers for: {}",
@@ -403,61 +408,11 @@ fn estimate_plan(contract: &Contract) -> Value {
 }
 
 pub(crate) fn print_permission_summary(contract: &Contract) -> Result<()> {
-    let permissions = &contract.manifest.permissions;
-    let commands = permissions
-        .commands
-        .iter()
-        .map(|command| {
-            let isolation = command
-                .isolation
-                .as_ref()
-                .map(enum_wire)
-                .transpose()?
-                .unwrap_or_else(|| "none".into());
-            Ok(format!(
-                "{} {:?} isolation={} image={}",
-                command.bin,
-                command.args,
-                isolation,
-                command.image.as_deref().unwrap_or("none")
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let runtime = permissions
-        .containers
-        .runtime
-        .as_ref()
-        .map(enum_wire)
-        .transpose()?
-        .unwrap_or_else(|| "none".into());
     println!(
         "generator: {}@{}",
         contract.manifest.generator.id, contract.manifest.generator.version
     );
-    println!("permissions:");
-    println!("  fs_read: {}", join_or_none(&permissions.fs_read));
-    println!("  fs_write: {}", join_or_none(&permissions.fs_write));
-    println!("  network: {}", join_or_none(&permissions.network));
-    println!(
-        "  commands: {}",
-        if commands.is_empty() {
-            "none".into()
-        } else {
-            commands.join(", ")
-        }
-    );
-    println!(
-        "  containers: enabled={}, runtime={}, images={}, on_missing={}",
-        permissions.containers.enabled,
-        runtime,
-        join_or_none(&permissions.containers.images),
-        permissions
-            .containers
-            .on_missing
-            .as_deref()
-            .unwrap_or("error")
-    );
-    println!("  side_effects: {}", enum_wire(&permissions.side_effects)?);
+    print_permission_block(&contract.manifest.permissions)?;
     println!(
         "  secrets: {}",
         if contract.manifest.secrets.is_empty() {
@@ -478,14 +433,6 @@ pub(crate) fn print_permission_summary(contract: &Contract) -> Result<()> {
         }
     );
     Ok(())
-}
-
-fn join_or_none(values: &[String]) -> String {
-    if values.is_empty() {
-        "none".into()
-    } else {
-        values.join(", ")
-    }
 }
 
 pub(crate) fn confirm_stdin(prompt: &str) -> Result<()> {

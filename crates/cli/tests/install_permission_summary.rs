@@ -20,6 +20,8 @@ fs_read = []
 fs_write = []
 network = []
 side_effects = "dry_run_first"
+side_effects_scope = "content"
+network_deny_private_ips = true
 [[permissions.commands]]
 bin = "echo"
 args = ["planned"]
@@ -77,9 +79,27 @@ fn install_summary_uses_contract_values_for_permissions() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("isolation=trusted_host"), "{stdout}");
-    assert!(stdout.contains("runtime=docker_runsc"), "{stdout}");
-    assert!(stdout.contains("side_effects: dry_run_first"), "{stdout}");
+    assert!(
+        stdout.contains("\"isolation\": \"trusted_host\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"runtime\": \"docker_runsc\""), "{stdout}");
+    assert!(
+        stdout.contains("\"side_effects\": \"dry_run_first\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\"network_deny_private_ips\": true"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\"side_effects_scope\": \"content\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\"purpose\": \"show install permissions\""),
+        "{stdout}"
+    );
     assert!(!stdout.contains("Some(TrustedHost)"), "{stdout}");
     assert!(!stdout.contains("Some(DockerRunsc)"), "{stdout}");
     assert!(!stdout.contains("DryRunFirst"), "{stdout}");

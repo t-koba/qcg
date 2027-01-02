@@ -57,8 +57,8 @@ JSON event output go to stdout.
   `output`, `parallel` membership, permissions, declared outputs,
   pre-provision coverage, plus read-only `ids` with `questions` and
   `confirmation_shapes`) without running; add `--json` for machine-readable
-  output. JSON plans include the complete manifest permission policy with
-  contract wire enum values, and list provided input field names in
+  output. Text and JSON plans include the complete manifest permission policy
+  with contract wire enum values. JSON plans list provided input field names in
   `provided_inputs`, not their values.
   `--plan --diff` additionally prints a read-only forecast per node
   (declared writes, command allowlist result, literal HTTP host check, side-effect

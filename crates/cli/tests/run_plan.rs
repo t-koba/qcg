@@ -147,5 +147,14 @@ fn json_run_plan_serializes_complete_permission_policy() {
         .output()
         .unwrap();
     assert!(text.status.success());
-    assert!(String::from_utf8_lossy(&text.stdout).contains("side_effects policy: none;"));
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("\"network_deny_private_ips\": true"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"side_effects_scope\": \"content\""),
+        "{text}"
+    );
+    assert!(text.contains("pre-provisioned confirmations: 0"), "{text}");
 }
