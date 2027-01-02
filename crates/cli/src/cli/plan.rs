@@ -23,6 +23,10 @@ pub(crate) fn print_run_plan(
     show_diff: bool,
 ) -> Result<()> {
     let manifest = &contract.manifest;
+    let side_effects = serde_json::to_value(&manifest.permissions.side_effects)?;
+    let side_effects = side_effects
+        .as_str()
+        .context("side_effects must serialize as a string")?;
     let mut missing_answers = Vec::new();
     let mut steps = Vec::new();
     let parallel_set: std::collections::BTreeSet<&str> =
@@ -118,10 +122,10 @@ pub(crate) fn print_run_plan(
             "commands": manifest.permissions.commands.iter().map(|command| json!({
                 "bin": command.bin,
                 "args": command.args,
-                "isolation": format!("{:?}", command.isolation),
+                "isolation": command.isolation,
                 "image": command.image,
             })).collect::<Vec<_>>(),
-            "side_effects": format!("{:?}", manifest.permissions.side_effects),
+            "side_effects": side_effects,
         },
         "outputs": manifest.outputs.extras.iter().map(|extra| json!({
             "glob": extra.glob,
@@ -208,8 +212,7 @@ pub(crate) fn print_run_plan(
         }
     }
     println!(
-        "side_effects policy: {:?}; pre-provisioned confirmations: {}",
-        manifest.permissions.side_effects,
+        "side_effects policy: {side_effects}; pre-provisioned confirmations: {}",
         confirmations.len()
     );
     if !missing_answers.is_empty() {

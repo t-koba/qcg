@@ -22,9 +22,13 @@ required = false
 fs_read = []
 fs_write = ["workspace"]
 network = []
-commands = []
 side_effects = "none"
 side_effects_scope = "invocation"
+[[permissions.commands]]
+bin = "echo"
+args = ["planned"]
+purpose = "report the command policy in a plan"
+isolation = "trusted_host"
 [permissions.containers]
 enabled = false
 [[flow]]
@@ -106,4 +110,33 @@ fn json_run_plan_lists_input_fields_without_echoing_values() {
     );
     let plan: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(plan["provided_inputs"], serde_json::json!(["name"]));
+}
+
+#[test]
+fn json_run_plan_uses_contract_wire_values_for_permissions() {
+    let fixture = Fixture::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .current_dir(&fixture.0)
+        .args(["run", "generator", "--plan", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["permissions"]["side_effects"], "none");
+    assert_eq!(
+        plan["permissions"]["commands"][0]["isolation"],
+        "trusted_host"
+    );
+
+    let text = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .current_dir(&fixture.0)
+        .args(["run", "generator", "--plan"])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    assert!(String::from_utf8_lossy(&text.stdout).contains("side_effects policy: none;"));
 }
