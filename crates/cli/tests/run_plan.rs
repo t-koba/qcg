@@ -114,6 +114,44 @@ fn json_run_plan_lists_input_fields_without_echoing_values() {
 }
 
 #[test]
+fn json_plan_reports_confirmation_prefix_candidates_without_claiming_exact_coverage() {
+    let fixture = Fixture::new();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/generators/side-effect-confirm/qcg.toml");
+    std::fs::copy(source, fixture.0.join("generator/qcg.toml")).unwrap();
+
+    let wrong_kind = format!("effect:http:{}:{}", "a".repeat(64), "b".repeat(64));
+    let same_kind = format!("effect:command:{}:{}", "c".repeat(64), "d".repeat(64));
+    for (confirmation_id, expected_prefix_match) in [(&wrong_kind, false), (&same_kind, true)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
+            .current_dir(&fixture.0)
+            .args(["run", "generator", "--plan", "--json"])
+            .arg(format!("--confirm={confirmation_id}=approve"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let shapes = plan["ids"]["confirmation_shapes"].as_array().unwrap();
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(
+            shapes[0]["matching_node_kind_prefix_present"],
+            expected_prefix_match
+        );
+        assert!(shapes[0].get("pre_provisioned").is_none());
+        assert!(
+            plan["ids"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("exact confirmation coverage is not predicted")
+        );
+    }
+}
+
+#[test]
 fn json_run_plan_serializes_complete_permission_policy() {
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
@@ -156,5 +194,5 @@ fn json_run_plan_serializes_complete_permission_policy() {
         text.contains("\"side_effects_scope\": \"content\""),
         "{text}"
     );
-    assert!(text.contains("pre-provisioned confirmations: 0"), "{text}");
+    assert!(text.contains("supplied confirmation IDs: 0"), "{text}");
 }

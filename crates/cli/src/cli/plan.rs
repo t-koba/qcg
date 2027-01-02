@@ -113,7 +113,9 @@ pub(crate) fn print_run_plan(
                 "type": node.kind.as_str(),
                 "scope": scope,
                 "id_form": form,
-                "pre_provisioned": confirmations.keys().any(|key| key.starts_with(&format!("{}:", node.id))),
+                "matching_node_kind_prefix_present": confirmations.keys().any(|key| {
+                    key.starts_with(&format!("{}:{}:", node.id, node.kind.as_str()))
+                }),
             })
         })
         .collect();
@@ -137,7 +139,7 @@ pub(crate) fn print_run_plan(
         "ids": {
             "questions": question_ids,
             "confirmation_shapes": confirmation_shapes,
-            "note": "Digests are runtime facts and are never predicted by plan output",
+            "note": "Confirmation operation digests are runtime facts; exact confirmation coverage is not predicted by plan output",
         },
     });
     if show_diff && let Value::Object(map) = &mut plan {
@@ -209,7 +211,7 @@ pub(crate) fn print_run_plan(
         }
     }
     print_permission_block(&manifest.permissions)?;
-    println!("pre-provisioned confirmations: {}", confirmations.len());
+    println!("supplied confirmation IDs: {}", confirmations.len());
     if !missing_answers.is_empty() {
         println!(
             "warning: missing pre-provisioned answers for: {}",

@@ -53,12 +53,13 @@ JSON event output go to stdout.
   continuation; the refusal explains the cause. A paused journal can instead be
   discarded with `runs delete` unless it retains an unresolved `Started`
   external operation.
-  `--plan` prints the execution plan (steps with `needs`, `on_deps`, full `when`,
-  `output`, `parallel` membership, permissions, declared outputs,
-  pre-provision coverage, plus read-only `ids` with `questions` and
-  `confirmation_shapes`) without running; add `--json` for machine-readable
-  output. Text and JSON plans include the complete manifest permission policy
-  with contract wire enum values. JSON plans list provided input field names in
+  `--plan` prints the execution steps, declared outputs, complete permission
+  policy, and count of supplied confirmation IDs without running; add `--json`
+  for machine-readable output. JSON plans also expose read-only `ids.questions`
+  and `ids.confirmation_shapes`. A shape's
+  `matching_node_kind_prefix_present` reports only whether an ID with that
+  node/kind prefix was supplied; exact operation-digest coverage is a runtime
+  fact and is not predicted. JSON plans list provided input field names in
   `provided_inputs`, not their values.
   `--plan --diff` additionally prints a read-only forecast per node
   (declared writes, command allowlist result, literal HTTP host check, side-effect
