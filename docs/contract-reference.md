@@ -809,7 +809,8 @@ as a foreach index can use map-key lookup, for example
 array indices (`inputs.sites.0`). Missing paths read as `null`. Operators are
 `!`, `-` (unary), `||`, `&&`, `==`, `!=`, `>`, `<`,
 `>=`, `<=`, `+`, `-`, `*`, `/`, `%`, with parentheses and array literals
-(`[1, 2]`). Available functions:
+(`[1, 2]`, including step references such as `[steps.render.output.count]`).
+Available functions:
 
 - predicates: `len`, `contains`, `empty`, `starts_with`, `ends_with`
 - defaults: `default(value, fallback)` (fallback only for `null`)

@@ -165,6 +165,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, ExprError> {
             index += 1;
             let mut step_path = false;
             let mut outcome_field = false;
+            let mut bracket_depth = 0;
             while index < chars.len() {
                 let current = chars[index];
                 let plain_identifier =
@@ -181,7 +182,17 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, ExprError> {
                     index += 1;
                     continue;
                 }
-                if step_path && matches!(current, '@' | '[' | ']') {
+                if step_path && current == '@' {
+                    index += 1;
+                    continue;
+                }
+                if step_path && current == '[' {
+                    bracket_depth += 1;
+                    index += 1;
+                    continue;
+                }
+                if step_path && current == ']' && bracket_depth > 0 {
+                    bracket_depth -= 1;
                     index += 1;
                     continue;
                 }

@@ -1025,6 +1025,11 @@ mod tests {
             live.get_path("steps.each[0]/first.status"),
             Some(&Value::String("success".into()))
         );
+        assert_eq!(
+            live.eval_value("[steps.each[0]/first.status] == ['success']")
+                .unwrap(),
+            Value::Bool(true)
+        );
         assert_eq!(live.get_path("steps.each[1]/first.status"), None);
         assert_eq!(live.get_path("steps.each[0]/stale.status"), None);
         assert_eq!(
