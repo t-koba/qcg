@@ -1339,14 +1339,21 @@ pub(crate) fn show_costs(
         {
             continue;
         }
-        let metrics = service::read_run_metrics(&run_dir)?;
+        let events = read_run_events(&run_dir)?;
+        // The event read is already needed for charges; reuse its terminal
+        // totals instead of scanning the terminal journal a second time.
+        let metrics = if summary.finished_at.is_some() {
+            service::terminal_metrics(&events)
+        } else {
+            service::read_run_metrics(&run_dir)?
+        };
         let contract = load_run_contract_with_operational_limits(&run_dir, operational_limits).ok();
         // A terminal record can intentionally omit aggregate metrics, notably
         // cancellation and shutdown. Keep journaled charges in the report,
         // while marking coverage unknown rather than presenting an exact total.
         let mut unpriced = metrics.is_none();
         let mut journaled_cost_microusd = 0_u64;
-        for event in read_run_events(&run_dir)? {
+        for event in events {
             // An unrepresentable failed charge journals its liability FIRST
             // (`llm_cost_unresolved`, durable) and then its token-less
             // `llm_route_failed` audit record. The folded
