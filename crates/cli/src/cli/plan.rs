@@ -15,11 +15,8 @@ fn enum_wire<T: serde::Serialize>(value: &T) -> Result<String> {
 
 /// Wire-form `on_deps` shared by machine-readable and text output alike
 /// (`all_succeeded`, never the Rust `AllSucceeded` debug name).
-fn on_deps_wire(node: &contract::NodeDef) -> String {
-    serde_json::to_value(&node.on_deps)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| format!("{:?}", node.on_deps))
+fn on_deps_wire(node: &contract::NodeDef) -> Result<String> {
+    enum_wire(&node.on_deps)
 }
 
 pub(crate) fn print_run_plan(
@@ -41,11 +38,12 @@ pub(crate) fn print_run_plan(
         if kind == "ask_user" && !answers.contains_key(&node.id) {
             missing_answers.push(node.id.clone());
         }
+        let on_deps = on_deps_wire(node)?;
         let mut entry = json!({
             "id": node.id,
             "type": kind,
             "needs": node.needs,
-            "on_deps": on_deps_wire(node),
+            "on_deps": on_deps,
             "when": node.when.as_ref().map(|when| when.0.clone()),
             "output": node.output,
             "artifact": node.artifact.as_ref().map(|artifact| artifact.label.clone()),
@@ -68,10 +66,7 @@ pub(crate) fn print_run_plan(
     // predicted here. The wire form (`invocation`, never the Rust `Invocation`
     // debug name) is produced through serialization like every other
     // machine-readable field.
-    let scope = serde_json::to_value(manifest.permissions.side_effects_scope)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "invocation".to_string());
+    let scope = enum_wire(&manifest.permissions.side_effects_scope)?;
     let question_ids: Vec<Value> = manifest
         .flow
         .iter()
@@ -166,7 +161,7 @@ pub(crate) fn print_run_plan(
         if !node.needs.is_empty() {
             markers.push(format!("needs={}", node.needs.join(",")));
         }
-        markers.push(format!("on_deps={}", on_deps_wire(node)));
+        markers.push(format!("on_deps={}", on_deps_wire(node)?));
         if let Some(when) = node.when.as_ref() {
             // Char-boundary truncation: byte slicing panics on multi-byte
             // `when` expressions longer than the display budget.

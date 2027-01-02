@@ -126,6 +126,7 @@ fn json_run_plan_uses_contract_wire_values_for_permissions() {
         String::from_utf8_lossy(&output.stderr)
     );
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["steps"][0]["on_deps"], "all_succeeded");
     assert_eq!(plan["permissions"]["side_effects"], "none");
     assert_eq!(
         plan["permissions"]["commands"][0]["isolation"],
