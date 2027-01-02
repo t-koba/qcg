@@ -216,6 +216,57 @@ fn unpriced_is_flagged_without_by_model() {
 }
 
 #[test]
+fn aggregate_costs_label_known_subtotal_when_any_run_is_unpriced() {
+    let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "runs-costs-aggregate-unpriced-{}",
+            uuid::Uuid::now_v7()
+        ));
+    let runs = write_cost_run(
+        &root,
+        "priced-run",
+        42,
+        &service::DIRECT_FIXTURE,
+        false,
+        false,
+    );
+    write_unreported_failed_route_run(&root, "unpriced-run");
+
+    let plain = costs(&runs, false);
+    assert_eq!(plain["total_cost_microusd"], 42);
+    assert_eq!(plain["succeeded_runs"], 1);
+    assert_eq!(plain["cost_per_succeeded_run_usd"], 0.000042);
+    assert_eq!(plain["unpriced_runs"], 1);
+    let with_models = costs(&runs, true);
+    assert_eq!(with_models["unpriced_runs"], 1);
+
+    let text = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .args(["runs", "costs", "--runs-dir"])
+        .arg(&runs)
+        .env_remove("PROVIDERS")
+        .env("AUTO_GC", "false")
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        stdout.contains("known subtotal (unpriced run count: 1)"),
+        "aggregate must identify the priced amount as incomplete: {stdout}"
+    );
+    assert!(
+        stdout.contains("per succeeded run (based on known subtotal)"),
+        "per-success amount must be tied to the known subtotal: {stdout}"
+    );
+    assert!(
+        stdout.contains("42 microUSD"),
+        "do not invent a charge: {stdout}"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn by_model_rates_require_one_base_row() {
     let root = Utf8PathBuf::from_path_buf(std::env::temp_dir())
         .unwrap()

@@ -1176,18 +1176,34 @@ fn per_succeeded_microusd(total_microusd: u64, succeeded_runs: u64) -> Option<u6
     )
 }
 
-fn cost_totals(costs: &[(bool, u64)]) -> (u64, u64, Option<f64>) {
+struct CostTotals {
+    total_microusd: u64,
+    succeeded_runs: u64,
+    cost_per_succeeded_run_usd: Option<f64>,
+    unpriced_runs: u64,
+}
+
+/// Sum only recorded charges and carry whether any run may have additional
+/// unknown charges. The numeric total and per-success figure remain known
+/// subtotals when `unpriced_runs` is nonzero.
+fn cost_totals(costs: &[(bool, u64, bool)]) -> CostTotals {
     let total_microusd = costs
         .iter()
-        .map(|(_, cost)| *cost)
+        .map(|(_, cost, _)| *cost)
         .fold(0_u64, u64::saturating_add);
-    let succeeded_runs = costs.iter().filter(|(succeeded, _)| *succeeded).count() as u64;
+    let succeeded_runs = costs.iter().filter(|(succeeded, _, _)| *succeeded).count() as u64;
     let cost_per_succeeded_run_usd = if succeeded_runs > 0 {
         Some((total_microusd as f64 / 1_000_000.0) / (succeeded_runs as f64))
     } else {
         None
     };
-    (total_microusd, succeeded_runs, cost_per_succeeded_run_usd)
+    let unpriced_runs = costs.iter().filter(|(_, _, unpriced)| *unpriced).count() as u64;
+    CostTotals {
+        total_microusd,
+        succeeded_runs,
+        cost_per_succeeded_run_usd,
+        unpriced_runs,
+    }
 }
 
 fn print_run_metrics(metrics: &model::RunMetrics) {
@@ -1488,22 +1504,24 @@ pub(crate) fn show_costs(
                 })
             })
             .collect::<Vec<_>>();
-        let flagged: Vec<(bool, u64)> = runs
+        let flagged: Vec<(bool, u64, bool)> = runs
             .iter()
             .map(|run| {
                 (
                     run.state == service::SUCCEEDED_STATUS_NAME,
                     run.metrics.cost_microusd,
+                    run.unpriced,
                 )
             })
             .collect();
-        let (total_microusd, succeeded_runs, cost_per_succeeded_run_usd) = cost_totals(&flagged);
+        let totals = cost_totals(&flagged);
         let mut payload = json!({
             "runs": items,
-            "total_cost_microusd": total_microusd,
-            "total_cost_usd": total_microusd as f64 / 1_000_000.0,
-            "succeeded_runs": succeeded_runs,
-            "cost_per_succeeded_run_usd": cost_per_succeeded_run_usd,
+            "total_cost_microusd": totals.total_microusd,
+            "total_cost_usd": totals.total_microusd as f64 / 1_000_000.0,
+            "succeeded_runs": totals.succeeded_runs,
+            "cost_per_succeeded_run_usd": totals.cost_per_succeeded_run_usd,
+            "unpriced_runs": totals.unpriced_runs,
         });
         if by_model {
             payload["models"] = json!(
@@ -1554,27 +1572,46 @@ pub(crate) fn show_costs(
             if run.unpriced { "yes" } else { "no" },
         );
     }
-    let flagged: Vec<(bool, u64)> = runs
+    let flagged: Vec<(bool, u64, bool)> = runs
         .iter()
         .map(|run| {
             (
                 run.state == service::SUCCEEDED_STATUS_NAME,
                 run.metrics.cost_microusd,
+                run.unpriced,
             )
         })
         .collect();
-    let (total_microusd, succeeded_runs, _) = cost_totals(&flagged);
+    let totals = cost_totals(&flagged);
+    let total_label = if totals.unpriced_runs == 0 {
+        "total".to_owned()
+    } else {
+        format!(
+            "known subtotal (unpriced run count: {})",
+            totals.unpriced_runs
+        )
+    };
     println!(
-        "total\t\t\t\t\t\t{}\t{total_microusd} microUSD",
-        format_usd(total_microusd),
+        "{total_label}\t\t\t\t\t\t{}\t{} microUSD",
+        format_usd(totals.total_microusd),
+        totals.total_microusd,
     );
-    match per_succeeded_microusd(total_microusd, succeeded_runs) {
+    let per_success_label = if totals.unpriced_runs == 0 {
+        "per succeeded run"
+    } else {
+        "per succeeded run (based on known subtotal)"
+    };
+    match per_succeeded_microusd(totals.total_microusd, totals.succeeded_runs) {
         Some(per_run) => println!(
-            "per succeeded run\t{succeeded_runs}\t{}",
+            "{per_success_label}\t{}\t{}",
+            totals.succeeded_runs,
             format_usd(per_run),
         ),
         None => {
-            println!("per succeeded run\t{succeeded_runs}\tn/a (no succeeded runs in scope)");
+            println!(
+                "per succeeded run\t{}\tn/a (no succeeded runs in scope)",
+                totals.succeeded_runs
+            );
         }
     }
     if by_model && !models.is_empty() {
@@ -1650,13 +1687,19 @@ mod tests {
 
     #[test]
     fn total_keeps_failed_cost_but_divides_by_succeeded_only() {
-        let (total, succeeded, per_success) =
-            cost_totals(&[(true, 1_000_000), (false, 3_000_000), (true, 2_000_000)]);
-        assert_eq!(total, 6_000_000);
-        assert_eq!(succeeded, 2);
-        assert_eq!(per_success, Some(3.0));
+        let totals = cost_totals(&[
+            (true, 1_000_000, false),
+            (false, 3_000_000, true),
+            (true, 2_000_000, false),
+        ]);
+        assert_eq!(totals.total_microusd, 6_000_000);
+        assert_eq!(totals.succeeded_runs, 2);
+        assert_eq!(totals.cost_per_succeeded_run_usd, Some(3.0));
+        assert_eq!(totals.unpriced_runs, 1);
         assert_eq!(
-            format_usd(per_succeeded_microusd(total, succeeded).unwrap()),
+            format_usd(
+                per_succeeded_microusd(totals.total_microusd, totals.succeeded_runs).unwrap()
+            ),
             "$3.000000"
         );
     }
@@ -1666,12 +1709,18 @@ mod tests {
         // 1 microUSD over 2 succeeded runs: the JSON field keeps the exact
         // quotient and the text figure must round to $0.000001, never
         // truncate to zero.
-        let (total, succeeded, per_success) = cost_totals(&[(true, 1), (true, 0)]);
-        assert_eq!((total, succeeded), (1, 2));
-        assert_eq!(per_success, Some(0.0000005));
-        assert_eq!(per_succeeded_microusd(total, succeeded), Some(1));
+        let totals = cost_totals(&[(true, 1, false), (true, 0, false)]);
+        assert_eq!((totals.total_microusd, totals.succeeded_runs), (1, 2));
+        assert_eq!(totals.cost_per_succeeded_run_usd, Some(0.0000005));
+        assert_eq!(totals.unpriced_runs, 0);
         assert_eq!(
-            format_usd(per_succeeded_microusd(total, succeeded).unwrap()),
+            per_succeeded_microusd(totals.total_microusd, totals.succeeded_runs),
+            Some(1)
+        );
+        assert_eq!(
+            format_usd(
+                per_succeeded_microusd(totals.total_microusd, totals.succeeded_runs).unwrap()
+            ),
             "$0.000001"
         );
         // Integer half-up: 249 microUSD over 2 runs is exactly 124.5, which is
@@ -1694,14 +1743,22 @@ mod tests {
 
     #[test]
     fn zero_succeeded_scope_has_no_per_success_figure() {
-        let (total, succeeded, per_success) = cost_totals(&[(false, 100), (false, 200)]);
-        assert_eq!(total, 300);
-        assert_eq!(succeeded, 0);
-        assert_eq!(per_success, None);
+        let totals = cost_totals(&[(false, 100, false), (false, 200, true)]);
+        assert_eq!(totals.total_microusd, 300);
+        assert_eq!(totals.succeeded_runs, 0);
+        assert_eq!(totals.cost_per_succeeded_run_usd, None);
+        assert_eq!(totals.unpriced_runs, 1);
         // Without its guard the helper would claim u64::MAX instead of "n/a".
-        assert_eq!(per_succeeded_microusd(total, succeeded), None);
+        assert_eq!(
+            per_succeeded_microusd(totals.total_microusd, totals.succeeded_runs),
+            None
+        );
 
-        assert_eq!(cost_totals(&[]), (0, 0, None));
+        let empty = cost_totals(&[]);
+        assert_eq!(empty.total_microusd, 0);
+        assert_eq!(empty.succeeded_runs, 0);
+        assert_eq!(empty.cost_per_succeeded_run_usd, None);
+        assert_eq!(empty.unpriced_runs, 0);
     }
 
     #[test]
