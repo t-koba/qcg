@@ -6,11 +6,13 @@ Describe a generator in `qcg.toml`: accepted inputs, workflow, resources,
 permissions, approvals, schemas, budgets, and outputs. qcg validates the
 contract before execution, runs its declared workflow, and checks structured
 model results locally. Runs retain their history, artifacts, and usage for
-inspection and comparison. Eligible continuations preserve settled work;
-ambiguous recovery is refused rather than risking duplicate effects. The
-bundled demo and HTTP API expose generator inputs and run progress, results,
-and traces. JSON Schema `format` is annotation-only in the default contract
-validation path; use assertion keywords such as `pattern` for enforced values.
+inspection and comparison. Eval reports retain recorded terminal metrics even
+when a case run fails, and baseline cost and duration comparisons use all
+recorded case values. Eligible continuations preserve settled work; ambiguous
+recovery is refused rather than risking duplicate effects. The bundled demo and
+HTTP API expose generator inputs and run progress, results, and traces. JSON
+Schema `format` is annotation-only in the default contract validation path; use
+assertion keywords such as `pattern` for enforced values.
 Browser checks for unsupported schema constraints are advisory; the server
 decides final input acceptance. `ui.input_type` only chooses a browser control.
 

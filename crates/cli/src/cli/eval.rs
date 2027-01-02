@@ -216,16 +216,19 @@ pub(crate) async fn run_eval(
                         llm_calls: metrics.map(|metrics| metrics.3),
                     }
                 }
-                Err(error) => EvalCaseReport {
-                    name: case.name.clone(),
-                    repetition,
-                    passed: false,
-                    failures: vec![format!("run failed: {error}")],
-                    tokens_total: None,
-                    cost_microusd: None,
-                    duration_ms: None,
-                    llm_calls: None,
-                },
+                Err(error) => {
+                    let metrics = eval_failed_run_metrics(&case_root);
+                    EvalCaseReport {
+                        name: case.name.clone(),
+                        repetition,
+                        passed: false,
+                        failures: vec![format!("run failed: {error}")],
+                        tokens_total: metrics.map(|metrics| metrics.0),
+                        cost_microusd: metrics.map(|metrics| metrics.1),
+                        duration_ms: metrics.map(|metrics| metrics.2),
+                        llm_calls: metrics.map(|metrics| metrics.3),
+                    }
+                }
             };
             reports.push(EvalCaseReport {
                 passed: report.failures.is_empty(),
@@ -429,6 +432,16 @@ pub(crate) fn percentile_u64(values: &[u64]) -> Option<u64> {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     Some(sorted[sorted.len() / 2])
+}
+
+/// Read terminal metrics left by a direct run that returned an execution
+/// error. The journal is authoritative even when the direct API cannot return
+/// its event tail with the error.
+fn eval_failed_run_metrics(case_root: &Utf8Path) -> Option<(u64, u64, u64, u64)> {
+    let run_meta = service::direct_run_meta_dir(case_root);
+    let run_dir = run_meta.parent()?;
+    let events = service::read_run_events(run_dir).ok()?;
+    eval_terminal_metrics(&events)
 }
 
 /// Recorded metrics from the latest terminal run event, when present.
@@ -890,6 +903,56 @@ mod tests {
         );
         let absent = typed_event(1, "run_error", serde_json::json!({"error": "recovery"}));
         assert_eq!(eval_terminal_metrics(&[recorded, absent]), None);
+    }
+
+    #[tokio::test]
+    async fn failed_eval_case_keeps_metrics_from_its_terminal_journal() {
+        let root = Utf8PathBuf::from_path_buf(
+            std::env::temp_dir().join(format!("qcg-eval-failed-metrics-{}", uuid::Uuid::now_v7())),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&root).expect("test directory should create");
+        let suite = root.join("suite.json");
+        std::fs::write(
+            &suite,
+            r#"{"name":"suite","min_pass_rate":0,"cases":[{"name":"case","assertions":[{"type":"event_count","kind":"run_finished","min":1}]}]}"#,
+        )
+        .expect("suite should write");
+        let generator = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generators/format-check");
+        let deployment = crate::CliDeployment::from_runtime(
+            std::sync::Arc::new(service::LlmRuntime::builtins()),
+            policy::ContainerTimeouts::default(),
+            policy::RetentionPolicy::default(),
+            Some(1),
+        );
+        let output_root = root.join("evals");
+        let report = run_eval(
+            generator,
+            suite.as_path(),
+            output_root.as_path(),
+            root.join("runs"),
+            deployment,
+            None,
+            false,
+        )
+        .await
+        .expect("zero minimum pass rate should return the failed-case report");
+        let case = &report.cases[0];
+        assert!(
+            !case.passed,
+            "the second step should exceed the run ceiling"
+        );
+        assert!(
+            case.failures[0].contains("global step budget exceeded"),
+            "expected the configured ceiling failure: {:?}",
+            case.failures
+        );
+        assert_eq!(case.tokens_total, Some(0));
+        assert_eq!(case.cost_microusd, Some(0));
+        assert!(case.duration_ms.is_some());
+        assert_eq!(case.llm_calls, Some(0));
+        std::fs::remove_dir_all(root).expect("test directory should be removed");
     }
 
     #[test]
