@@ -5,6 +5,14 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, Read as _, Write};
 
+/// Converts a serialized enum to its contract wire name.
+fn enum_wire<T: serde::Serialize>(value: &T) -> Result<String> {
+    serde_json::to_value(value)?
+        .as_str()
+        .map(str::to_owned)
+        .context("enum must serialize as a string")
+}
+
 /// Wire-form `on_deps` shared by machine-readable and text output alike
 /// (`all_succeeded`, never the Rust `AllSucceeded` debug name).
 fn on_deps_wire(node: &contract::NodeDef) -> String {
@@ -23,10 +31,7 @@ pub(crate) fn print_run_plan(
     show_diff: bool,
 ) -> Result<()> {
     let manifest = &contract.manifest;
-    let side_effects = serde_json::to_value(&manifest.permissions.side_effects)?;
-    let side_effects = side_effects
-        .as_str()
-        .context("side_effects must serialize as a string")?;
+    let side_effects = enum_wire(&manifest.permissions.side_effects)?;
     let mut missing_answers = Vec::new();
     let mut steps = Vec::new();
     let parallel_set: std::collections::BTreeSet<&str> =
@@ -412,8 +417,34 @@ fn estimate_plan(contract: &Contract) -> Value {
     })
 }
 
-pub(crate) fn print_permission_summary(contract: &Contract) {
+pub(crate) fn print_permission_summary(contract: &Contract) -> Result<()> {
     let permissions = &contract.manifest.permissions;
+    let commands = permissions
+        .commands
+        .iter()
+        .map(|command| {
+            let isolation = command
+                .isolation
+                .as_ref()
+                .map(enum_wire)
+                .transpose()?
+                .unwrap_or_else(|| "none".into());
+            Ok(format!(
+                "{} {:?} isolation={} image={}",
+                command.bin,
+                command.args,
+                isolation,
+                command.image.as_deref().unwrap_or("none")
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let runtime = permissions
+        .containers
+        .runtime
+        .as_ref()
+        .map(enum_wire)
+        .transpose()?
+        .unwrap_or_else(|| "none".into());
     println!(
         "generator: {}@{}",
         contract.manifest.generator.id, contract.manifest.generator.version
@@ -424,33 +455,16 @@ pub(crate) fn print_permission_summary(contract: &Contract) {
     println!("  network: {}", join_or_none(&permissions.network));
     println!(
         "  commands: {}",
-        if permissions.commands.is_empty() {
+        if commands.is_empty() {
             "none".into()
         } else {
-            permissions
-                .commands
-                .iter()
-                .map(|command| {
-                    format!(
-                        "{} {:?} isolation={:?} image={}",
-                        command.bin,
-                        command.args,
-                        command.isolation,
-                        command.image.as_deref().unwrap_or("none")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
+            commands.join(", ")
         }
     );
     println!(
         "  containers: enabled={}, runtime={}, images={}, on_missing={}",
         permissions.containers.enabled,
-        permissions
-            .containers
-            .runtime
-            .map(|runtime| format!("{runtime:?}"))
-            .unwrap_or_else(|| "none".into()),
+        runtime,
         join_or_none(&permissions.containers.images),
         permissions
             .containers
@@ -458,7 +472,7 @@ pub(crate) fn print_permission_summary(contract: &Contract) {
             .as_deref()
             .unwrap_or("error")
     );
-    println!("  side_effects: {:?}", permissions.side_effects);
+    println!("  side_effects: {}", enum_wire(&permissions.side_effects)?);
     println!(
         "  secrets: {}",
         if contract.manifest.secrets.is_empty() {
@@ -478,6 +492,7 @@ pub(crate) fn print_permission_summary(contract: &Contract) {
                 .join(", ")
         }
     );
+    Ok(())
 }
 
 fn join_or_none(values: &[String]) -> String {

@@ -142,7 +142,7 @@ pub(crate) fn prepare_install(
     let staged_path = staged.path.clone();
     let contract = &staged.contract;
     app_registry(std::sync::Arc::clone(runtime)).validate_contract(contract)?;
-    print_permission_summary(contract);
+    print_permission_summary(contract)?;
     if !yes {
         confirm_stdin("Install this generator?")?;
     }

@@ -162,9 +162,10 @@ JSON event output go to stdout.
   file).
 - `qcg install <path-or-url> [--sha256 HEX] [--signature HEX --public-key HEX]
   [--generators-dir dir] [--yes] [--force]` verifies, stages, validates,
-  summarizes permissions, and installs a package. Remote packages must be
-  pinned by SHA-256 or verified by an Ed25519 signature. These direct archive
-  verification flags apply only to local/remote archive sources and are refused
+  uses manifest values in its permission summary, and installs the package.
+  Remote packages must be pinned by SHA-256 or verified by an Ed25519
+  signature. Direct archive verification flags apply only to local/remote
+  archive sources and are refused
   for `<id>[@version-requirement]` registry sources: registry packages use the
   index digest and configured trusted-key policy instead. Registry installs
   include `[dependencies]` recursively (see below). Package limits come

@@ -6,9 +6,9 @@ Describe a generator in `qcg.toml`: accepted inputs, workflow, resources,
 permissions, approvals, schemas, budgets, and outputs. qcg validates the
 contract before execution, runs its declared workflow, and checks structured
 model results locally. Conditions can use step references directly inside array
-literals. JSON run plans omit input values, list provided field names, and use
-contract wire values for permission policies. Runs retain their history, artifacts,
-and usage for
+literals. JSON run plans omit input values and list provided field names; plan
+and install permission summaries use contract enum values. Runs retain their
+history, artifacts, and usage for
 inspection and comparison. Eval reports retain recorded terminal metrics even
 when a case run fails, and baseline cost and duration comparisons use all
 recorded case values. Eligible continuations preserve settled work; ambiguous
