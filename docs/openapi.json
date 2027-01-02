@@ -3795,6 +3795,13 @@
           "contract_sha256": {
             "type": "string"
           },
+          "direct_output_dir": {
+            "description": "Absolute direct CLI output directory, absent for service-managed runs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "effective_max_total_steps": {
             "default": null,
             "description": "Effective step budget after resolving the deployment ceiling.",
@@ -4407,6 +4414,13 @@
           },
           "contract_sha256": {
             "type": "string"
+          },
+          "direct_output_dir": {
+            "description": "Absolute direct CLI output directory, absent for service-managed runs.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "effective_max_total_steps": {
             "default": null,

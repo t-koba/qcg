@@ -142,6 +142,8 @@ impl LocalService {
             })?;
             current_dir.join(&run.generator_path)
         };
+        let direct_output_dir =
+            crate::run_dirs::canonicalized_future_path(&run.output_dir).map_err(api_internal)?;
         let mut contract = crate::catalog::load_contract(
             &generator_path,
             &self.inner.llm_runtime.operational_limits,
@@ -353,6 +355,7 @@ impl LocalService {
             let answers_for_admission = run.answers.clone();
             let confirmations_for_admission = run.confirmations.clone();
             let generator_path_for_admission = generator_path.clone();
+            let direct_output_dir_for_admission = direct_output_dir.clone();
             let elapsed_for_admission = self.inner.deployment_policy.elapsed_budget_mode;
             let retention_for_admission = contract.manifest.retention.days;
             let max_steps_for_admission = policy.max_total_steps;
@@ -364,6 +367,7 @@ impl LocalService {
                     let payload = json!({
                             "generator": format!("{}@{}", contract_for_admission.manifest.generator.id, contract_for_admission.manifest.generator.version),
                             "generator_path": &generator_path_for_admission,
+                            "direct_output_dir": direct_output_dir_for_admission.as_str(),
                             "contract_sha256": &contract_for_admission.sha256,
                             "inputs": &inputs_for_admission,
                             "answers": &answers_for_admission,

@@ -318,8 +318,12 @@ JSON event output go to stdout.
   with a pinned generator package replays those bytes; the recorded source path
   is used only for legacy runs without a pinned identity. Replay refuses a source
   journal containing an unresolved fail-closed (`fail`) `Started` external
-  operation. A `repeat` `Started` source passes this gate, but replay still
-  starts a distinct run rather than reconciling the source journal. Current
+  operation. Replay refuses an output that reuses the source journal, aliases
+  a direct run's output workspace, or lies inside the source run directory.
+  Direct-run sources without a recorded absolute output directory are refused.
+  A `repeat` `Started` source passes this gate,
+  but replay still starts a distinct run rather than reconciling the source
+  journal. Current
   journals require every `operation_started` event to record `on_indeterminate`
   as `fail` or `repeat`; pre-policy events without the field are refused as
   invalid, not defaulted.

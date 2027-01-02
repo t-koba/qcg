@@ -35,19 +35,6 @@ pub(crate) async fn replay_run(
         json_output,
     } = request;
     let original_dir = resolve_run_dir(&runs_dir, &id)?;
-    let operational_limits = *deployment.operational_limits();
-    let service = crate::local_cli_service(Utf8PathBuf::new(), runs_dir.to_path_buf(), deployment)?;
-    service.reconcile_replay_source(&id).await?;
-    let inputs = read_run_inputs(&original_dir)?;
-    let replay_seed = if reuse_seed {
-        Some(replay_seed_from_journal(&original_dir)?)
-    } else {
-        None
-    };
-    let generator_path = match generator {
-        Some(path) => path.clone(),
-        None => run_generator_root_with_operational_limits(&original_dir, &operational_limits)?,
-    };
     let output_dir = match output {
         Some(output) => output,
         None => {
@@ -57,6 +44,40 @@ pub(crate) async fn replay_run(
                 .as_millis();
             runs_dir.join(format!("{id}-replay-{timestamp}"))
         }
+    };
+    ensure_replay_output_is_distinct(&original_dir, &output_dir)?;
+
+    let operational_limits = *deployment.operational_limits();
+    let service = crate::local_cli_service(Utf8PathBuf::new(), runs_dir.to_path_buf(), deployment)?;
+    service.reconcile_replay_source(&id).await?;
+    let source_events = if is_direct_run_id(&id) || reuse_seed {
+        Some(read_run_events(&original_dir)?)
+    } else {
+        None
+    };
+    if is_direct_run_id(&id) {
+        ensure_direct_replay_output_is_distinct(
+            &id,
+            source_events
+                .as_deref()
+                .context("direct source events were not read")?,
+            &output_dir,
+        )?;
+    }
+    let inputs = read_run_inputs(&original_dir)?;
+    let replay_seed = if reuse_seed {
+        Some(replay_seed_from_events(
+            source_events
+                .as_deref()
+                .context("replay source events were not read")?,
+            &original_dir,
+        )?)
+    } else {
+        None
+    };
+    let generator_path = match generator {
+        Some(path) => path.clone(),
+        None => run_generator_root_with_operational_limits(&original_dir, &operational_limits)?,
     };
     let original_manifest = read_run_output_manifest(&original_dir)?;
     let replay_manifest = service
@@ -111,6 +132,66 @@ pub(crate) async fn replay_run(
         }
     }
     Ok(())
+}
+
+fn ensure_replay_output_is_distinct(source_dir: &Utf8Path, output_dir: &Utf8Path) -> Result<()> {
+    let source_meta = service::canonicalized_future_path(&service::run_meta_dir(source_dir))?;
+    let replay_meta =
+        service::canonicalized_future_path(&service::direct_run_meta_dir(output_dir))?;
+    if replay_meta == source_meta {
+        anyhow::bail!(
+            "replay output `{output_dir}` reuses the source run journal; choose a separate output directory"
+        );
+    }
+
+    let source = service::canonicalized_future_path(source_dir)?;
+    let output = service::canonicalized_future_path(output_dir)?;
+    if output.starts_with(&source) {
+        anyhow::bail!(
+            "replay output `{output_dir}` is inside the source run directory; choose a separate output directory"
+        );
+    }
+    Ok(())
+}
+
+fn ensure_direct_replay_output_is_distinct(
+    source_id: &str,
+    source_events: &[api::RunEvent],
+    output_dir: &Utf8Path,
+) -> Result<()> {
+    let source_output_dir = source_events
+        .iter()
+        .find_map(|event| {
+            event
+                .data
+                .run_started()
+                .and_then(|identity| identity.direct_output_dir.as_deref())
+        })
+        .with_context(|| {
+            format!(
+                "direct source run `{source_id}` does not record its output directory; refusing replay"
+            )
+        })?;
+    let source_output_dir = Utf8Path::new(source_output_dir);
+    if !source_output_dir.is_absolute() {
+        anyhow::bail!(
+            "direct source run `{source_id}` records a non-absolute output directory; refusing replay"
+        );
+    }
+    let source_output = service::canonicalized_future_path(source_output_dir)?;
+    let output = service::canonicalized_future_path(output_dir)?;
+    if output.starts_with(&source_output) {
+        anyhow::bail!(
+            "replay output `{output_dir}` aliases the direct source output; choose a separate output directory"
+        );
+    }
+    Ok(())
+}
+
+fn is_direct_run_id(id: &str) -> bool {
+    id.strip_prefix("direct-").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 pub(crate) async fn export_run_trace(
@@ -389,8 +470,13 @@ fn otlp_string_attribute(key: &str, value: &str) -> Value {
     json!({ "key": key, "value": { "stringValue": value } })
 }
 
+#[cfg(test)]
 pub(crate) fn replay_seed_from_journal(run_dir: &Utf8Path) -> Result<u64> {
     let events = read_run_events(run_dir)?;
+    replay_seed_from_events(&events, run_dir)
+}
+
+fn replay_seed_from_events(events: &[api::RunEvent], run_dir: &Utf8Path) -> Result<u64> {
     events
         .iter()
         .find_map(|event| match &event.data {

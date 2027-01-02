@@ -17,6 +17,9 @@ pub const STEP_BUDGET_BASELINE_VERSION: u32 = 1;
 pub struct RunIdentityEventData {
     pub generator: String,
     pub generator_path: String,
+    /// Absolute direct CLI output directory, absent for service-managed runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_output_dir: Option<String>,
     pub contract_sha256: String,
     /// Full package identity for API runs. Absent on legacy/direct runs;
     /// those runs cannot be recovered or forked by the service.

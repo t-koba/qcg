@@ -166,8 +166,8 @@ Generated from the OpenAPI `RunEvent` schema. Every event uses the required enve
 | Event | `data` fields (required unless marked optional) |
 |---|---|
 | `elapsed_accounted` | `active_nanoseconds`, `active_started_at` |
-| `run_queued` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`; optional: `answers`, `audit_raise`, `confirmations`, `effective_max_total_steps`, `effective_policy_origin`, `labels`, `package_sha256`, `parallel_compatibility`, `parallel_compatibility_origin`, `parent_run_id`, `priority`, `queued_at`, `resource_hashes`, `retention_days`, `reuse` |
-| `run_started` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`, `step_budget_baseline`; optional: `answers`, `audit_raise`, `confirmations`, `effective_max_total_steps`, `effective_policy_origin`, `labels`, `package_sha256`, `parallel_compatibility`, `parallel_compatibility_origin`, `parent_run_id`, `priority`, `queued_at`, `resource_hashes`, `retention_days`, `reuse` |
+| `run_queued` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`; optional: `answers`, `audit_raise`, `confirmations`, `direct_output_dir`, `effective_max_total_steps`, `effective_policy_origin`, `labels`, `package_sha256`, `parallel_compatibility`, `parallel_compatibility_origin`, `parent_run_id`, `priority`, `queued_at`, `resource_hashes`, `retention_days`, `reuse` |
+| `run_started` | `generator`, `generator_path`, `contract_sha256`, `inputs`, `schema_version`, `elapsed_budget_mode`, `step_budget_baseline`; optional: `answers`, `audit_raise`, `confirmations`, `direct_output_dir`, `effective_max_total_steps`, `effective_policy_origin`, `labels`, `package_sha256`, `parallel_compatibility`, `parallel_compatibility_origin`, `parent_run_id`, `priority`, `queued_at`, `resource_hashes`, `retention_days`, `reuse` |
 | `run_resumed` | `step_budget_baseline` |
 | `graph_resolved` | `nodes` |
 | `resource` | `name`, `type`, `source`, `sha256`, `bytes`, `cache`, `trust`, `llm_visible`; optional: `diagnostics`, `files`, `pin_sha256`, `snapshot` |

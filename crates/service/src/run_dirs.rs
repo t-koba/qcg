@@ -892,6 +892,44 @@ pub fn direct_run_meta_dir(workspace: &Utf8Path) -> Utf8PathBuf {
         .join("meta")
 }
 
+/// Resolve an output path through existing ancestors, preserving a usable
+/// absolute destination when its final directory has not been created yet.
+pub fn canonicalized_future_path(path: &Utf8Path) -> Result<Utf8PathBuf, ServiceError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf().into_std_path_buf()
+    } else {
+        std::env::current_dir()?.join(path.as_std_path())
+    };
+    let mut ancestor = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                for component in missing.iter().rev() {
+                    if component == std::ffi::OsStr::new("..") {
+                        resolved.pop();
+                    } else if component != std::ffi::OsStr::new(".") {
+                        resolved.push(component);
+                    }
+                }
+                return Utf8PathBuf::from_path_buf(resolved).map_err(|_| {
+                    ServiceError::Invalid(format!("resolved path `{path}` is not UTF-8"))
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let component = ancestor.file_name().ok_or_else(|| {
+                    ServiceError::Invalid(format!("cannot resolve path `{path}`"))
+                })?;
+                missing.push(component.to_owned());
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    ServiceError::Invalid(format!("cannot resolve path `{path}`"))
+                })?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// Best-effort warning when a direct execution uses a different runs
 /// directory that is owned by a live server. Cross-process runs coordinate
 /// only through provider quotas; the server's `max_active_runs` does not apply

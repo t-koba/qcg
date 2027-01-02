@@ -56,11 +56,14 @@ The Linux Secret Service keyring backend now resolves to patched zbus
 
 ## Durable runs and upgrades
 
-Each run has its own workspace and durable journal. Current journal identities,
-host-cgroup bindings, and idempotency records use one qcg-owned format; older
-or malformed records are refused without being rewritten. qcg provides no
-conversion commands for unreleased internal formats. Keep such data outside an
-active store for operator handling. If graceful shutdown cannot settle runs,
+Each run has its own workspace and durable journal. Direct runs record their
+output workspace so replay can refuse journal reuse, path aliases, and outputs
+inside the source run. Direct sources without that record are not replayable.
+Current journal identities, host-cgroup bindings, and idempotency records use
+one qcg-owned format; older or malformed records are refused without being
+rewritten. qcg provides no conversion commands for unreleased internal formats.
+Keep such data outside an active store for operator handling. If graceful
+shutdown cannot settle runs,
 qcg returns an error and keeps its best-effort engine-task cleanup armed rather
 than treating them as settled. Package installs reject ZIP entries with overlapping compressed data
 and accept ZIP64 archives with prepended self-extracting data. Package manifest,
