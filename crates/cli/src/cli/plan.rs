@@ -28,6 +28,7 @@ pub(crate) fn print_run_plan(
     show_diff: bool,
 ) -> Result<()> {
     let manifest = &contract.manifest;
+    let permissions = serde_json::to_value(&manifest.permissions)?;
     let side_effects = enum_wire(&manifest.permissions.side_effects)?;
     let mut missing_answers = Vec::new();
     let mut steps = Vec::new();
@@ -115,18 +116,7 @@ pub(crate) fn print_run_plan(
         "provided_inputs": inputs.keys().collect::<Vec<_>>(),
         "steps": steps,
         "parallel": manifest.parallel,
-        "permissions": {
-            "fs_read": manifest.permissions.fs_read,
-            "fs_write": manifest.permissions.fs_write,
-            "network": manifest.permissions.network,
-            "commands": manifest.permissions.commands.iter().map(|command| json!({
-                "bin": command.bin,
-                "args": command.args,
-                "isolation": command.isolation,
-                "image": command.image,
-            })).collect::<Vec<_>>(),
-            "side_effects": side_effects,
-        },
+        "permissions": permissions,
         "outputs": manifest.outputs.extras.iter().map(|extra| json!({
             "glob": extra.glob,
             "label": extra.label,

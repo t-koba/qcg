@@ -22,8 +22,9 @@ required = false
 fs_read = []
 fs_write = ["workspace"]
 network = []
+network_deny_private_ips = true
 side_effects = "none"
-side_effects_scope = "invocation"
+side_effects_scope = "content"
 [[permissions.commands]]
 bin = "echo"
 args = ["planned"]
@@ -113,7 +114,7 @@ fn json_run_plan_lists_input_fields_without_echoing_values() {
 }
 
 #[test]
-fn json_run_plan_uses_contract_wire_values_for_permissions() {
+fn json_run_plan_serializes_complete_permission_policy() {
     let fixture = Fixture::new();
     let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
         .current_dir(&fixture.0)
@@ -128,6 +129,13 @@ fn json_run_plan_uses_contract_wire_values_for_permissions() {
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan["steps"][0]["on_deps"], "all_succeeded");
     assert_eq!(plan["permissions"]["side_effects"], "none");
+    assert_eq!(plan["permissions"]["side_effects_scope"], "content");
+    assert_eq!(plan["permissions"]["network_deny_private_ips"], true);
+    assert_eq!(plan["permissions"]["containers"]["enabled"], false);
+    assert_eq!(
+        plan["permissions"]["commands"][0]["purpose"],
+        "report the command policy in a plan"
+    );
     assert_eq!(
         plan["permissions"]["commands"][0]["isolation"],
         "trusted_host"
