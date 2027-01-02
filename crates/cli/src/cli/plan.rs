@@ -108,7 +108,7 @@ pub(crate) fn print_run_plan(
     let mut plan = json!({
         "generator": format!("{}@{}", manifest.generator.id, manifest.generator.version),
         "contract_sha256": contract.sha256,
-        "inputs": inputs,
+        "provided_inputs": inputs.keys().collect::<Vec<_>>(),
         "steps": steps,
         "parallel": manifest.parallel,
         "permissions": {

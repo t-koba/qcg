@@ -57,7 +57,8 @@ JSON event output go to stdout.
   `output`, `parallel` membership, permissions, declared outputs,
   pre-provision coverage, plus read-only `ids` with `questions` and
   `confirmation_shapes`) without running; add `--json` for machine-readable
-  output. `--plan --diff` additionally prints a read-only forecast per node
+  output. JSON plans list provided input field names in `provided_inputs`, not
+  their values. `--plan --diff` additionally prints a read-only forecast per node
   (declared writes, command allowlist result, literal HTTP host check, side-effect
   flag) plus whole-plan budget estimates. No filesystem writes, processes, or
   network requests are performed. Digests are runtime facts and are never

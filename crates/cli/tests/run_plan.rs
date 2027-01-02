@@ -12,6 +12,12 @@ impl Fixture {
 id = "plan-check"
 name = "Plan Check"
 version = "1.0.0"
+[[inputs.stages]]
+id = "basic"
+[[inputs.stages.fields]]
+id = "name"
+type = "string"
+required = false
 [permissions]
 fs_read = []
 fs_write = ["workspace"]
@@ -76,4 +82,28 @@ fn run_plan_forecasts_without_creating_run_or_output_files() {
         !fixture.0.join(".data/runs").exists(),
         "planning must not create the direct-run store"
     );
+}
+
+#[test]
+fn json_run_plan_lists_input_fields_without_echoing_values() {
+    let fixture = Fixture::new();
+    let value = "plan-sensitive-value-sentinel";
+    let output = Command::new(env!("CARGO_BIN_EXE_qcg"))
+        .current_dir(&fixture.0)
+        .args(["run", "generator", "--plan", "--json"])
+        .arg(format!("--input=name={value}"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains(value),
+        "plan JSON must not echo input values: {stdout}"
+    );
+    let plan: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(plan["provided_inputs"], serde_json::json!(["name"]));
 }
