@@ -1269,6 +1269,10 @@ type QcgModel118 = {
     };
     contract_sha256: string;
     /**
+     * Absolute direct CLI output directory, absent for service-managed runs.
+     */
+    direct_output_dir?: string | null;
+    /**
      * Effective step budget after resolving the deployment ceiling.
      */
     effective_max_total_steps: number | null;
@@ -1521,6 +1525,10 @@ type QcgModel130 = {
         [key: string]: boolean;
     };
     contract_sha256: string;
+    /**
+     * Absolute direct CLI output directory, absent for service-managed runs.
+     */
+    direct_output_dir?: string | null;
     /**
      * Effective step budget after resolving the deployment ceiling.
      */
